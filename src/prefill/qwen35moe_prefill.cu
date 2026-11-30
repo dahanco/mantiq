@@ -742,19 +742,17 @@ struct Qwen35MoePrefill::Impl {
         rb_cpu_jobs += (long long) cpu_jobs.size();
         rb_res_experts += (long long) h_ptr.size();
         for (const auto& j : cpu_jobs) rb_cpu_tokens += j.nt;
-        pool->run_split_multi_native(f, cpu_jobs.data(), (int) cpu_jobs.size());
-        mark(true);
-        // The plan is ready and has two independent consumers: the CPU results go up the bus, the resident
-        // experts run on the device.  They write DISJOINT rows of `parts` (a CPU entry's row is written by the
-        // merge below, a resident expert's by the grouped launch), so nothing orders them against each other and
-        // running them in sequence only wasted the launch's time behind a DMA.  The upload therefore gets its own
-        // stream and the two are left to overlap; the merge then waits for both and puts the CPU rows back.
+        // The plan is ready and has two independent consumers: the resident experts run on the device, the cold
+        // ones on the CPU pool.  They write DISJOINT rows of `parts` (a CPU entry's row is written by the merge
+        // below, a resident expert's by the grouped launch), so nothing orders them against each other.  The CPU
+        // pool is the long pole and blocks this thread for its whole duration, so the launch is issued FIRST and
+        // the pool then computes under it; issuing the launch after the pool would leave the GPU idle for exactly
+        // that time.  The results' DMA keeps its own stream and lands after the pool; the merge waits for both
+        // and puts the CPU rows back.
         //
-        // THE LAUNCH IS ENQUEUED FIRST, ON PURPOSE.  When the staging buffer is pinned the results' copy is a
-        // real asynchronous DMA and the order would not matter.  When it is pageable - `cudaHostAlloc` refused,
-        // see `PinnedFloats` - the driver PACKS the staging buffer in the calling thread before it queues the
-        // transfer, so the copy blocks the host for its whole duration: enqueuing it first would hold the launch
-        // back by the entire upload and there would be no overlap at all, which is the whole point of the split.
+        // The upload still comes AFTER the launch.  When the staging buffer is pageable - `cudaHostAlloc`
+        // refused, see `PinnedFloats` - the driver PACKS it in the calling thread before queueing the transfer,
+        // so enqueueing the upload first would hold the launch back by its whole duration.
         const bool has_cpu = cpu_n > 0;
         if (has_cpu && cudaMemcpyAsync(bufs.cpu_dst, cpu_dst.data(), cpu_n * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, cs) != cudaSuccess) {
@@ -780,7 +778,9 @@ struct Qwen35MoePrefill::Impl {
                                                    bufs.g_dst, bufs.g_tok, ng, (int64_t) dst.size(),
                                                    bufs.xq, bufs.ex_scratch, bufs.parts, cs);
         }
-        // The results' own DMA, now that the resident experts are already running beside it.
+        // The resident experts are in flight; compute the cold ones under them.
+        pool->run_split_multi_native(f, cpu_jobs.data(), (int) cpu_jobs.size());
+        // The results' DMA, now that the resident experts have had the pool's whole duration to run.
         if (has_cpu &&
             (cudaMemcpyAsync(bufs.cpu_parts, h_cpu.data(), cpu_n * N * sizeof(float),
                              cudaMemcpyHostToDevice, cs2) != cudaSuccess ||
@@ -788,6 +788,8 @@ struct Qwen35MoePrefill::Impl {
             err = "qwen35moe prefill: the CPU expert results did not upload";
             return false;
         }
+        // Wait for the launch here; the upload is already running beside whatever of it is left.
+        mark(true);
         // The host waits on the upload's event, which is also what makes the merge's read of it safe.
         if (has_cpu && cudaEventSynchronize(ev_up) != cudaSuccess) {
             err = "qwen35moe prefill: the CPU expert results did not upload";
