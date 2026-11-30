@@ -1011,11 +1011,21 @@ struct Qwen35MoePrefill::Impl {
             return false;
         }
 
-        // ---- the routed experts, one grouped launch per `kExpertRingSlots` distinct experts.  A blob the source
-        // can hand the GPU over PCIe is read where it lies; the rest are staged into the ring, whose slots are
-        // safe to reuse because every copy and launch below is on `cs` and therefore ordered against each other.
+        // ---- the routed experts, one grouped launch per `kExpertRingSlots` distinct experts.  Each blob is
+        // staged into the ring, whose slots are safe to reuse because every copy and launch below is on `cs`
+        // and therefore ordered against each other.
         p_plan.stop();
         Impl::Phase p_stage(this, 8);
+        // BULK (the default): do not take the zero-copy device alias.  Zero-copy lets the grouped kernel read
+        // an expert's weights straight out of host memory over PCIe while it computes, which measured
+        // ~0.6 GB/s on this link - the kernel is latency-bound, not bulk.  Bulk-copying the blob into the ring
+        // first runs at the link's DMA rate (~13 GB/s) and the kernel then reads VRAM.  This is the GLM
+        // prefill's rule: move the weights once, then compute them where they are.  `MNTQ_QM_PREFILL_BULK=0`
+        // restores the alias read (the old behaviour).
+        static const bool bulk = [] {
+            const char* v = std::getenv("MNTQ_QM_PREFILL_BULK");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
         int64_t slot = 0;
         for (size_t b = 0; b < nb; ++b) {
             const size_t g0 = b * (size_t) kExpertRingSlots;
@@ -1023,8 +1033,18 @@ struct Qwen35MoePrefill::Impl {
             h_count_batch[b] = (int32_t) gn;
             for (size_t j = 0; j < gn; ++j) {
                 const int64_t e = h_ord[g0 + j];
-                if (const uint8_t* alias = src->device_alias(l, e)) {
-                    h_ptr[g0 + j] = (unsigned long long) (uintptr_t) alias;
+                if (!bulk) {
+                    if (const uint8_t* alias = src->device_alias(l, e)) {
+                        h_ptr[g0 + j] = (unsigned long long) (uintptr_t) alias;
+                        continue;
+                    }
+                }
+                // GLM's resident rule, applied here: an expert already in the VRAM cache is READ WHERE IT IS.
+                // Copying it into the ring would move bytes that are already on the device, and the copy is the
+                // expensive half of this branch - the ~1698 profiled experts are the ones routed every chunk.
+                const int32_t vs = (cache && host_res) ? host_res[(size_t) l * NE + (size_t) e] : -1;
+                if (vs >= 0 && vs < cache->slots()) {
+                    h_ptr[g0 + j] = (unsigned long long) (uintptr_t) cache->device_slot(vs);
                     continue;
                 }
                 uint8_t* dst = bufs.ring + (size_t) (slot % kExpertRingSlots) * (size_t) lay.max_blob;
@@ -1124,8 +1144,10 @@ bool Qwen35MoePrefill::init(const core::WeightTable& wt, const core::ModelGeomet
         err = "qwen35moe prefill: the CPU experts' upload stream could not be created";
         return false;
     }
+    // The GPU ring path (bulk copy + resident skip) is the default: it measured 1.45x faster than the CPU
+    // pool on this box's link.  `MNTQ_PREFILL_CPU=1` puts the cold experts back on the CPU pool.
     const char* cpu_prefill = std::getenv("MNTQ_PREFILL_CPU");
-    m->pool = cpu_prefill && std::atoi(cpu_prefill) == 0 ? nullptr : pool;
+    m->pool = cpu_prefill && std::atoi(cpu_prefill) != 0 ? pool : nullptr;
     m->prof = std::getenv("MNTQ_PREFILL_PROF") != nullptr;
     m->gdn_floats = gdn_state_floats(g);
     m->gdn_idx.assign((size_t) g.n_layers, -1);
