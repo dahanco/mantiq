@@ -25,12 +25,34 @@ namespace strata::kernels {
 // Input floats must be finite, and their block scales/sums representable in FP16.
 std::size_t native_q8_1_bytes(int n_in, int ncols = 1);
 
+// Interleaved copy of the q8_1 activations (CUDA only). One 16-byte load reads the same code position of 4 or 8
+// verify columns, so a multi-column dot decodes a weight block once instead of once per column. The values are the
+// SAME bytes as the plain q8_1 image, so the result stays bitwise equal to native_mmvq's exact multi-column path.
+// cp is the number of columns packed into one aligned group (2 for <=2, 4 for <=4, 8 otherwise).
+constexpr int native_q8_1_il_cp(int ncols) { return ncols <= 2 ? 2 : ncols <= 4 ? 4 : 8; }
+std::size_t native_q8_1_il_bytes(int n_in, int ncols);
+// Writes the plain q8_1 image AND its interleaved copy in one launch. ncols must be in 2..8.
+void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in, int ncols, void* stream);
+// True when native_mmvq_il has a dedicated kernel for this shape (K-quants / IQ4_XS, 2..8 columns).
+bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) noexcept;
+void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y,
+                    int n_in, int n_out, int ncols, void* stream);
+// Tests/benchmarks: rows per warp (0: the built-in table). -1 restores the environment knob.
+void native_mmvq_il_tune(int rows);
+
 // Layout for ncols > 1. false: llama.cpp's generic multi-column table (upstream), equal to ncols == 1 to
 // float rounding, speed not yet measured. true (default): the ncols == 1 layout, every column bitwise equal to a
 // single-column call. Set before
 // graph capture; captured graphs keep the kernels they captured.
 void native_mmvq_set_multi_exact(bool exact);
 bool native_mmvq_multi_exact();
+
+// B6 rows: hoist each column's Q8_1 activation loads out of the output-row loop, so a weight block's activation
+// is decoded once for R rows instead of R times. Same blocks, same per-(column,row) add order and same warp reduction
+// as the exact multi-column kernel, so every value stays bit-identical. 0 (default) keeps the current kernel;
+// 1 means 2 rows (measured fastest), 2/4/8 select that row count.
+void native_mmvq_set_b6_rows(int mode);
+int native_mmvq_b6_rows();
 
 // One quantization may serve multiple weight matrices sharing the same input.
 // Q8_1 stores FP16 scale and FP16 warp sum of the ORIGINAL float inputs; it does

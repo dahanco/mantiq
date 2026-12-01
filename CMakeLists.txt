@@ -159,10 +159,10 @@ if(STRATA_ENABLE_CUDA)
     if(_base STREQUAL "native" OR _base STREQUAL "all" OR _base STREQUAL "all-major")
       continue()
     endif()
-    if(_base LESS 60)
+    if(_base LESS 50)
       message(FATAL_ERROR
-        "Mantiq needs an NVIDIA GPU of compute capability 6.0 or newer (Pascal experimental, Volta / V100 and the "
-        "RTX 20 / 30 / 40 / 50 series), but CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}'.")
+        "Mantiq needs an NVIDIA GPU of compute capability 5.0 or newer (Maxwell experimental, Pascal, Volta / V100 "
+        "and the RTX 20 / 30 / 40 / 50 series), but CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}'.")
     endif()
   endforeach()
   message(STATUS "Mantiq: CUDA enabled, arch ${CMAKE_CUDA_ARCHITECTURES}")
@@ -519,6 +519,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # EXL3: multiply-adds fused where the source writes them, not after inlining - otherwise a kernel's rounding
     # depends on where the compiler inlined its GEMV, and a verify window's bits stop matching the token path's
     set_source_files_properties(src/kernels/cuda/exl3.cu PROPERTIES COMPILE_OPTIONS "-ffp-contract=on")
+  endif()
+
+  # Interleaved MMVQ: the copy kernel and the K-quant / IQ4_XS IL kernels against the exact multi-column path,
+  # for widths 2..8. Self-contained (synthetic finite blocks), no oracle build needed.
+  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+    add_executable(mmvq_il_parity tools/mmvq_il_parity.cu)
+    target_include_directories(mmvq_il_parity PRIVATE include)
+    target_link_libraries(mmvq_il_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME mmvq_il_parity COMMAND mmvq_il_parity)
+    set_tests_properties(mmvq_il_parity PROPERTIES TIMEOUT 120)
   endif()
 
   set(STRATA_ORACLE_SOURCE_DIR "" CACHE PATH "Pinned llama.cpp source for independent CUDA parity tests")

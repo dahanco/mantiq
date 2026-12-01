@@ -165,6 +165,11 @@ private:
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     bool capture_commit(std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err);
+    // The interleaved q8_1 copy is produced beside xq_ and consumed by the same projections. These wrappers keep
+    // the many call sites in record_window unchanged and pick the exact or interleaved kernel in one place.
+    void quantize_q8_1_cols(const float* x, uint8_t* xq, int n_in, int ncols, void* cs);
+    void proj_cols(const WeightRef* w, const float* x, const uint8_t* xq, float* y, int n_in, int n_out,
+                   int ncols, void* cs);
     static constexpr int kProfPer = 32;              // stamps per layer
     bool prof_on_ = false;
     unsigned long long* prof_ = nullptr;              // device: n_layers * kProfPer + 4 stamps
@@ -224,6 +229,7 @@ private:
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
+    uint8_t* xil_ = nullptr;                                  // interleaved copy, one 8-column slot per chunk
     float *qkv_L_ = nullptr, *h_L_ = nullptr, *gate_L_ = nullptr, *beta_L_ = nullptr;   // per GDN layer
     float *z_ = nullptr, *y_ = nullptr, *y_dummy_ = nullptr;
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *idx_raw_L_ = nullptr;

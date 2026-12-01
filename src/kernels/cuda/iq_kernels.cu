@@ -1731,8 +1731,8 @@ __global__ void __launch_bounds__(WG_THREADS, MT == 2 ? 2 : 1) gemm_iq_f16_group
                     memcpy(&q, qs + j, sizeof(q));
                     const __half2 lo = __floats2half2_rn((float) grid8[q & 0xf], (float) grid8[(q >> 8) & 0xf]);
                     const __half2 hi = __floats2half2_rn((float) grid8[(q >> 4) & 0xf], (float) grid8[q >> 12]);
-                    *reinterpret_cast<__half2*>(o + 32 * blk + j) = __hmul2(d, lo);
-                    *reinterpret_cast<__half2*>(o + 32 * blk + 16 + j) = __hmul2(d, hi);
+                    *reinterpret_cast<__half2*>(o + 32 * blk + j) = strata_hmul2(d, lo);
+                    *reinterpret_cast<__half2*>(o + 32 * blk + 16 + j) = strata_hmul2(d, hi);
                 }
             }
         }

@@ -5,6 +5,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "strata/kernels/dp4a.hpp"   // Maxwell: half2 intrinsic fallbacks
 #include <cmath>
 
 #include <cstdio>
@@ -49,7 +50,7 @@ __device__ __forceinline__ uint32_t i8x2_to_h2(uint32_t x) {
     uint32_t y = ((x & 0xffu) | ((x & 0xff00u) << 8)) ^ 0x00800080u;
     y |= 0x64006400u;
     __half2 h = *reinterpret_cast<__half2*>(&y);
-    h = __hsub2(h, __halves2half2(__float2half(1152.f), __float2half(1152.f)));
+    h = strata_hsub2(h, __halves2half2(__float2half(1152.f), __float2half(1152.f)));
     return *reinterpret_cast<uint32_t*>(&h);
 }
 

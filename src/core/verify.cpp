@@ -145,18 +145,40 @@ bool native_of(const WeightRef* w, const std::string& name, std::string& err) {
 // bitwise equal to a single-column call.
 constexpr int kMmvqMaxCols = 8;
 inline size_t q8_1_col_bytes(int n_in) { return strata::kernels::native_q8_1_bytes(n_in, 1); }
-void quantize_q8_1_cols(const float* x, uint8_t* xq, int n_in, int ncols, void* cs) {
+// One slot of the interleaved scratch per 8-column chunk. A narrower last chunk writes fewer bytes into the same
+// slot; both the writer and the reader derive their layout from the chunk's own column count.
+inline size_t q8_1_il_slot_bytes(int n_in) { return strata::kernels::native_q8_1_il_bytes(n_in, kMmvqMaxCols); }
+bool mmvq_il_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("MNTQ_MMVQ_IL");
+        if (!v) v = std::getenv("STRATA_MMVQ_IL");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+void quantize_q8_1_cols(const float* x, uint8_t* xq, uint8_t* xil, int n_in, int ncols, void* cs) {
     for (int c = 0; c < ncols; c += kMmvqMaxCols) {
         const int cn = std::min(kMmvqMaxCols, ncols - c);
-        strata::kernels::native_quantize_q8_1(x + (size_t) c * n_in, xq + (size_t) c * q8_1_col_bytes(n_in), n_in,
-                                              cn, cs);
+        uint8_t* xc = xq + (size_t) c * q8_1_col_bytes(n_in);
+        if (cn >= 2 && mmvq_il_on())
+            strata::kernels::native_quantize_q8_1_il(x + (size_t) c * n_in, xc,
+                                                      xil + (size_t) (c / kMmvqMaxCols) * q8_1_il_slot_bytes(n_in),
+                                                      n_in, cn, cs);
+        else
+            strata::kernels::native_quantize_q8_1(x + (size_t) c * n_in, xc, n_in, cn, cs);
     }
 }
-void mmvq_cols(int type, const void* weights, const uint8_t* xq, float* y, int n_in, int n_out, int ncols, void* cs) {
+void mmvq_cols(int type, const void* weights, const uint8_t* xq, const uint8_t* xil, float* y,
+               int n_in, int n_out, int ncols, void* cs) {
     for (int c = 0; c < ncols; c += kMmvqMaxCols) {
         const int cn = std::min(kMmvqMaxCols, ncols - c);
-        strata::kernels::native_mmvq(type, weights, xq + (size_t) c * q8_1_col_bytes(n_in),
-                                     y + (size_t) c * n_out, n_in, n_out, cn, cs);
+        const uint8_t* xc = xq + (size_t) c * q8_1_col_bytes(n_in);
+        if (cn >= 2 && mmvq_il_on() && strata::kernels::native_mmvq_il_supported(type, cn, n_out))
+            strata::kernels::native_mmvq_il(type, weights, xc,
+                                            xil + (size_t) (c / kMmvqMaxCols) * q8_1_il_slot_bytes(n_in),
+                                            y + (size_t) c * n_out, n_in, n_out, cn, cs);
+        else
+            strata::kernels::native_mmvq(type, weights, xc, y + (size_t) c * n_out, n_in, n_out, cn, cs);
     }
 }
 // A resident F16 projection: the weight column stride is n_in fp16 elements and the activation is F32 (not the
@@ -176,18 +198,20 @@ void f16_cols(const void* weights, const float* x, float* y, int n_in, int n_out
                                                       y + (size_t) c * n_out, n_out, n_in, n_out, cn, cs);
     }
 }
-// ONE PROJECTION, EITHER FORM: the F32 activation `x` is always produced anyway (`mixed_`/`attn32_`), and the
-// Q8_1 image `xq` is what the quantized path reads.  Routing by the WEIGHT keeps the two column layouts in one
-// place instead of at each of GDN's three call sites.
-void proj_cols(const WeightRef* w, const float* x, const uint8_t* xq, float* y, int n_in, int n_out, int ncols,
-               void* cs) {
-    if (w->kind == WeightKind::F16InF32)
-        f16_cols(w->data, x, y, n_in, n_out, ncols, cs);
-    else
-        mmvq_cols(w->native_type, w->native_data, xq, y, n_in, n_out, ncols, cs);
-}
-
 }  // namespace
+
+// The Verifier wrappers pick the exact or interleaved kernel in one place, so record_window's many projection
+// call sites stay unchanged. An F16-in-F32 pack has no q8_1 image at all and keeps its own path.
+void Verifier::quantize_q8_1_cols(const float* x, uint8_t* xq, int n_in, int ncols, void* cs) {
+    strata::core::quantize_q8_1_cols(x, xq, xil_, n_in, ncols, cs);
+}
+void Verifier::proj_cols(const WeightRef* w, const float* x, const uint8_t* xq, float* y, int n_in, int n_out,
+                         int ncols, void* cs) {
+    if (w->kind == WeightKind::F16InF32)
+        strata::core::f16_cols(w->data, x, y, n_in, n_out, ncols, cs);
+    else
+        strata::core::mmvq_cols(w->native_type, w->native_data, xq, xil_, y, n_in, n_out, ncols, cs);
+}
 
 namespace {
 std::atomic<const Verifier*> g_diag_verifier{nullptr};
@@ -331,6 +355,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
         lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
         xq_ = b.take<uint8_t>(q8_1_col_bytes(max_in) * (size_t) T);   // T columns, strided (ncols stays <= 8)
+        // Interleaved copy, one slot per 8-column chunk (T is the widest window). Only allocated when the flag is
+        // on, so `MNTQ_MMVQ_IL=0` keeps the old arena size and the old kernels byte-for-byte.
+        xil_ = mmvq_il_on() ? b.take<uint8_t>(q8_1_il_slot_bytes(max_in) * (size_t) ((T + 7) / 8)) : nullptr;
         qkv_L_ = b.take<float>(nG * T * C); h_L_ = b.take<float>(nG * T * C);
         gate_L_ = b.take<float>(nG * T * HV); beta_L_ = b.take<float>(nG * T * HV);
         z_ = b.take<float>(T * ZV); y_ = b.take<float>(T * ZV); y_dummy_ = b.take<float>(T * ZV);
@@ -1093,7 +1120,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (head_ != nullptr && head_->loaded()) {
             try {
                 quantize_q8_1_cols(head_mixed_, xq_, (int) N, T, cs);
-                mmvq_cols(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                strata::core::mmvq_cols(head_->type(), head_->weights(), xq_, xil_, head_logits_, (int) N,
+                                        (int) n_vocab_, T, cs);
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();
                 return false;

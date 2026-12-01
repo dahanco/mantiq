@@ -69,7 +69,7 @@ __device__ __forceinline__ __half2 decode2h(uint32_t s0, uint32_t s1) {
         const uint32_t a = bytesum_plus(s0 * 0x83DCD12Du, 0x6400u);
         const uint32_t b = bytesum_plus(s1 * 0x83DCD12Du, 0x6400u);
         const __half2 h = __halves2half2(__ushort_as_half((unsigned short) a), __ushort_as_half((unsigned short) b));
-        return __hfma2(h, __half2half2(__ushort_as_half(0x1eee)), __half2half2(__ushort_as_half(0xc931)));
+        return strata_hfma2(h, __half2half2(__ushort_as_half(0x1eee)), __half2half2(__ushort_as_half(0xc931)));
     } else {
         uint32_t x0 = cb == 1 ? s0 * 0xCBAC1FEDu : s0 * 89226354u + 64248484u;
         uint32_t x1 = cb == 1 ? s1 * 0xCBAC1FEDu : s1 * 89226354u + 64248484u;
@@ -79,7 +79,7 @@ __device__ __forceinline__ __half2 decode2h(uint32_t s0, uint32_t s1) {
                                           __ushort_as_half((unsigned short) (x1 & 0xffffu)));
         const __half2 hi = __halves2half2(__ushort_as_half((unsigned short) (x0 >> 16)),
                                           __ushort_as_half((unsigned short) (x1 >> 16)));
-        return __hadd2(lo, hi);
+        return strata_hadd2(lo, hi);
     }
 }
 template <int cb>
