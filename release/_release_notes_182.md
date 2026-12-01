@@ -38,7 +38,16 @@ runs above produced identical output hashes. Fast Mode is the only lossy option 
 `VERSION` is 1.8.2 in the main tree and both portable packages; the `MNTQ-BUILD.json` version fields are synced.
 Both portable binaries were rebuilt from this tree and embed 1.8.2; `release\_zip_verify.py` confirmed it.
 
+### Build refresh (same version)
+
+The assets on this release were refreshed to include the pipelined expert-staging prefill
+(`MNTQ_QM_PREFILL_PIPE`, default on): the routed-expert H2D staging now runs on a second stream under the
+grouped GEMM, so 590-token prefill rises from ~320 to ~400 tok/s (median 433) and 2K-5K from ~470/460 to
+~560 tok/s, with bit-identical output and unchanged decode. `MNTQ_QM_PREFILL_PIPE=0` restores the serial
+loop. The engine still reports 1.8.2, so the zips below replace the earlier 1.8.2 bytes and their SHA-256
+differs from the first upload.
+
 | File | SHA-256 |
 | --- | --- |
-| `Mantiq-Portable-CPU.zip` | `F096A15CE2B3937F7E9CF167205C2A4708FA2AB856EB7831218A2C14B3DCFCEF` |
-| `Mantiq-Portable-CUDA.zip` | `8EDA853133969646B1FFA2DA03036009B604C6CB0BF007CA288CBCEC986F5E5A` |
+| `Mantiq-Portable-CPU.zip` | `EB60161887623A02651FAE75557939F3FD15C5451B20E6F557151508DB5D95FA` |
+| `Mantiq-Portable-CUDA.zip` | `16D43A164A3E9F2C8796206EF85645266950F9A29D903C8AFDD6C6301834F21F` |
