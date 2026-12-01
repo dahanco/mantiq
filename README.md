@@ -26,12 +26,12 @@ dashboard, and an OpenAI-compatible API &mdash; all in one process, on one machi
 > ## ⚡ Try Mantiq right now &mdash; Windows prebuilt, zero build steps
 > Download, unzip, double-click `START-MNTQ.bat`. The first launch asks which model to fetch &mdash; no compiler, no CUDA toolkit, no Python install, nothing added to `PATH`.
 >
-> | Package | Get it (latest: v1.8.0) | Runs on |
+> | Package | Get it (latest: v1.8.2) | Runs on |
 > | --- | --- | --- |
 > | 🚀 **CUDA** &mdash; full speed | **[Mantiq-Portable-CUDA.zip](https://github.com/dahanco/mantiq/releases/latest/download/Mantiq-Portable-CUDA.zip)** (~600 MB) | NVIDIA GPU, compute capability 7.5+, CUDA 13-capable driver |
 > | 💻 **CPU** &mdash; any 64-bit PC | **[Mantiq-Portable-CPU.zip](https://github.com/dahanco/mantiq/releases/latest/download/Mantiq-Portable-CPU.zip)** (~45 MB) | AVX2 CPU, no GPU needed |
 >
-> Both ship the engine, Python and the dashboard; **models download on first start**. [All releases](https://github.com/dahanco/mantiq/releases) · [v1.8.0 checksums](https://github.com/dahanco/mantiq/releases/tag/v1.8.0)
+> Both ship the engine, Python and the dashboard; **models download on first start**. [All releases](https://github.com/dahanco/mantiq/releases) · [v1.8.2 checksums](https://github.com/dahanco/mantiq/releases/tag/v1.8.2)
 
 ## Measured speed: decode, same model, same PC
 
@@ -45,11 +45,13 @@ dashboard, and an OpenAI-compatible API &mdash; all in one process, on one machi
 Tokens per second, decoding only, on one file: `Qwopus3.6-35B-A3B-Coder-MTP-Q4_K_M.gguf` (Qwen 35B-A3B MoE, Q4_K_M),
 RTX 3070 8 GB, i7-12700K, 32 GB RAM, Windows. Mantiq ran its CUDA path; the llama.cpp build at hand is Vulkan-only (no
 `ggml-cuda.dll`), and `-ncmoe 32` was the best of a 28-38 sweep because 20.2 GiB of weights do not fit in 8 GB of VRAM.
-Reading the prompt is the other half of the story. The batched Qwen MoE prompt path now sizes its chunk to the free
-VRAM (4096 tokens on an 8 GB card; up to 8192 where it fits), raising the 5311-token test prompt from 295.7 tok/s at
-the old fixed 2048-token chunk to 301-309 tok/s. llama.cpp CUDA reads the same prompt at 356.4 tok/s (`pp5312`), so
-Mantiq is now roughly 13-15% behind on prefill instead of 17%. Generating the answer - what a person waiting at the
-keyboard sees - is where the gap goes the other way.
+Reading the prompt is the other half of the story. The batched Qwen MoE prompt path sizes its chunk to the free
+VRAM (up to 8192 where it fits) and pipelines the expert staging: the routed-expert H2D copy runs on a second stream
+under the grouped GEMM, so the 5311-token test prompt reads at ~565 tok/s (575 with a single chunk) instead of ~460,
+and short prompts improve most - the 590-token prompt goes from ~320 to ~400 tok/s (median 433). The output stays
+bit-identical, and `MNTQ_QM_PREFILL_PIPE=0` restores the serial staging. llama.cpp CUDA with a matched `-ub 2048`
+reads the same 5312-token prompt at ~919-1013 tok/s, so Mantiq is at parity on short prompts and still behind on
+long ones; generating the answer - what a person waiting at the keyboard sees - is where decode goes the other way.
 
 Mantiq is an inference engine. It is not a wrapper around someone else's runtime, and it is not a model server that
 hands the work to a library: it *is* the runtime - the kernels, the memory tiers, the tuner, the server and the
