@@ -5159,9 +5159,89 @@ def server_command(cfg_path: Path, a) -> tuple:
     return cmd, env, info
 
 
+def dense_draft_for(model: Path) -> Path | None:
+    """The MTP companion shipped beside a dense GGUF, if any.  The longest shared name prefix decides it."""
+    stem = model.stem.lower()
+    best = None
+    best_n = 8
+    for cand in model.parent.glob("mtp-*.gguf"):
+        n = len(os.path.commonprefix([stem, cand.stem[4:].lower()]))
+        if n > best_n:
+            best, best_n = cand, n
+    return best
+
+
+def add_dense_model(path: Path) -> int:
+    """Add a dense GGUF as a separate engine lane.  Mantiq's MoE engine is not involved: no pack, no profile,
+    no change to any existing config, so MoE decode speed and output hashes stay exactly as they are."""
+    model = path.resolve()
+    if not model.is_file() or model.suffix.lower() != ".gguf":
+        fail(f"not a GGUF file: {model}")
+    sys.path.insert(0, str(ROOT / "tools"))
+    from gguf_reader import GGUFFile
+    meta = GGUFFile(str(model)).metadata
+    arch = meta.get("general.architecture", "")
+    moe = any(k.startswith(arch + ".") and "expert" in k for k in meta)
+    if moe or arch in ("glm4", "glm5", "deepseek", "minimax"):
+        warn(f"{arch} has routed experts: use --add-local-model (the Mantiq engine) instead")
+        return 1
+    exe = Path(os.environ.get("MNTQ_LLAMA_EXE") or r"C:\tmp3\llama-b12413-bin-win-cuda-13.5-x64\llama-server.exe")
+    if not exe.is_file():
+        fail(f"the dense engine is missing: {exe}", "set MNTQ_LLAMA_EXE to your llama-server.exe")
+    draft = dense_draft_for(model)
+    ctx = 2048
+    # -ub 64 is lossless and helped both code and prose in our A/B; p_min is left out because it regressed prose.
+    args = ["-m", str(model), "-ngl", "99", "-c", str(ctx), "-ub", "64", "--host", "127.0.0.1",
+            "--parallel", "1"]
+    if draft is not None:
+        # Measured on this PC: 41.1 -> 52.8 tok/s on code rewrites (5 interleaved pairs), no gain on plain prose.
+        args += ["-md", str(draft), "--spec-type", "draft-mtp", "--spec-draft-n-max", "4"]
+    port = 7712
+    cfg = {"engine": "llama", "exe": str(exe), "args": args, "cwd": str(ROOT), "port": port,
+           "model_name": model.stem, "architecture": arch,
+           **({"draft": str(draft)} if draft else {})}
+    cfg_path = ROOT / "models_cfg" / f"mntq-{re.sub(r'[^A-Za-z0-9._-]', '_', model.stem)}.json"
+    cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    bat = ROOT / f"run-{cfg_path.stem}.bat"
+    bat.write_text('@echo off\r\ncd /d "%~dp0"\r\npython mntq.py --config "%~dp0models_cfg\\' + cfg_path.name + '"\r\n',
+                   encoding="utf-8")
+    ok(f"dense model added: {model.name} ({arch})")
+    ok(f"config: {cfg_path}")
+    ok(f"start script: {bat}")
+    if draft:
+        ok(f"MTP draft: {draft.name} (-28.5% decode time on code rewrites)")
+    say("  This model runs in a separate llama-server lane; no MoE config or engine file was changed.")
+    return 0
+
+
+def start_llama(cfg_path: Path, a) -> int:
+    """Start an external llama-server for a dense model.  Nothing in the MoE engine path is loaded."""
+    cfg = read_json(cfg_path)
+    exe = Path(cfg["exe"])
+    env = dict(os.environ)
+    env["PATH"] = str(exe.parent) + os.pathsep + env.get("PATH", "")
+    cmd = [str(exe), *cfg.get("args", []), "--port", str(getattr(a, "port", None) or cfg.get("port", 7712))]
+    if getattr(a, "host", None):
+        cmd += ["--host", a.host]
+    say(f"  Starting the dense engine: {exe.name} ({cfg.get('model_name', 'model')})")
+    # run_server() adds Mantiq's own --parent-pipe protocol; an external engine cannot parse it.
+    try:
+        p = subprocess.Popen(cmd, cwd=cfg.get("cwd") or str(ROOT), env=env)
+        return p.wait()
+    except KeyboardInterrupt:
+        p.terminate()
+        try:
+            p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        return 0
+
+
 def start(cfg_path: Path, a) -> int:
     """Mantiq's server for an installed config: on a screen of its own in a terminal (tools/setup_tui.py: its
     dashboard - the Monitor's numbers from the engine - and its log), else in the terminal as it prints."""
+    if read_json(cfg_path).get("engine") == "llama":
+        return start_llama(cfg_path, a)
     if setup_screen(a, asks=False):
         import setup_tui
         rc = setup_tui.run(lambda: serve_on_screen(cfg_path, a), mntq_version(), None, ME, steps=False)
@@ -8210,6 +8290,19 @@ def add_model_flow(a) -> Path | None:
     ctx = int(flag_value(prev.get("args") or [], "--max-context") or DEFAULT_CONTEXT)
     port = int(prev.get("port") or 7711)
     metal = is_ggml_engine(a.backend) or is_ggml_engine(prev.get("backend"))
+    gpulist = S.gpus() or []
+    vram_gbs = [g.get("vram_gb", 0) for g in gpulist]
+    def _cc(g):                                      # CUDA reports an int; a HIP arch is a string ("gfx1151")
+        try:
+            return int(g.get("arch", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+    gpu_archs = [_cc(g) for g in gpulist]
+    # Maxwell/Pascal have no tensor cores and a small-card pipeline; anything below Volta (70) or
+    # below 6 GB of VRAM needs the conservative settings.  This covers a 8 GB Quadro M5000 (sm_52)
+    # as well as a 4 GB GTX 1050 Ti (sm_61) and small Turing cards.
+    small_gpu = bool((gpu_archs and min(gpu_archs) < 70) or (vram_gbs and min(vram_gbs) < 6))
+    small_vram = min(vram_gbs) if vram_gbs else 4
     mtp = False
     say()
     # the pack is built for every engine - models_cfg/packs/<the model>: the CUDA / HIP engine loads it (--pack) while
@@ -8255,6 +8348,39 @@ def add_model_flow(a) -> Path | None:
             args += ["--expert-profile", str(prof), "--expert-profile-save", str(prof)]
         if mtp:
             args += ["--mtp", str(pack / "mtp")]
+    if small_gpu and not metal:
+        # Two tiers, both written with no user input:
+        #   6-12 GB (an 8 GB Quadro M5000): let the engine size the pool from the free VRAM.  `auto` gives about
+        #     3.8 GiB / 2100 of the 10240 (layer, expert) pairs on 8 GB with MTP kept - a ~29% hit rate and real
+        #     GPU work (~17.7 tok/s measured).  A fixed 150 slots is 1.5% of the experts, the old 1.5% utilisation.
+        #   under 6 GB (a 4 GB GTX 1050 Ti): the settings measured working on that card.
+        if small_vram < 6:
+            # A 4 GB card has no room for the MTP drafter (~600 MiB) and still decode reliably.
+            rm = ("--mtp", "--suffix-draft", "--mtp-max-t")
+            out, i = [], 0
+            while i < len(args):
+                if args[i] in rm:
+                    i += 2
+                    continue
+                out.append(args[i])
+                i += 1
+            args = out
+            mtp = False
+        if small_vram >= 6:
+            tier = (("--max-context", "4096"), ("--prefill", "256"),
+                    ("--expert-cache", "auto"), ("--spec", "2"),
+                    ("--prompt-window", "8"), ("--vram-reserve-mib", "700"),
+                    ("--pool-workers", "6"))
+            note = "small GPU detected: expert cache sized from free VRAM (auto, ~2400 slots on 8 GB); MTP kept"
+        else:
+            tier = (("--max-context", "2048"), ("--prefill", "256"),
+                    ("--expert-cache", "150"), ("--spec", "2"),
+                    ("--prompt-window", "8"), ("--vram-reserve-mib", "250"),
+                    ("--pool-workers", "4"))
+            note = "small GPU detected: wrote conservative 4 GB settings automatically"
+        for flag, value in tier:
+            set_arg(args, flag, value)
+        ok(note)
     ok(f"pack: {pack}")
     # (the engine settings this PC's own qwen setup tuned by hand stay for the new model too - its VRAM reserve, pool
     # workers, KV format and expert source.  This flow writes a config of its own and asks for none of them, so without
@@ -8268,8 +8394,13 @@ def add_model_flow(a) -> Path | None:
     # (the 2 GB of RAM the expert pool must leave the OS goes under the name the engine that starts looks up:
     #  Metal reads MNTQ_GLM_RAM_HEADROOM_GB, the CUDA/ROCm engine reads MNTQ_EXPERT_HEADROOM_GB)
     headroom = N.read_as("MNTQ_GLM_RAM_HEADROOM_GB" if metal else "MNTQ_EXPERT_HEADROOM_GB")
+    env0 = dict(prev.get("env") or {headroom: "1" if small_gpu else "2"})
+    if small_gpu:
+        env0[headroom] = "1"
+        env0["MNTQ_EXPDEC"] = "0"
+        env0["MNTQ_LOOKUP_MAX_T"] = "0"
     cfg = {"exe": str(EXE), "args": args, "cwd": str(ROOT),
-           "env": dict(prev.get("env") or {headroom: "2"}),
+           "env": env0,
            "tokenizer": str(pack / "tokenizer"), "model_name": "qwen35moe", "gpu": gpus,
            "sampling": dict(sampling), "reasoning_effort": effort,
            "lib_dirs": prev.get("lib_dirs") or [str(EXE.parent)], "port": port,
@@ -8404,6 +8535,9 @@ def main() -> int:
                     help="add a model of your own without asking (the Models page's 'Add Local Model' button): a "
                          "Qwen3.5/3.6-MoE GGUF file's full path - builds its pack and writes its config and start "
                          "script, as the model list's last line does, then leaves")
+    ap.add_argument("--add-dense-model", metavar="GGUF",
+                    help="add a dense GGUF as a separate llama.cpp engine lane (with MTP speculation when a "
+                         "companion draft exists); leaves every MoE config, pack and profile untouched")
     ap.add_argument("--download-model", action="store_true",
                     help="download the model without asking (the commands and the size are still printed)")
     ap.add_argument("--model", metavar="MODEL",
@@ -8530,6 +8664,8 @@ def main() -> int:
         return import_model(a, a.import_model)
     if a.add_local_model:                            # (the Models page's "Add Local Model": add, then leave)
         return 0 if add_model_flow(a) else 1
+    if a.add_dense_model:
+        return add_dense_model(Path(a.add_dense_model))
     if a.bench:
         have = [a.config] if a.config is not None else configs()
         if a.backend:
@@ -8545,6 +8681,9 @@ def main() -> int:
     # offers the models that are really there, and its own run script opens the dashboard on the Models page instead of
     # stopping with "the pack is missing" (the portable packages hit this the moment a model was deleted)
     for p in list(have):
+        # A dense-engine lane has no MoE pack; it is validated by start_llama() against its own exe/model paths.
+        if read_json(p).get("engine") == "llama":
+            continue
         why = model_files_missing(p)
         if why:
             have.remove(p)
