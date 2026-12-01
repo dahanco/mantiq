@@ -240,7 +240,7 @@ struct Buffers {
     uint8_t* sh_q8_1 = nullptr;      ///< the shared expert's q8_1 activation image, kSharedCols columns
     uint8_t* xq = nullptr;           ///< (T) the routed experts' q8_1 activation rows, n_embd/32 blocks each
     uint8_t* ex_scratch = nullptr;   ///< native_expert_scratch_bytes(T*top_k, n_ff)
-    uint8_t* ring = nullptr;         ///< kExpertRingSlots staged expert blobs, expert_layout().max_blob apart
+    uint8_t* ring = nullptr;         ///< 2 * kExpertRingSlots staged expert blobs (two ping-pong halves), max_blob apart
     unsigned long long* g_ptr = nullptr;  ///< (n_expert) each distinct expert's device blob address
     int32_t* g_start = nullptr;      ///< (n_expert + 1) group -> its first entry, in group order
     int32_t* g_count = nullptr;      ///< (batches) the groups each staged batch runs
@@ -309,7 +309,7 @@ void carve_chunk(int64_t T, const core::ModelGeometry& g, int64_t k, int64_t qsa
     b.xq = (uint8_t*) o.take_bytes((size_t) T * (N / 32) * 36);
     b.ex_scratch =
         (uint8_t*) o.take_bytes(strata::kernels::native_expert_scratch_bytes((int64_t) ENT, (int64_t) FF));
-    b.ring = (uint8_t*) o.take_bytes((size_t) kExpertRingSlots * max_blob);
+    b.ring = (uint8_t*) o.take_bytes((size_t) (2 * kExpertRingSlots) * max_blob);
     b.g_ptr = o.take<unsigned long long>(NE);
     b.g_start = o.take<int32_t>(NE + 1);
     b.g_count = o.take<int32_t>((size_t) (NE + (size_t) kExpertRingSlots - 1) / (size_t) kExpertRingSlots);
@@ -380,6 +380,10 @@ struct Qwen35MoePrefill::Impl {
     cudaStream_t cs = nullptr;
     cudaStream_t cs2 = nullptr;   ///< the CPU results' upload: its own stream so the DMA runs beside the experts
     cudaEvent_t ev_up = nullptr;  ///< marks that upload's completion on `cs2`
+    // The expert-blob staging pipeline: two ring halves, each with "landed on cs2" and "the GEMM that read it is
+    // done".  `cs2` stages half p+1 while `cs` computes half p.
+    cudaEvent_t ev_stage[2] = {nullptr, nullptr};
+    cudaEvent_t ev_free[2] = {nullptr, nullptr};
     Gemm gemm;
     uint8_t* arena = nullptr;
     size_t arena_bytes = 0;
@@ -425,6 +429,11 @@ struct Qwen35MoePrefill::Impl {
     bool prof = false;
     double t_ph[kNPhase] = {};
     int64_t n_ph[kNPhase] = {};
+    // MNTQ_QM_PREFILL_DMA only: split `moe_stage` into the expert blobs' H2D staging and the grouped launches.
+    // The syncs it adds do not change the ordering (everything is already on `cs`), only the accounting.
+    bool dma_prof = false;
+    double dma_ms = 0.0, kern_ms = 0.0;
+    int64_t dma_copies = 0, dma_kernels = 0;
     /// A scoped (or explicitly stopped) timer.  Both ends synchronize the stream, so the host clock charges
     /// every microsecond of queued GPU work to the phase that issued it.  `stop()` exists for the MoE half,
     /// whose stages are separated by host work rather than by a scope.
@@ -450,6 +459,10 @@ struct Qwen35MoePrefill::Impl {
         if (arena != nullptr) cudaFree(arena);
         if (cs2 != nullptr) cudaStreamDestroy(cs2);
         if (ev_up != nullptr) cudaEventDestroy(ev_up);
+        for (int p = 0; p < 2; ++p) {
+            if (ev_stage[p] != nullptr) cudaEventDestroy(ev_stage[p]);
+            if (ev_free[p] != nullptr) cudaEventDestroy(ev_free[p]);
+        }
     }
 
     /// One half's read under the plain-residual architecture: `mixed = rms_norm(R, w)` - the lone RMSNorm
@@ -1035,11 +1048,99 @@ struct Qwen35MoePrefill::Impl {
             const char* v = std::getenv("MNTQ_QM_PREFILL_BULK");
             return v == nullptr || std::atoi(v) != 0;
         }();
+        // ---- THE STAGING PIPELINE (the default).  The expert blobs a chunk routes to are ~17.5 GiB for a
+        // Qwopus3.6 prompt and move at PCIe's ~13 GB/s REGARDLESS of prompt length: 590 tokens route to nearly
+        // the same ~256 distinct experts per layer as 5311 do.  At short prompts the copy, not the GEMM, is the
+        // long pole, and the serial loop runs copy -> launch -> copy -> launch, leaving the GPU idle for every
+        // copy.  The ping-pong stages batch b+1 into the other ring half on `cs2` while batch b's grouped GEMM
+        // runs on `cs`.  The arithmetic and the launch order are unchanged, so the output stays bit-identical.
+        // `MNTQ_QM_PREFILL_PIPE=0` restores the serial loop (and its DMA/GEMM split diagnostic).
+        static const bool pipe = [] {
+            const char* v = std::getenv("MNTQ_QM_PREFILL_PIPE");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        if (pipe && nb > 0) {
+            const size_t half = (size_t) kExpertRingSlots;
+            // Both halves start free: the plan phase's stop() drained `cs`.
+            cudaEventRecord(ev_free[0], cs);
+            cudaEventRecord(ev_free[1], cs);
+            // Stage batch `b` into half `p` on `cs2`: wait until the GEMM that last read that half is done, copy
+            // the blobs, publish the addresses, then mark the half landed.
+            auto stage_batch = [&](size_t b, int p) -> bool {
+                const size_t g0 = b * (size_t) kExpertRingSlots;
+                const size_t gn = std::min(half, nd - g0);
+                h_count_batch[b] = (int32_t) gn;
+                cudaStreamWaitEvent(cs2, ev_free[p]);
+                for (size_t j = 0; j < gn; ++j) {
+                    const int64_t e = h_ord[g0 + j];
+                    if (!bulk) {
+                        if (const uint8_t* alias = src->device_alias(l, e)) {
+                            h_ptr[g0 + j] = (unsigned long long) (uintptr_t) alias;
+                            continue;
+                        }
+                    }
+                    // GLM's resident rule, applied here: an expert already in the VRAM cache is READ WHERE IT IS.
+                    const int32_t vs = (cache && host_res) ? host_res[(size_t) l * NE + (size_t) e] : -1;
+                    if (vs >= 0 && vs < cache->slots()) {
+                        h_ptr[g0 + j] = (unsigned long long) (uintptr_t) cache->device_slot(vs);
+                        continue;
+                    }
+                    uint8_t* dst = bufs.ring + (p * half + j) * (size_t) lay.max_blob;
+                    const uint8_t* hb = src->blob(l, e);
+                    if (hb == nullptr || !src->stable(l, e)) {
+                        // `h_stage` is reused by the next expert, so this copy stays blocking (rare: the part of
+                        // the mapping that is not in the resident tier).
+                        if (h_stage.size() < (size_t) el.bytes) h_stage.resize((size_t) el.bytes);
+                        if (!src->copy_blob(l, e, h_stage.data()) ||
+                            cudaMemcpy(dst, h_stage.data(), (size_t) el.bytes, cudaMemcpyHostToDevice) !=
+                                cudaSuccess) {
+                            err = "qwen35moe prefill: layer " + std::to_string(l) + " expert " +
+                                  std::to_string(e) + " could not be read";
+                            return false;
+                        }
+                    } else if (cudaMemcpyAsync(dst, hb, (size_t) el.bytes, cudaMemcpyHostToDevice, cs2) !=
+                               cudaSuccess) {
+                        err = "qwen35moe prefill: an expert stage copy failed";
+                        return false;
+                    }
+                    h_ptr[g0 + j] = (unsigned long long) (uintptr_t) dst;
+                }
+                if (cudaMemcpyAsync(bufs.g_ptr + g0, h_ptr.data() + g0, gn * sizeof(unsigned long long),
+                                    cudaMemcpyHostToDevice, cs2) != cudaSuccess ||
+                    cudaMemcpyAsync(bufs.g_count + b, &h_count_batch[b], sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, cs2) != cudaSuccess) {
+                    err = "qwen35moe prefill: the expert addresses did not upload";
+                    return false;
+                }
+                cudaEventRecord(ev_stage[p], cs2);
+                return true;
+            };
+            // Compute batch `b` in half `p` on `cs`: wait for the half, run the grouped launch, mark it free.
+            auto compute_batch = [&](size_t b, int p) {
+                const size_t g0 = b * (size_t) kExpertRingSlots;
+                const size_t gn = std::min(half, nd - g0);
+                cudaStreamWaitEvent(cs, ev_stage[p]);
+                strata::kernels::native_expert_grouped(el, bufs.g_ptr + g0, bufs.g_start + g0, bufs.g_count + b,
+                                                       bufs.g_dst, bufs.g_tok, (int64_t) gn,
+                                                       (int64_t) ENT, bufs.xq,
+                                                       bufs.ex_scratch, bufs.parts, cs);
+                cudaEventRecord(ev_free[p], cs);
+            };
+            if (!stage_batch(0, 0)) return false;
+            for (size_t b = 0; b < nb; ++b) {
+                if (b + 1 < nb && !stage_batch(b + 1, (int) ((b + 1) & 1))) return false;
+                compute_batch(b, (int) (b & 1));
+            }
+        } else {
+        // ---- THE SERIAL FALLBACK (MNTQ_QM_PREFILL_PIPE=0): the stock loop, kept as the A/B arm and as the only
+        // place the `MNTQ_QM_PREFILL_DMA` copy/GEMM split is meaningful.
         int64_t slot = 0;
         for (size_t b = 0; b < nb; ++b) {
             const size_t g0 = b * (size_t) kExpertRingSlots;
             const size_t gn = std::min((size_t) kExpertRingSlots, nd - g0);
             h_count_batch[b] = (int32_t) gn;
+            Clock::time_point _t0;
+            if (dma_prof) { cudaStreamSynchronize(cs); _t0 = Clock::now(); }
             for (size_t j = 0; j < gn; ++j) {
                 const int64_t e = h_ord[g0 + j];
                 if (!bulk) {
@@ -1082,11 +1183,24 @@ struct Qwen35MoePrefill::Impl {
                 err = "qwen35moe prefill: the expert addresses did not upload";
                 return false;
             }
+            if (dma_prof) {
+                cudaStreamSynchronize(cs);
+                const Clock::time_point _t1 = Clock::now();
+                dma_ms += std::chrono::duration<double, std::milli>(_t1 - _t0).count();
+                dma_copies += (long long) gn;
+                _t0 = _t1;
+            }
             strata::kernels::native_expert_grouped(el, bufs.g_ptr + g0, bufs.g_start + g0, bufs.g_count + b,
                                                    bufs.g_dst, bufs.g_tok, (int64_t) gn,
                                                    (int64_t) ENT, bufs.xq,
                                                    bufs.ex_scratch, bufs.parts, cs);
+            if (dma_prof) {
+                cudaStreamSynchronize(cs);
+                kern_ms += std::chrono::duration<double, std::milli>(Clock::now() - _t0).count();
+                ++dma_kernels;
+            }
         }
+        }  // end serial fallback
         p_stage.stop();
         Impl::Phase p_combm(this, 9);
 
@@ -1149,7 +1263,11 @@ bool Qwen35MoePrefill::init(const core::WeightTable& wt, const core::ModelGeomet
     m->chunk = chunk;
     m->cs = (cudaStream_t) stream;
     if (cudaStreamCreateWithFlags(&m->cs2, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaEventCreateWithFlags(&m->ev_up, cudaEventDisableTiming) != cudaSuccess) {
+        cudaEventCreateWithFlags(&m->ev_up, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&m->ev_stage[0], cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&m->ev_stage[1], cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&m->ev_free[0], cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&m->ev_free[1], cudaEventDisableTiming) != cudaSuccess) {
         err = "qwen35moe prefill: the CPU experts' upload stream could not be created";
         return false;
     }
@@ -1158,6 +1276,7 @@ bool Qwen35MoePrefill::init(const core::WeightTable& wt, const core::ModelGeomet
     const char* cpu_prefill = std::getenv("MNTQ_PREFILL_CPU");
     m->pool = cpu_prefill && std::atoi(cpu_prefill) != 0 ? pool : nullptr;
     m->prof = std::getenv("MNTQ_PREFILL_PROF") != nullptr;
+    m->dma_prof = std::getenv("MNTQ_QM_PREFILL_DMA") != nullptr;
     m->gdn_floats = gdn_state_floats(g);
     m->gdn_idx.assign((size_t) g.n_layers, -1);
     m->qsa_idx.assign((size_t) g.n_layers, -1);
@@ -1336,6 +1455,11 @@ bool Qwen35MoePrefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::
             std::fprintf(stderr, "  %-16s %9.0f ms\n", rn[i], m.rr_ms[i]);
         std::fprintf(stderr, "  %-16s %9.0f ms  (of the shared expert above; the rest is its GPU tail)\n",
                      "shared host", m.rr_host_ms);
+        if (m.dma_prof) {
+            std::fprintf(stderr,
+                         "  expert staging split: dma %.0f ms (%lld copies), grouped %.0f ms (%lld kernels)\n",
+                         m.dma_ms, (long long) m.dma_copies, m.kern_ms, (long long) m.dma_kernels);
+        }
     }
     return true;
 }
