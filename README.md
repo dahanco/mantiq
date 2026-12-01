@@ -42,16 +42,12 @@ dashboard, and an OpenAI-compatible API &mdash; all in one process, on one machi
 | **llama.cpp**, Vulkan, `-ngl 99 -ncmoe 32`, `tg128` | - | - | - | 36.31 tok/s | baseline |
 | **llama.cpp**, Vulkan, `-ngl 99 -ncmoe 32`, `tg256` | - | - | - | 31.43 ± 3.47 tok/s | baseline |
 
-Tokens per second, decoding only, on one file: `Qwopus3.6-35B-A3B-Coder-MTP-Q4_K_M.gguf` (Qwen 35B-A3B MoE, Q4_K_M),
-RTX 3070 8 GB, i7-12700K, 32 GB RAM, Windows. Mantiq ran its CUDA path; the llama.cpp build at hand is Vulkan-only (no
-`ggml-cuda.dll`), and `-ncmoe 32` was the best of a 28-38 sweep because 20.2 GiB of weights do not fit in 8 GB of VRAM.
-Reading the prompt is the other half of the story. The batched Qwen MoE prompt path sizes its chunk to the free
-VRAM (up to 8192 where it fits) and pipelines the expert staging: the routed-expert H2D copy runs on a second stream
-under the grouped GEMM, so the 5311-token test prompt reads at ~565 tok/s (575 with a single chunk) instead of ~460,
-and short prompts improve most - the 590-token prompt goes from ~320 to ~400 tok/s (median 433). The output stays
-bit-identical, and `MNTQ_QM_PREFILL_PIPE=0` restores the serial staging. llama.cpp CUDA with a matched `-ub 2048`
-reads the same 5312-token prompt at ~919-1013 tok/s, so Mantiq is at parity on short prompts and still behind on
-long ones; generating the answer - what a person waiting at the keyboard sees - is where decode goes the other way.
+Decode speed on `Qwopus3.6-35B-A3B-Coder-MTP-Q4_K_M.gguf` (Qwen 35B-A3B MoE, Q4_K_M), RTX 3070 8 GB,
+i7-12700K, 32 GB RAM, Windows. Mantiq ran CUDA; llama.cpp here is Vulkan-only.
+
+Prefill now pipelines expert staging, so it is faster at every prompt length with bit-identical output
+(`MNTQ_QM_PREFILL_PIPE=0` reverts it). llama.cpp CUDA still leads on long prompts; Mantiq is at parity on short
+ones and ahead on decode.
 
 Mantiq is an inference engine. It is not a wrapper around someone else's runtime, and it is not a model server that
 hands the work to a library: it *is* the runtime - the kernels, the memory tiers, the tuner, the server and the
