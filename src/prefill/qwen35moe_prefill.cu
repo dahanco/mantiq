@@ -55,7 +55,16 @@ constexpr int64_t kMinPrefillChunk = 256;
 // Room left outside the arena for what is allocated after it (cuBLAS state, the verify window, the commit
 // graph).  The driver reserves its own `--vram-reserve-mib` above this; here the check is against what is
 // actually free when the arena is carved, so an over-subscribed WDDM allocation cannot silently page.
-constexpr uint64_t kArenaHeadroomBytes = 256ull << 20;
+// VRAM headroom held back from the chunk arena. 256 MiB is the safe default; on a tight card
+// `MNTQ_QM_PREFILL_HEADROOM_MIB` can shrink it so a larger prefill chunk fits. A named `MNTQ_*` knob is
+// preferred over a silent reduction: failing to allocate a bigger chunk is loud, not slow.
+uint64_t arena_headroom_bytes() {
+    if (const char* v = std::getenv("MNTQ_QM_PREFILL_HEADROOM_MIB"); v && *v) {
+        const double mib = std::atof(v);
+        if (mib >= 0.0) return (uint64_t) (mib * (double) (1ull << 20));
+    }
+    return 256ull << 20;
+}
 // The blobs a layer's routed experts are staged into when the source cannot hand the GPU a device address
 // over PCIe (`ExpertSource::device_alias`) - `kExpertRingSlots` of them at once, so a layer with more distinct
 // routed experts than this takes several grouped launches.  Bounded deliberately: the alternative is one
@@ -1168,7 +1177,7 @@ bool Qwen35MoePrefill::init(const core::WeightTable& wt, const core::ModelGeomet
         bytes = bytes_needed(g, ss, chunk);
         size_t free_b = 0, total_b = 0;
         const bool roomy = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-                           (uint64_t) free_b >= bytes + kArenaHeadroomBytes;
+                           (uint64_t) free_b >= bytes + arena_headroom_bytes();
         Alloc o;
         if (roomy && cudaMalloc(&m->arena, bytes) == cudaSuccess) {
             m->arena_bytes = (size_t) bytes;

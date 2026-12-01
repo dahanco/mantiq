@@ -5195,6 +5195,22 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    // Fast Mode (opt-in and LOSSY): a Q2_K shadow sidecar built by tools/shadow_pack.py supplies the routed
+    // expert bytes; every dense weight still comes from the original GGUF. The layout must be swapped HERE,
+    // before any source, cache slot or staging buffer is sized, so all consumers pick up the smaller Q2_K blob
+    // geometry and dispatch on ggml type 10 (Q2_K), which the native expert paths already support.
+    std::string shadow_dir;
+    if (const char* sv = std::getenv("MNTQ_SHADOW"); sv && *sv) {
+        shadow_dir = sv;
+        if (!strata::kernels::cpu::expert_layout_load(shadow_dir, g0.n_layers, g0.n_expert, err,
+                                                      g0.n_embd, g0.n_ff)) {
+            std::fprintf(stderr, "mntq generate: MNTQ_SHADOW: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "mntq generate: Fast Mode (opt-in, lossy): Q2_K expert shadow %s (%llu MiB)\n",
+                     shadow_dir.c_str(),
+                     (unsigned long long) (strata::kernels::cpu::expert_layout().total >> 20));
+    }
     const bool native_pack = strata::kernels::cpu::expert_layout().native;
     // **A NATIVE PACK IS SERVED FROM THE VERIFY-WINDOW BLOCK, NOT FROM THE ARTIFACT-SHAPED `--serve` ONE.**  That
     // block's request loop goes through `glm_prefill.cu` (a N=2560 / HC=4 / K=10 batched prompt path) and the MTP
@@ -5712,11 +5728,22 @@ int main(int argc, char** argv) {
     const bool gguf_capable = native_pack && !o.mmap_experts && !o.native_preset.empty() &&
                               !std::filesystem::exists(std::filesystem::path(o.pack) / "experts.bin") &&
                               !strata::kernels::cpu::expert_layout().gguf_off.empty();
-    const bool from_gguf = gguf_capable &&
+    const bool from_gguf = shadow_dir.empty() && gguf_capable &&
         (o.experts_from_gguf == "on" ||
          (o.experts_from_gguf == "auto" &&
           strata::core::expert_ram_room() < strata::kernels::cpu::expert_layout().total + (2ull << 30)));
-    if (from_gguf) {
+    if (!shadow_dir.empty()) {
+        // Keep the normal tiering: the smaller Q2_K blobs go into the pinned RAM arena and then the VRAM LRU.
+        // A plain mmap source loses the RAM tier and measured 25% SLOWER than the original 4-bit experts
+        // (`shadow_ab.ps1`); the bytes saved only pay off when they stay on the fast side of PCIe.
+        if (!arena_src.open(shadow_dir, g.n_layers, g.n_expert, /*threads=*/6, err)) {
+            std::fprintf(stderr, "mntq generate: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "mntq generate: Q2_K shadow in the expert arena: %s\n",
+                     arena_src.note().c_str());
+        srcp = &arena_src;
+    } else if (from_gguf) {
         if (!gguf_src.open(o.native_preset, g.n_layers, g.n_expert, (int64_t) strata::kernels::cpu::MAXT * K, err)) {
             std::fprintf(stderr, "mntq generate: %s\n", err.c_str());
             return 1;
@@ -5954,7 +5981,10 @@ int main(int argc, char** argv) {
         // so a chunk that still cannot fit is halved rather than paged to system memory under WDDM.
         if (qm_prompt && o.prefill_chunk > 0) {
             const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
-            const int64_t min_slots = 256;
+            // expert-cache floor left after reserving the prompt arena. `MNTQ_QM_PREFILL_MIN_SLOTS` can lower
+            // it (default 256) so a larger prefill chunk is tried on a tight card; allocation still fails loudly.
+            const int64_t min_slots =
+                (std::getenv("MNTQ_QM_PREFILL_MIN_SLOTS") ? std::atoll(std::getenv("MNTQ_QM_PREFILL_MIN_SLOTS")) : 256);
             const int64_t ceiling = o.prefill_auto ? 8192 : std::min<int64_t>(o.prefill_chunk, 8192);
             int64_t fit = 256;
             // 6144 was measured (301-304 tok/s) but 4096 is faster (309) here, so auto stops at 4096; 3072 is
