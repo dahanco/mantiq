@@ -62,10 +62,18 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
 /// expert this run never routed keeps its old place), then by index.  A start from it begins where this one ended;
 /// one with more slots adds the hottest of the rest, one with fewer keeps the hottest.
 /// `resident` and `heat`: n_layers x n_expert entries (`heat` may be empty: no counts, the prior decides).
+///
+/// `heat_first` ranks by `heat` before residency.  The resident-first order can only reorder the experts already
+/// in VRAM, so a profile saved from it can never promote a hot miss - and on a card whose cache holds ~17% of the
+/// experts, the misses are where the win is (Qwen 35B A3B, 8 GB: 8.41 -> 2.88 CPU experts a layer, 65 -> 84 tok/s
+/// on an oracle profile from the same trace).  The adaptive tier would normally make those swaps first; without
+/// a RAM mirror it has no victim (`--expert-mirror` costs the VRAM tier in RAM again), so the saved ranking has to
+/// carry the promotion.  Ties still fall back to residency, then the prior.
 std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, int64_t n_expert,
                                                               const std::vector<uint8_t>& resident,
                                                               const std::vector<double>& heat,
-                                                              const std::vector<std::pair<int32_t, int32_t>>& prior);
+                                                              const std::vector<std::pair<int32_t, int32_t>>& prior,
+                                                              bool heat_first = false);
 
 /// #477: writes `ranked` in tools/make_profile.py's format, byte for byte: `STRP`, `1, n_layers, n_expert,
 /// n_ranked, n_ranked` (uint32), the pairs (uint16 layer, uint16 expert), then the n_layers x n_expert int32 table

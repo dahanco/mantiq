@@ -7508,8 +7508,13 @@ int main(int argc, char** argv) {
                     // behind it.  The RAM tier holds the experts the GPUs left, and with --expert-mirror also
                     // the VRAM tenants themselves; only a victim the source calls `stable` can be evicted,
                     // because then the next route falls back to the CPU pool instead of the model file.
-                    if (r[e] < 0) { if (u[e] >= 2.0f) cand.emplace_back(u[e], e); }
-                    else if (srcp->stable(l, e)) vict.emplace_back(u[e], e);
+                    // The candidate must be stable too: `blob` on a non-stable expert returns the staging ring,
+                    // which another thread may refill while this copy reads it.
+                    if (r[e] < 0) {
+                        if (u[e] >= 2.0f && srcp->stable(l, e)) cand.emplace_back(u[e], e);
+                    } else if (srcp->stable(l, e)) {
+                        vict.emplace_back(u[e], e);
+                    }
                 }
                 static const bool adapt_dbg = std::getenv("MNTQ_ADAPT_DEBUG") != nullptr;
                 if (adapt_dbg && l == 0)
@@ -9246,8 +9251,13 @@ int main(int argc, char** argv) {
                     // behind it.  The RAM tier holds the experts the GPUs left, and with --expert-mirror also
                     // the VRAM tenants themselves; only a victim the source calls `stable` can be evicted,
                     // because then the next route falls back to the CPU pool instead of the model file.
-                    if (r[e] < 0) { if (u[e] >= 2.0f) cand.emplace_back(u[e], e); }
-                    else if (srcp->stable(l, e)) vict.emplace_back(u[e], e);
+                    // The candidate must be stable too: `blob` on a non-stable expert returns the staging ring,
+                    // which another thread may refill while this copy reads it.
+                    if (r[e] < 0) {
+                        if (u[e] >= 2.0f && srcp->stable(l, e)) cand.emplace_back(u[e], e);
+                    } else if (srcp->stable(l, e)) {
+                        vict.emplace_back(u[e], e);
+                    }
                 }
                 static const bool adapt_dbg = std::getenv("MNTQ_ADAPT_DEBUG") != nullptr;
                 if (adapt_dbg && l == 0)
@@ -9871,9 +9881,13 @@ int main(int argc, char** argv) {
                         if (slot != strata::core::kNotResident) resident[(size_t) (il * NE + e)] = 1;
                     }
                 const std::vector<double> heat(drive.d.usage.begin(), drive.d.usage.end());
+                // The Qwen path keeps heat ahead of residency: resident-first can only reorder what is already in
+                // VRAM, and on this card the cache holds ~17% of the experts, so the hot misses are the win.
+                // `MNTQ_PROFILE_RESIDENT_FIRST=1` restores the old order.
+                const bool heat_first = std::getenv("MNTQ_PROFILE_RESIDENT_FIRST") == nullptr;
                 std::string e;
                 if (strata::core::write_expert_profile(o.expert_profile_save, NL, NE,
-                        strata::core::rank_learned_profile(NL, NE, resident, heat, profile), e))
+                        strata::core::rank_learned_profile(NL, NE, resident, heat, profile, heat_first), e))
                     std::fprintf(stderr, "mntq repl: expert profile saved to %s (%s)\n",
                                  o.expert_profile_save.c_str(), why);
                 else
