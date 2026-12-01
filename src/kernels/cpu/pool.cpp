@@ -237,7 +237,20 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works) : host_works_(h
         spin_before_sleep_ = std::chrono::microseconds((std::max)(0, std::atoi(e)));
     int p_cores = 0;
     const std::vector<int> cores = physical_cores(true, &p_cores);
-    n_ = n_workers > 0 ? n_workers : (int) cores.size();
+    // **THE DEFAULT IS THE PERFORMANCE CORES.**  The pool is barrier-synchronised at every phase, so an
+    // efficiency core is a straggler the barrier waits on, and it contends for the same memory bandwidth
+    // without adding enough throughput to pay for it.  Measured on the i7-12700K (7 P-cores + 4 E-cores,
+    // Qwopus3.6 35B A3B decode): the 7 P-only workers + the host run ~68 tok/s against ~62 with all 11.
+    // `STRATA_POOL_ALL_CORES=1` restores the all-physical-core default for an A/B; `--pool-workers N` still
+    // overrides both.  On a machine whose OS reports one efficiency class (p_cores == cores.size()) this is a
+    // no-op.
+    static const bool all_cores = [] {
+        const char* v = std::getenv("STRATA_POOL_ALL_CORES");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    const int def_workers =
+        (p_cores > 0 && p_cores < (int) cores.size() && !all_cores) ? p_cores : (int) cores.size();
+    n_ = n_workers > 0 ? n_workers : def_workers;
     if (n_ < 1) n_ = 1;
     // A worker past `cores.size()` is started unpinned (see the loop below), so it is not a performance core.
     p_workers_ = (std::min)(n_, p_cores);
