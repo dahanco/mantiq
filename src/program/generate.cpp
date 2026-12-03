@@ -5997,15 +5997,17 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "mntq generate: the logits buffer failed\n");
         return 1;
     }
+    // qwen35moe's arena can BORROW the expert cache's tail (see read_turn): size the cache as if the arena were
+    // not there, and pick the chunk whose borrowed slots still leave a real decode cache.  When the lend is not
+    // possible (no profile-filled cache, a layer split, dumps, --no-capture) the arena and the cache carve the
+    // same free VRAM, as before.
+    const bool qm_borrow = qm_prompt && o.serve && !o.no_prefill_borrow && !o.expert_profile.empty() &&
+                           o.expert_cache != 0 && !o.no_pool && !o.no_capture && !o.no_token_graph &&
+                           !multi_gpu && o.dump_layers.empty() && o.dump_halves.empty();
     const bool auto_cache = o.expert_cache < 0;
     if (o.expert_cache < 0) {
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
-        // qwen35moe borrows no cache slots: its arena and the expert cache carve the SAME measured free VRAM.
-        // Pick the largest batch (up to 8192, what `--prefill auto` asks for) that leaves the cache a real
-        // residency table - an 8192-token arena takes every slot and the later --spec check fails even though
-        // prefill itself is fast.  The module repeats the fit against what is free after the cache is loaded,
-        // so a chunk that still cannot fit is halved rather than paged to system memory under WDDM.
         if (qm_prompt && o.prefill_chunk > 0) {
             const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
             // expert-cache floor left after reserving the prompt arena. `MNTQ_QM_PREFILL_MIN_SLOTS` can lower
@@ -6013,19 +6015,36 @@ int main(int argc, char** argv) {
             const int64_t min_slots =
                 (std::getenv("MNTQ_QM_PREFILL_MIN_SLOTS") ? std::atoll(std::getenv("MNTQ_QM_PREFILL_MIN_SLOTS")) : 256);
             const int64_t ceiling = o.prefill_auto ? 8192 : std::min<int64_t>(o.prefill_chunk, 8192);
+            // borrowing: the cache the VRAM holds with the reserve alone, and the slots a chunk's arena takes
+            const int64_t full_slots = ((int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20)) / blob;
+            auto lend_for = [&](int64_t c) -> int64_t {
+                const uint64_t need = strata::prefill::Qwen35MoePrefill::bytes_needed(g, ss, c);
+                return (int64_t) ((need + (uint64_t) blob - 1) / (uint64_t) blob);   // (uniform slots: conservative)
+            };
+            auto lend_bytes_for = [&](int64_t c) -> uint64_t {
+                return strata::prefill::Qwen35MoePrefill::bytes_needed(g, ss, c);
+            };
             int64_t fit = 256;
             // 6144 was measured (301-304 tok/s) but 4096 is faster (309) here, so auto stops at 4096; 3072 is
             // kept as a finer fallback for cards where the 4096 arena leaves too few expert-cache slots.
             for (const int64_t c : {8192, 4096, 3072, 2048, 1024, 512, 256}) {
                 if (c > ceiling) continue;
-                const int64_t reserve_mib = o.vram_reserve_mib + prompt_path_mib(c);
-                const int64_t slots = ((int64_t) free_b - (reserve_mib << 20)) / blob;
-                if (slots >= min_slots) { fit = c; break; }
+                if (qm_borrow) {
+                    const int64_t k = lend_for(c);
+                    const uint64_t cache_bytes = (uint64_t) full_slots * (uint64_t) blob;
+                    if (k + min_slots <= full_slots && lend_bytes_for(c) * 100 <= 85 * cache_bytes) { fit = c; break; }
+                } else {
+                    const int64_t reserve_mib = o.vram_reserve_mib + prompt_path_mib(c);
+                    const int64_t slots = ((int64_t) free_b - (reserve_mib << 20)) / blob;
+                    if (slots >= min_slots) { fit = c; break; }
+                }
             }
             if (fit != o.prefill_chunk)
-                std::fprintf(stderr, "mntq generate: qwen35moe prompt chunk %lld -> %lld tokens so the arena and "
-                                     "the expert cache both fit (%.2f GiB free)\n",
-                             (long long) o.prefill_chunk, (long long) fit, (double) free_b / 1073741824.0);
+                std::fprintf(stderr, "mntq generate: qwen35moe prompt chunk %lld -> %lld tokens so %s (%.2f GiB free)\n",
+                             (long long) o.prefill_chunk, (long long) fit,
+                             qm_borrow ? "the borrowed arena still leaves a real expert cache"
+                                       : "the arena and the expert cache both fit",
+                             (double) free_b / 1073741824.0);
             o.prefill_chunk = fit;
             o.prefill_auto = false;   // the largest fitting batch is now concrete for every prompt path
         }
@@ -6034,7 +6053,7 @@ int main(int argc, char** argv) {
         // (with borrowing - the default with a profile - the prompt path lends cache slots instead; the
         // qwen35moe chunk path always allocates its own, so it never lends)
         const bool borrow = !o.no_prefill_borrow && !o.expert_profile.empty() && !qm_prompt;
-        const int64_t prefill_mib = (o.prefill_chunk > 0 && !borrow) ? prompt_path_mib(o.prefill_chunk) : 0;
+        const int64_t prefill_mib = (o.prefill_chunk > 0 && !borrow && !qm_borrow) ? prompt_path_mib(o.prefill_chunk) : 0;
         const int64_t reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;
         int64_t slots = ((int64_t) free_b - reserve) / (int64_t) strata::kernels::cpu::expert_layout().max_blob;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
@@ -9240,6 +9259,7 @@ int main(int argc, char** argv) {
         // for the whole session, its chunks leaving the state exactly as the verify windows would.  Null until
         // then, and null again if it cannot be set up - the windows stay the fallback.
         std::unique_ptr<strata::prefill::Qwen35MoePrefill> qpf;
+        bool qpf_borrowed = false;   // its arena is a borrowed region of the expert cache (never cudaFree'd)
         strata::core::VerifyHits vh;
         vh.d_res = thits.d_res;
         vh.cache_base = thits.cache_base;
@@ -9914,21 +9934,95 @@ int main(int argc, char** argv) {
                 // this is the path a real request takes; the verify windows below stay for every other native
                 // architecture and as the fallback when the module cannot be set up (no `--prefill`, no room).
                 if (qm_prompt && o.prefill_chunk > 0 && (int64_t) t.size() > 1) {
-                    if (!qpf) {
+                    // qwen35moe's chunk path can BORROW the expert cache's tail, the GLM path's lend/refill: the
+                    // arena is laid out over the cache's last slots, whose experts are un-admitted here, streamed
+                    // during the prompt (they were misses anyway) and refilled from the RAM arena when it ends.
+                    // That is what lets the decode cache keep the slots the arena used to take - ~1800 vs ~400 on
+                    // an 8 GB card, and the ~20% decode that goes with them.
+                    int64_t qk = 0;                    // cache slots the arena needs from the tail
+                    int32_t qfirst = -1;               // the first of them
+                    const bool can_borrow = !o.no_prefill_borrow && o.expert_cache > 0 && xcache.valid() &&
+                                            !host_res.empty() && d_res != nullptr;
+                    if (can_borrow) {
+                        const uint64_t need = strata::prefill::Qwen35MoePrefill::bytes_needed(g, ss, o.prefill_chunk);
+                        const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
+                        qk = (int64_t) ((need + (uint64_t) blob - 1) / (uint64_t) blob);
+                        if (xcache.slot_offsets() != nullptr) {   // sized slots: take from the end until they hold it
+                            qk = 0;
+                            while (qk < xcache.slots() &&
+                                   (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[xcache.slots() - qk]) <
+                                       need)
+                                ++qk;
+                        }
+                        // keep a real decode cache, and cap what the arena may take by BYTES (slot sizes vary in
+                        // a sized native cache, so a slot-count cap is wrong in both directions)
+                        if (qk > 0) {
+                            const uint64_t tail =
+                                xcache.slot_offsets() != nullptr
+                                    ? (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[xcache.slots() - qk])
+                                    : (uint64_t) qk * (uint64_t) blob;
+                            if ((int64_t) (xcache.slots() - qk) < 256 ||
+                                tail * 100 > 85 * (uint64_t) xcache.bytes())
+                                qk = 0;
+                            else
+                                qfirst = (int32_t) (xcache.slots() - qk);
+                        }
+                    }
+                    std::vector<std::pair<int32_t, int32_t>> qlent;   // (residency index, slot), refilled below
+                    if (qk > 0) {
+                        for (size_t i = 0; i < host_res.size(); ++i)
+                            if (host_res[i] >= qfirst) {
+                                qlent.emplace_back((int32_t) i, host_res[i]);
+                                host_res[i] = strata::core::kNotResident;
+                            }
+                        cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                    }
+                    // Give the slots back on EVERY exit: a failed or cancelled prompt must not leave the decode
+                    // cache short of the experts it lent the arena.
+                    auto refill_lent = [&] {
+                        if (qlent.empty()) return;
+                        cudaStreamSynchronize((cudaStream_t) main_cs);   // the arena is no longer written
+                        std::string re;
+                        for (const auto& [i, slot] : qlent) {
+                            const int64_t l = i / g.n_expert, ex = i % g.n_expert;
+                            const uint8_t* b = srcp != nullptr ? srcp->blob(l, ex) : nullptr;
+                            const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l);
+                            if (b != nullptr && xcache.fill_slot_blocking(slot, b, re, nb))
+                                host_res[(size_t) i] = slot;
+                            else
+                                std::fprintf(stderr, "mntq repl: refilling a lent cache slot failed: %s\n", re.c_str());
+                        }
+                        cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                        std::fprintf(stderr, "mntq repl: prompt path refilled %zu lent cache slots\n", qlent.size());
+                        qlent.clear();
+                    };
+                    const bool qwen_own = !qm_borrow;   // the module allocates its own arena (sizing left room)
+                    if (!qpf && (qk > 0 || qwen_own)) {
                         auto m = std::make_unique<strata::prefill::Qwen35MoePrefill>();
                         std::string ie;
+                        const uint64_t qborrow_bytes =
+                            qk <= 0 ? 0
+                                    : xcache.slot_offsets() != nullptr
+                                          ? (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[qfirst])
+                                          : (uint64_t) qk *
+                                                (uint64_t) strata::kernels::cpu::expert_layout().max_blob;
                         if (m->init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
-                                    host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, ie, &pool)) {
+                                    host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, ie, &pool,
+                                    qk > 0 ? xcache.device_slot(qfirst) : nullptr, qborrow_bytes)) {
                             std::fprintf(stderr, "mntq repl: qwen35moe prompt path: %lld-token chunks, %.1f MiB of "
-                                                 "buffers\n", (long long) m->chunk(),
+                                                 "buffers%s\n", (long long) m->chunk(),
                                          (double) strata::prefill::Qwen35MoePrefill::bytes_needed(g, ss, m->chunk()) /
-                                             1048576.0);
+                                             1048576.0,
+                                         qk > 0 ? " (borrowed from the expert cache)" : "");
                             qpf = std::move(m);
+                            qpf_borrowed = qk > 0;
                         } else {
                             std::fprintf(stderr, "mntq repl: %s; reading prompts through verify windows\n", ie.c_str());
                         }
                     }
-                    if (qpf) {
+                    // A borrowed module may only run when this request lent it the region; an own-arena one always.
+                    const bool qwen_run = qpf && (qk > 0 || !qpf_borrowed);
+                    if (qwen_run) {
                         const int64_t base0 = p;
                         std::function<bool(const float*, int64_t, int64_t, std::string&)> mh;
                         if (use_mtp)
@@ -9962,7 +10056,9 @@ int main(int argc, char** argv) {
                             return true;
                         };
                         qpf->should_stop = [&] { return stop_req.load(); };
-                        if (!qpf->run(t.data(), (int64_t) t.size() - 1, base0, e)) {
+                        const bool ran = qpf->run(t.data(), (int64_t) t.size() - 1, base0, e);
+                        refill_lent();   // the prompt is read: the cache gets its slots back
+                        if (!ran) {
                             if (stop_req.load()) e = "cancelled";
                             return false;
                         }
@@ -9972,6 +10068,7 @@ int main(int argc, char** argv) {
                         x = (int32_t) t.back();
                         return true;
                     }
+                    refill_lent();   // the module could not be set up: give the slots back before the windows
                 }
                 // The prompt read's window: `--prompt-window` when set, the decode window (`o.spec`) otherwise.
                 // The verifier was `init`ed with `max(o.spec, o.prompt_window)`, so a `--prompt-window`-sized

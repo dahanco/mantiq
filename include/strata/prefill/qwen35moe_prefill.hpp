@@ -48,10 +48,17 @@ public:
     Qwen35MoePrefill& operator=(const Qwen35MoePrefill&) = delete;
 
     /// `chunk` is the tokens per chunk (clamped down to the prompt length).  `src`/`cache`/`host_res` follow
-    /// `Prefill::init` and are kept for the expert phase; this phase allocates one arena of `bytes_needed`.
+    /// `Prefill::init` and are kept for the expert phase; this phase lays out one arena of `bytes_needed`.
+    ///
+    /// `borrow`/`borrow_bytes` (the GLM path's lend): a region of `borrow_bytes` bytes taken from the expert
+    /// cache's tail, at least `bytes_needed(g, ss, chunk)`.  The caller has already un-admitted the experts in
+    /// those slots and refills them after the prompt; the module uses the region in place instead of allocating
+    /// its own VRAM, so the decode cache keeps the slots the arena would otherwise take.  Null: the module
+    /// allocates its own arena (and shrinks the chunk until it fits the free VRAM).
     bool init(const core::WeightTable& wt, const core::ModelGeometry& g, core::SessionState& ss,
               core::ExpertSource* src, const core::ExpertCache* cache, const int32_t* host_res, int64_t chunk,
-              void* stream, std::string& err, strata::kernels::cpu::ExpertPool* pool = nullptr);
+              void* stream, std::string& err, strata::kernels::cpu::ExpertPool* pool = nullptr,
+              void* borrow = nullptr, uint64_t borrow_bytes = 0);
 
     int64_t chunk() const;
 

@@ -387,6 +387,7 @@ struct Qwen35MoePrefill::Impl {
     Gemm gemm;
     uint8_t* arena = nullptr;
     size_t arena_bytes = 0;
+    bool arena_owned = true;   ///< false when the arena is a borrowed region of the expert cache (never cudaFree'd)
     Buffers bufs;
     int64_t gdn_floats = 0;
     std::vector<int64_t> gdn_idx;   ///< per trunk layer: its index among the GDN layers, or -1
@@ -456,7 +457,7 @@ struct Qwen35MoePrefill::Impl {
     };
 
     ~Impl() {
-        if (arena != nullptr) cudaFree(arena);
+        if (arena != nullptr && arena_owned) cudaFree(arena);
         if (cs2 != nullptr) cudaStreamDestroy(cs2);
         if (ev_up != nullptr) cudaEventDestroy(ev_up);
         for (int p = 0; p < 2; ++p) {
@@ -1233,7 +1234,8 @@ uint64_t Qwen35MoePrefill::bytes_needed(const core::ModelGeometry& g, const core
 
 bool Qwen35MoePrefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, core::SessionState& ss,
                             core::ExpertSource* src, const core::ExpertCache* cache, const int32_t* host_res,
-                            int64_t chunk, void* stream, std::string& err, strata::kernels::cpu::ExpertPool* pool) {
+                            int64_t chunk, void* stream, std::string& err, strata::kernels::cpu::ExpertPool* pool,
+                            void* borrow, uint64_t borrow_bytes) {
     impl_.reset();
     if (g.arch != core::ModelArch::Qwen35Moe) {
         err = "qwen35moe prefill: the model's geometry is not Qwen35Moe";
@@ -1291,31 +1293,54 @@ bool Qwen35MoePrefill::init(const core::WeightTable& wt, const core::ModelGeomet
     // llama.cpp grows n_batch to fit its KV/workspace budget; do the same here.  Under WDDM an oversubscribed
     // cudaMalloc succeeds and then pages to system memory, so check the free VRAM as well as the allocation,
     // and halve the chunk until both the arena and the carve fit beside the headroom for later allocations.
-    uint64_t bytes = 0;
-    for (;;) {
-        bytes = bytes_needed(g, ss, chunk);
-        size_t free_b = 0, total_b = 0;
-        const bool roomy = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-                           (uint64_t) free_b >= bytes + arena_headroom_bytes();
-        Alloc o;
-        if (roomy && cudaMalloc(&m->arena, bytes) == cudaSuccess) {
-            m->arena_bytes = (size_t) bytes;
-            o.cur = m->arena;
-            o.left = (size_t) bytes;
-            carve_chunk(chunk, g, ss.k, qsa_cap_for(ss), o, m->bufs);
-            if (o.ok) break;
-            cudaFree(m->arena);
-            m->arena = nullptr;
-            m->arena_bytes = 0;
-        } else {
-            cudaGetLastError();
-        }
-        if (chunk <= kMinPrefillChunk) {
-            err = "qwen35moe prefill: the chunk arena (" + std::to_string(bytes >> 20) +
-                  " MiB) does not fit the free VRAM";
+    //
+    // A BORROWED region (the expert cache's tail, whose experts the caller has un-admitted and will refill) is
+    // used in place: it must hold the whole chunk, and nothing is allocated or shrunk - the caller sized the
+    // chunk against it.  That is what keeps the decode cache at full size while the prompt still reads batched.
+    uint64_t bytes = bytes_needed(g, ss, chunk);
+    if (borrow != nullptr) {
+        if (borrow_bytes < bytes) {
+            err = "qwen35moe prefill: the borrowed " + std::to_string(borrow_bytes >> 20) + " MiB cannot hold the " +
+                  std::to_string(chunk) + "-token arena (" + std::to_string(bytes >> 20) + " MiB)";
             return false;
         }
-        chunk = std::max(kMinPrefillChunk, chunk / 2);
+        m->arena = (uint8_t*) borrow;
+        m->arena_bytes = (size_t) bytes;
+        m->arena_owned = false;
+        Alloc bo;
+        bo.cur = m->arena;
+        bo.left = (size_t) bytes;
+        carve_chunk(chunk, g, ss.k, qsa_cap_for(ss), bo, m->bufs);
+        if (!bo.ok) {
+            err = "qwen35moe prefill: the borrowed arena cannot hold the chunk's buffers";
+            return false;
+        }
+    } else {
+        for (;;) {
+            bytes = bytes_needed(g, ss, chunk);
+            size_t free_b = 0, total_b = 0;
+            const bool roomy = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                               (uint64_t) free_b >= bytes + arena_headroom_bytes();
+            Alloc o;
+            if (roomy && cudaMalloc(&m->arena, bytes) == cudaSuccess) {
+                m->arena_bytes = (size_t) bytes;
+                o.cur = m->arena;
+                o.left = (size_t) bytes;
+                carve_chunk(chunk, g, ss.k, qsa_cap_for(ss), o, m->bufs);
+                if (o.ok) break;
+                cudaFree(m->arena);
+                m->arena = nullptr;
+                m->arena_bytes = 0;
+            } else {
+                cudaGetLastError();
+            }
+            if (chunk <= kMinPrefillChunk) {
+                err = "qwen35moe prefill: the chunk arena (" + std::to_string(bytes >> 20) +
+                      " MiB) does not fit the free VRAM";
+                return false;
+            }
+            chunk = std::max(kMinPrefillChunk, chunk / 2);
+        }
     }
     m->chunk = chunk;
     if (chunk != requested_chunk)
