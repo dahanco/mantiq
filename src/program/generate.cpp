@@ -341,6 +341,10 @@ struct Options {
     /// prompt again, the v0.1.2 behaviour).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and
     /// the PLE history (~118 MB of host RAM); the KV cache itself is positional and stays where it is.
     int prompt_cache = 32;
+    /// --serve: the conversation cache's host-RAM budget in MiB (default 8 GiB).  The slot count is derived from it
+    /// and from the free RAM left once the model is loaded, unless --prompt-cache was given explicitly.
+    int64_t prompt_cache_ram_mib = 8192;
+    bool prompt_cache_given = false;
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
     int64_t prompt_cache_every = 2048;
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
@@ -515,6 +519,8 @@ void usage() {
                  "  --vision             --serve takes images too (GENI requests; embeddings from mntq-vision)\n"
                  "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 32, ~118 MB\n"
                  "                       of RAM each; 0 = read every prompt from the start)\n"
+                 "  --prompt-cache-ram N --serve: the cache's RAM budget in MiB (default 8192 = 8 GiB); the checkpoint\n"
+                 "                       count follows it and the RAM free once the model is loaded\n"
                  "  --prompt-cache-every N  --serve: also checkpoint every N fresh prompt tokens (default 2048, 0 = off)\n"
                  "  --turn-token ID      --serve: the token that opens a chat turn (default 248045, <|im_start|>)\n"
                  "  --short-read N       --serve: read at most N fresh text tokens through the decode windows instead\n"
@@ -935,6 +941,18 @@ ConvStateSizes conv_state_sizes(const strata::core::ModelGeometry& g) {
     z.ple = (size_t) strata::kernels::NG_HIST * (size_t) strata::kernels::NG_HC_DIM * sizeof(float);
     z.tail = (size_t) (strata::kernels::qsa_real_shapes().idx_block - 1) * (size_t) g.idx_key_dim * sizeof(float);
     return z;
+}
+
+/// The host RAM the process can still get, for sizing the conversation cache (0 when it cannot be read).
+static uint64_t host_available_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    return GlobalMemoryStatusEx(&st) ? (uint64_t) st.ullAvailPhys : 0;
+#else
+    const long pages = sysconf(_SC_AVPHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+    return (pages > 0 && page > 0) ? (uint64_t) pages * (uint64_t) page : 0;
+#endif
 }
 
 /// Copies the running state out.  The caller has synchronized the device.
@@ -4748,7 +4766,11 @@ int main(int argc, char** argv) {
         else if (a == "--serve") o.serve = true;
         else if (a == "--repl") o.repl = true;
         else if (a == "--vision") o.vision = true;
-        else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
+        else if (a == "--prompt-cache") {
+            o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
+            o.prompt_cache_given = true;
+        }
+        else if (a == "--prompt-cache-ram") o.prompt_cache_ram_mib = std::max(0LL, std::atoll(next("--prompt-cache-ram")));
         else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max(0LL, std::atoll(next("--prompt-cache-every")));
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
         else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
@@ -5082,6 +5104,8 @@ int main(int argc, char** argv) {
     // 0 keeps the old --spec-sized window.  The verifier's arena and every per-window buffer are sized by the
     // window it is `init`ed with, so this must be settled before the first `init` below.
     if (o.prompt_window > 0) o.prompt_window = std::min(o.prompt_window, (int) strata::kernels::kVerifyMaxT);
+    // Serve: use a wider prompt window by default to reduce prompt-read rounds (faster first token on long prompts).
+    if (o.serve && o.prompt_window <= 0) o.prompt_window = std::min(64, (int) strata::kernels::kVerifyMaxT);
     const int ver_max_t = std::max((int) o.spec, o.prompt_window);
     strata::core::layer_set_shared_early(!o.shared_late);
     if (!o.native_preset.empty()) {
@@ -5447,6 +5471,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "mntq generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
                              "%.2f GiB of pinned RAM\n", (long long) (ss.qsa_states[0].n_slots * 4),
                      (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+    // ---- The conversation cache's RAM budget is sized at the serve loop, once the expert arena and the VRAM
+    // cache are allocated (see `native_pack` below): only then is the free RAM the one the model leaves.
+
 
     // ---- The prompt path's own device buffers, in MiB: what every planning step below has to keep out of the
     // expert cache's share.  `Prefill` (the G2/qwen4exp path) either lends cache slots or allocates its own
@@ -9640,6 +9667,27 @@ int main(int argc, char** argv) {
         //     <prompt> <prompt_ms> <decode_ms> <finish> <accepted> <offered> <reused>`.
         //
         // Either way nothing is re-read beyond that tail, so a turn pays only for what it adds and what it answers.
+        // ---- the conversation cache's RAM budget: a checkpoint is the running state (~64 MiB on qwen35moe, ~118 MiB
+        // on GLM-5.3); the cache takes what it holds, up to 8 GiB, and less when little RAM is left free once the
+        // model is loaded (the expert arena and the VRAM cache are allocated by now).  --prompt-cache N wins.
+        int64_t cache_ram_budget = o.prompt_cache_ram_mib << 20;
+        const uint64_t free_ram0 = host_available_bytes();
+        const uint64_t reserve0 = std::min<uint64_t>(512ULL << 20, free_ram0 / 4);   // the OS and request buffers
+        if (free_ram0 > reserve0)
+            cache_ram_budget = std::min<int64_t>(cache_ram_budget, (int64_t) (free_ram0 - reserve0));
+        if (o.serve && o.prompt_cache > 0 && !o.prompt_cache_given) {
+            const ConvStateSizes cz = conv_state_sizes(g);
+            const int64_t per = (int64_t) (cz.gdn + cz.ple + cz.tail * (size_t) g.n_qsa_layers()) + (1 << 20);
+            const uint64_t free_ram = free_ram0;
+            int64_t budget = cache_ram_budget;
+            int64_t slots = per > 0 ? budget / per : o.prompt_cache;
+            if (slots < 1 && free_ram > (uint64_t) per) slots = 1;   // one conversation is always worth keeping
+            slots = std::clamp<int64_t>(slots, 0, 256);
+            std::fprintf(stderr, "mntq serve: conversation cache: %lld checkpoints of %.1f MiB (budget %.1f GiB, "
+                                 "free RAM %.1f GiB)\n", (long long) slots, (double) per / 1048576.0,
+                         (double) o.prompt_cache_ram_mib / 1024.0, (double) free_ram / 1073741824.0);
+            o.prompt_cache = (int) slots;
+        }
         if ((o.repl || native_serve) && native_pack) {
             auto turn_failed = [&](const std::string& m) {
                 std::fprintf(stderr, "mntq repl: %s\n", m.c_str());
@@ -9661,6 +9709,49 @@ int main(int argc, char** argv) {
             // there - the llama.cpp prompt cache's behaviour, which one generation-seam checkpoint cannot give.
             std::vector<ConvCheckpoint> checks;
             uint64_t check_clock = 0;
+            // FULL CONVERSATION SNAPSHOTS.  The chain above only follows one branch of history: another
+            // conversation overwrites the positional K/V, so its checkpoints cannot come back.  A snapshot keeps a
+            // conversation's running state and the K/V cells it actually used, so it starts at ~64 MiB (the GDN
+            // recurrence) and grows by ~1.1 KiB per token - not the whole 786 MiB session arena.
+            struct ConvSnapshot {
+                std::vector<int32_t> ids;
+                ConvCheckpoint base;          // gdn, ple, idx_tail: the running state
+                std::vector<uint8_t> kv;      // the used K/V pages, in kv_arrays order
+                std::vector<uint8_t> pooled;  // the indexer's complete pooled rows
+                int32_t ple_prev[2] = {-1, -1};
+                int32_t ple_token = -1;
+                int32_t x = 0;
+                uint64_t used = 0;
+            };
+            std::vector<ConvSnapshot> snaps;
+            uint64_t snap_clock = 0;
+            const strata::kernels::QsaShapes qsnap = [&] {
+                strata::kernels::QsaShapes s = strata::kernels::qsa_real_shapes();
+                s.n_head_kv = g.n_head_kv;
+                s.head_dim = g.head_dim;
+                s.idx_dim = g.idx_key_dim;
+                return s;
+            }();
+            const ConvStateSizes cz0 = conv_state_sizes(g);
+            const int64_t check_bytes = (int64_t) (cz0.gdn + cz0.ple + cz0.tail * (size_t) g.n_qsa_layers()) +
+                                        (1 << 20);
+            bool snap_on = std::getenv("MNTQ_CONV_SNAPSHOTS") != nullptr && native_serve && stages.empty() &&
+                           o.prompt_cache_ram_mib > 0 && g.n_qsa_layers() > 0 &&
+                           ss.qsa_states[0].kv_mode == 0;
+            // Leave a quarter of the effective budget (at most 2 GiB) for the snapshots, so the chain does not
+            // take all of it.
+            if (snap_on && check_bytes > 0) {
+                const int64_t reserve = std::min<int64_t>(2LL << 30, cache_ram_budget / 4);
+                const int64_t max_chain = (cache_ram_budget - reserve) / check_bytes;
+                if ((int64_t) o.prompt_cache > max_chain)
+                    o.prompt_cache = (int) std::max<int64_t>(0, max_chain);
+            }
+            const int64_t snap_budget = std::max<int64_t>(
+                0, cache_ram_budget - (int64_t) o.prompt_cache * check_bytes);
+            snap_on = snap_on && snap_budget > 0;
+            if (snap_on)
+                std::fprintf(stderr, "mntq serve: conversation snapshots: %.1f GiB for growing states (%d checkpoints)\n",
+                             (double) snap_budget / 1073741824.0, o.prompt_cache);
             // The reader thread's own flag (set up below): a STOP has to reach a request that is still running.
             std::atomic<bool> stop_req{false};
             // Prompt progress for the server window; the qwen35moe prefill callback reports each chunk against
@@ -9721,6 +9812,90 @@ int main(int argc, char** argv) {
                 }
                 std::fprintf(stderr, "mntq repl:   -> checkpoint at %lld (%s), %zu in chain\n",
                              (long long) p, why, checks.size());
+            };
+            // The K/V arrays of a state and the bytes per (cell, head) row: fp16, INT8, Q4 or hybrid.
+            auto snap_kv_arrays = [&](strata::core::QsaState& st) {
+                std::vector<std::pair<void*, int64_t>> a;
+                const int64_t kvb = qsnap.head_dim;
+                const int64_t scb = (qsnap.head_dim / 64) * 2;
+                const int64_t q4b = (int64_t) strata::kernels::kv_q4_bytes_per_head((int) qsnap.head_dim);
+                if (st.kv_q4) a = {{st.k_q4, q4b}, {st.v_q4, q4b}};
+                else if (st.kv_hybrid) a = {{st.k_q, kvb}, {st.v_q4, q4b}, {st.k_scale, scb}};
+                else if (st.kv_int8) a = {{st.k_q, kvb}, {st.v_q, kvb}, {st.k_scale, scb}, {st.v_scale, scb}};
+                else a = {{st.k_pool, qsnap.head_dim * 2}, {st.v_pool, qsnap.head_dim * 2}};
+                return a;
+            };
+            auto snap_bytes_of = [&](const ConvSnapshot& s) -> int64_t {
+                return (int64_t) (s.base.gdn.size() + s.base.ple.size() + s.base.tails.size() + s.kv.size() +
+                                  s.pooled.size());
+            };
+            // A conversation snapshot: the running state (checkpoint_save) plus the K/V cells this conversation
+            // actually used and the indexer's complete pooled rows.  It starts at the ~64 MiB running state and
+            // grows by ~1.1 KiB per token, instead of copying the whole 786 MiB session arena.
+            auto save_snap = [&](const char* why) {
+                if (!snap_on || p < 1 || (size_t) p != hist.size()) return;
+                for (auto& s : snaps)
+                    if ((int64_t) s.ids.size() == p && std::equal(s.ids.begin(), s.ids.end(), hist.begin())) {
+                        s.used = ++snap_clock;
+                        return;
+                    }
+                if (cudaDeviceSynchronize() != cudaSuccess) return;
+                const int64_t L = p;
+                const int64_t pages = (L + qsnap.page_size - 1) / qsnap.page_size;
+                int64_t kv_bytes = 0;
+                for (int64_t i = 0; i < g.n_qsa_layers(); ++i)
+                    for (const auto& [pool, w] : snap_kv_arrays(ss.qsa_states[i]))
+                        kv_bytes += pages * qsnap.n_head_kv * qsnap.page_size * w;
+                const int64_t pooled_bytes = (L / qsnap.idx_block) * qsnap.idx_dim * 4;
+                const int64_t new_bytes = check_bytes + kv_bytes + pooled_bytes;
+                // Make room BEFORE allocating: the peak must stay inside the budget.
+                while (!snaps.empty()) {
+                    int64_t total = new_bytes;
+                    for (const auto& q : snaps) total += snap_bytes_of(q);
+                    if (total <= snap_budget) break;
+                    size_t v = 0;
+                    for (size_t i = 1; i < snaps.size(); ++i)
+                        if (snaps[i].used < snaps[v].used) v = i;
+                    snaps.erase(snaps.begin() + (ptrdiff_t) v);
+                }
+                ConvSnapshot s;
+                if (!checkpoint_save(s.base, ss, g)) {
+                    std::fprintf(stderr, "mntq repl: conversation snapshot at %lld NOT saved\n", (long long) p);
+                    return;
+                }
+                s.ids.resize(hist.size());
+                for (size_t i = 0; i < hist.size(); ++i) s.ids[i] = (int32_t) hist[i];
+                s.kv.resize((size_t) kv_bytes);
+                size_t at = 0;
+                for (int64_t i = 0; i < g.n_qsa_layers(); ++i)
+                    for (const auto& [pool, w] : snap_kv_arrays(ss.qsa_states[i])) {
+                        const size_t bytes = (size_t) (pages * qsnap.n_head_kv * qsnap.page_size * w);
+                        if (cudaMemcpy(s.kv.data() + at, pool, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                            std::fprintf(stderr, "mntq repl: conversation snapshot at %lld NOT saved\n",
+                                         (long long) p);
+                            return;
+                        }
+                        at += bytes;
+                    }
+                s.pooled.resize((size_t) pooled_bytes);
+                at = 0;
+                for (int64_t i = 0; i < g.n_qsa_layers(); ++i) {
+                    const size_t bytes = (size_t) ((L / qsnap.idx_block) * qsnap.idx_dim * 4);
+                    if (bytes && cudaMemcpy(s.pooled.data() + at, ss.qsa_states[i].idx_pooled, bytes,
+                                            cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        std::fprintf(stderr, "mntq repl: conversation snapshot at %lld NOT saved\n", (long long) p);
+                        return;
+                    }
+                    at += bytes;
+                }
+                s.ple_prev[0] = ss.ple_prev[0];
+                s.ple_prev[1] = ss.ple_prev[1];
+                s.ple_token = ss.ple_token;
+                s.x = x;
+                s.used = ++snap_clock;
+                snaps.push_back(std::move(s));
+                std::fprintf(stderr, "mntq repl:   -> conversation snapshot at %lld (%s), %zu in RAM, %.1f MiB\n",
+                             (long long) p, why, snaps.size(), (double) new_bytes / 1048576.0);
             };
             // Read a turn's tokens.  `t[0]` is the token pending at the current position `p` (the last one the
             // engine emitted), the rest follow it; every token but the last is committed and the last becomes the
@@ -10048,9 +10223,65 @@ int main(int argc, char** argv) {
                             if (checks[i].ids[(size_t) j] != ids[(size_t) j]) { match = false; break; }
                         if (match) { best = cl; best_i = i; from_live = false; }
                     }
+                    size_t best_snap_i = 0;
+                    bool from_snap = false;
+                    for (size_t i = 0; i < snaps.size(); ++i) {
+                        const int64_t s_len = (int64_t) snaps[i].ids.size();
+                        if (s_len <= best || s_len >= (int64_t) ids.size()) continue;
+                        bool match = true;
+                        for (int64_t j = 0; j < s_len; ++j)
+                            if (snaps[i].ids[(size_t) j] != ids[(size_t) j]) { match = false; break; }
+                        if (match) { best = s_len; best_snap_i = i; from_snap = true; }
+                    }
+                    if (from_snap) from_live = false;
                     whole_prompt = (best < 0);
                     if (best >= 0) {
-                        if (from_live) {
+                        if (from_snap) {
+                            ConvSnapshot& s = snaps[best_snap_i];
+                            const int64_t L = (int64_t) s.ids.size();
+                            const int64_t pages = (L + qsnap.page_size - 1) / qsnap.page_size;
+                            std::fprintf(stderr, "mntq repl:   -> snapshot restore begin pp=%lld\n", (long long) L);
+                            bool ok = cudaDeviceSynchronize() == cudaSuccess && checkpoint_restore(s.base, ss, g);
+                            std::fprintf(stderr, "mntq repl:   -> snapshot restore checkpoint ok=%d\n", (int) ok);
+                            size_t at = 0;
+                            for (int64_t i = 0; ok && i < g.n_qsa_layers(); ++i)
+                                for (const auto& [pool, w] : snap_kv_arrays(ss.qsa_states[i])) {
+                                    const size_t bytes = (size_t) (pages * qsnap.n_head_kv * qsnap.page_size * w);
+                                    ok = cudaMemcpy(pool, s.kv.data() + at, bytes, cudaMemcpyHostToDevice) ==
+                                         cudaSuccess;
+                                    at += bytes;
+                                }
+                            std::fprintf(stderr, "mntq repl:   -> snapshot restore kv ok=%d\n", (int) ok);
+                            at = 0;
+                            for (int64_t i = 0; ok && i < g.n_qsa_layers(); ++i) {
+                                const size_t bytes = (size_t) ((L / qsnap.idx_block) * qsnap.idx_dim * 4);
+                                if (bytes)
+                                    ok = cudaMemcpy(ss.qsa_states[i].idx_pooled, s.pooled.data() + at, bytes,
+                                                    cudaMemcpyHostToDevice) == cudaSuccess;
+                                at += bytes;
+                            }
+                            std::fprintf(stderr, "mntq repl:   -> snapshot restore pooled ok=%d\n", (int) ok);
+                            if (!ok) {
+                                turn_failed("the conversation snapshot restore failed");
+                                continue;
+                            }
+                            ss.ple_prev[0] = s.ple_prev[0];
+                            ss.ple_prev[1] = s.ple_prev[1];
+                            ss.ple_token = s.ple_token;
+                            if (use_mtp) mtp.reset();
+                            if (o.suffix_draft > 0) sfx.reset();
+                            ver.reset();
+                            std::fprintf(stderr, "mntq repl:   -> snapshot restore resets done\n");
+                            hist.assign(s.ids.begin(), s.ids.end());
+                            p = (int64_t) hist.size();
+                            x = 0;   // read_turn sets it from the turn's own first token
+                            reused = p;
+                            turn.assign(ids.begin() + (ptrdiff_t) p, ids.end());
+                            s.used = ++snap_clock;
+                            checks.clear();   // the chain belongs to the branch we are leaving
+                            std::fprintf(stderr, "mntq repl:   -> conversation snapshot restore at pp=%lld, "
+                                                 "tail %lld tokens\n", (long long) p, (long long) turn.size());
+                        } else if (from_live) {
                             reused = best;
                             turn.reserve(ids.size() - L);
                             turn.push_back((int64_t) x);   // the pending token is read back first
@@ -10161,7 +10392,10 @@ int main(int argc, char** argv) {
                 // and re-reads one token instead of falling back to the last periodic chunk - measured at 80 to
                 // 1104 tokens re-read with `--prompt-cache-every` on and 1 token with it off.  `save_check`
                 // de-duplicates by position, so a prompt whose end is already in the chain costs nothing.
-                if (native_serve && stages.empty()) save_check("generation");
+                if (native_serve && stages.empty()) {
+                    save_check("generation");
+                    save_snap("generation");
+                }
                 // The suffix drafter was seeded with the CLI's prompt and answer; a whole prompt here takes all of
                 // the turn's tokens, a delta skips its first one (the pending token, already in the drafter).
                 if (o.suffix_draft > 0)
@@ -10261,6 +10495,7 @@ int main(int argc, char** argv) {
                         return 0;
                     }
                 }
+                if (native_serve) save_snap("turn");
                 const double turn_ms = std::chrono::duration<double, std::milli>(Clock::now() - turn_t0).count();
                 std::fprintf(stderr,
                              "mntq repl: turn answered %lld tokens in %.1f ms (%.1f tok/s), prompt %.1f ms, "
