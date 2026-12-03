@@ -1167,12 +1167,22 @@ std::string Verifier::profile_report() {
 
 bool Verifier::capture(int T, std::string& err) {
     if (exec_[T] != nullptr) return true;
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-        err = "verify: begin capture failed";
+    const cudaError_t be = cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal);
+    if (be != cudaSuccess) {
+        // The real reason matters: cudaErrorIllegalState here means an earlier capture was invalidated and never
+        // ended (the thread can no longer begin one at all until the process restarts).
+        err = std::string("verify: begin capture failed: ") + cudaGetErrorString(be);
+        cudaGetLastError();   // clear so the caller's fallback is not poisoned by it
         return false;
     }
     std::string rerr;
-    const bool ok = record_window(T, cs_, rerr);
+    bool ok = false;
+    try {
+        ok = record_window(T, cs_, rerr);
+    } catch (const std::exception& ex) {   // never unwind past the EndCapture: a leaked capture locks the thread out
+        rerr = std::string("verify: the window recording threw: ") + ex.what();
+        ok = false;
+    }
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) {
@@ -1242,8 +1252,10 @@ bool Verifier::capture_commit(std::string& err) {
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-        err = "verify: begin commit capture failed";
+    const cudaError_t bce = cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal);
+    if (bce != cudaSuccess) {
+        err = std::string("verify: begin commit capture failed: ") + cudaGetErrorString(bce);
+        cudaGetLastError();
         return false;
     }
     bool ok = true;

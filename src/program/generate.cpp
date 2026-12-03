@@ -9769,12 +9769,20 @@ int main(int argc, char** argv) {
                 // The last turn's windows ran on the verifier's and the drafter's OWN streams, and neither waits
                 // on the session's: drain everything before a single byte is overwritten, or the zeroing races a
                 // window still reading the cells it clears.
-                if (cudaDeviceSynchronize() != cudaSuccess) return false;
+                auto synced = [&](const char* what) {
+                    const cudaError_t se = cudaDeviceSynchronize();
+                    if (se == cudaSuccess) return true;
+                    std::fprintf(stderr, "mntq repl: ctx_reset: cudaDeviceSynchronize %s: %s\n", what,
+                                 cudaGetErrorString(se));
+                    cudaGetLastError();   // (a stale error must not mask the next step's)
+                    return false;
+                };
+                if (!synced("after the last turn")) return false;
                 strata::core::session_zero(ss, g, nullptr, main_cs);
                 if (use_mtp) mtp.reset();
                 if (o.suffix_draft > 0) sfx.reset();
                 // and wait for the zeroing itself: the next window runs on another stream again.
-                if (cudaDeviceSynchronize() != cudaSuccess) return false;
+                if (!synced("after the reset")) return false;
                 ver.reset();
                 hist.clear();
                 checks.clear();   // every snapshot belongs to the sequence that no longer exists

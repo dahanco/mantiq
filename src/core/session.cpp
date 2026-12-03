@@ -192,6 +192,7 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
                 return false;
             }
             if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                cudaStreamDestroy(cs);
                 err = "session_capture: begin failed at layer " + std::to_string(l);
                 return false;
             }
@@ -204,6 +205,14 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
                                                   s.block, (void*) cs, err, s.db, s.ple.ready() ? &s.ple : nullptr,
                                                   half, stage_prefix);
             if (!ok) {
+                // ABANDON the capture.  Returning with it still open leaves this thread in capture mode, and then
+                // every later cudaStreamBeginCapture (verify, MTP, session), every cudaMalloc (cuBLAS init) and
+                // cudaDeviceSynchronize fails - the engine answers "the context reset failed" to every request
+                // until it is restarted.
+                cudaGraph_t abandoned = nullptr;
+                cudaStreamEndCapture(cs, &abandoned);
+                if (abandoned) cudaGraphDestroy(abandoned);
+                cudaStreamDestroy(cs);
                 err = "session_capture: " + std::string(what) + " layer " + std::to_string(l) + ": " + err;
                 return false;
             }
