@@ -170,7 +170,7 @@ class Engine:
             cmd += ["--mtp", self.mtp]
         cmd += ["--tokens-file", tokens_file, "--max-new", str(first_cap),
                 "--max-context", str(self.max_context), "--spec", str(self.spec),
-                "--prefill", "0", "--repl", "--stop-eos"]
+                "--prefill", "auto", "--repl", "--stop-eos"]
         return cmd
 
     def _spawn(self, prompt_ids: list[int], first_cap: int) -> None:

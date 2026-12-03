@@ -359,6 +359,9 @@ struct Server {
         mntq::metal::SuffixDrafter sfx(std::max(1, suffix), 64, (size_t) model.max_context() + 4096);
         const bool sfx_on = suffix > 0 && spec_req != 1;
         if (sfx_on) sfx.append(prompt.data(), prompt.size());
+        // this request's drafting tally: the Monitor's live draft_acc/draft_off (STAT) and the DONE line
+        int drafted = 0, accepted = 0;
+        auto tally = [&](int n, int acc, double) { drafted += n; accepted += acc; };
         auto on_token = [&](int32_t t) -> bool {
             std::printf("T %d\n", t);
             std::fflush(stdout);
@@ -410,11 +413,12 @@ struct Server {
                 const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
                 const uint64_t lk = st.expert_hits + st.expert_misses;
                 std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f ram_fetch=0.000 disk=%.3f promo=0.000 "
-                            "vram_used=%zu vram_slots=%zu ram_used=0 ram_slots=0 ram_gb=0.0 vram_gb=%.1f\n",
+                            "vram_used=%zu vram_slots=%zu ram_used=0 ram_slots=0 ram_gb=0.0 vram_gb=%.1f "
+                            "draft_acc=%d draft_off=%d\n",
                             produced / std::max(1e-9, el), 1000.0 * el / (double) produced,
                             lk ? (double) st.expert_hits / (double) lk : 1.0,
                             (double) st.expert_misses / std::max<double>(1.0, (double) st.tokens), st.pool_slots,
-                            st.pool_slots, st.pool_bytes / 1e9);
+                            st.pool_slots, st.pool_bytes / 1e9, accepted, drafted);
             }
             for (const int32_t x : kEos)
                 if (x == t) {
@@ -461,7 +465,7 @@ struct Server {
                         const Drafter df = [&](int32_t tok, int64_t, int n, std::vector<int32_t>& d, std::string& er) {
                             return model.dflash_draft(tok, n, spec.p_min, spec.n_min, spec.p_cum, d, er);
                         };
-                        const bool ok = decode_spec(model, y, n_max, df, nullptr, hk, e);
+                        const bool ok = decode_spec(model, y, n_max, df, tally, hk, e);
                         if (!ok || bad) {
                             model.reset();
                             cached.clear();
@@ -469,7 +473,7 @@ struct Server {
                         }
                     } else if (mtp && spec_req != 1) {   // the NextN block drafts, a verify window checks (same tokens)
                         // the prompt lookup drafts alongside it, on the rounds the request repeats itself
-                        const bool ok = decode_mtp(model, y, *mtp_len, sfx_on ? &sfx : nullptr, suffix_cap, nullptr, hk, e);
+                        const bool ok = decode_mtp(model, y, *mtp_len, sfx_on ? &sfx : nullptr, suffix_cap, tally, hk, e);
                         if (!ok || bad) {
                             model.reset();
                             cached.clear();
@@ -482,7 +486,7 @@ struct Server {
                             d.assign(buf.begin(), buf.begin() + k);
                             return true;
                         };
-                        const bool ok = decode_spec(model, y, suffix_cap, lookup, nullptr, hk, e);
+                        const bool ok = decode_spec(model, y, suffix_cap, lookup, tally, hk, e);
                         if (!ok || bad) {
                             model.reset();
                             cached.clear();
@@ -519,9 +523,9 @@ struct Server {
             cached.insert(cached.end(), emitted.begin(), emitted.end() - 1);
             cached_img = img_prefix_hash((int64_t) cached.size());
         }
-        std::printf("DONE %lld %zu %.1f %.1f %s 0 0 %zu 0 0\n", (long long) produced, n,
+        std::printf("DONE %lld %zu %.1f %.1f %s %d %d %zu 0 0\n", (long long) produced, n,
                     std::chrono::duration<double, std::milli>(t1 - t0).count(),
-                    std::chrono::duration<double, std::milli>(t2 - t1).count(), finish, reuse);
+                    std::chrono::duration<double, std::milli>(t2 - t1).count(), finish, accepted, drafted, reuse);
         std::fflush(stdout);
         if (const size_t grown = model.grow_pool()) {   // memory freed since the start: more experts stay resident
             std::fprintf(stderr, MNTQ_EXE_NAME ": the expert pool grew by %.1f GB to %.1f GB\n", grown / 1e9,
@@ -593,9 +597,15 @@ int serve(GlmMetal& model, const std::vector<std::string>& args) {
                     "rate reaches 80%%; MNTQ_GLM_NO_MTP=1 frees the NextN block's memory for the expert pool\n");
     if (s.mtp) s.mtp_len = std::make_unique<DraftLength>(mtp_draft_cap());
     const auto& st = model.stats();
-    std::printf("INFO engine=%s context=%lld logit_bias=1 kv_ctx=%lld kv_gb=%.3f vram_gb=%.1f vram_slots=%zu\n",
+    // the drafters the server names in the Monitor's Speculation (INFO mtp= / lookup= / dflash=)
+    const int mtp_info = (s.mtp || s.mtp_auto) ? 1 : 0;
+    const int lookup_info = s.suffix > 0 ? 1 : 0;
+    const int dflash_info = model.has_dflash() ? 1 : 0;
+    std::printf("INFO engine=%s context=%lld logit_bias=1 kv_ctx=%lld kv_gb=%.3f vram_gb=%.1f vram_slots=%zu "
+                "mtp=%d lookup=%d dflash=%d\n",
                 MNTQ_VERSION, (long long) model.max_context(), (long long) model.max_context(), st.state_bytes / 1e9,
-                (st.dense_bytes + st.pool_bytes + st.state_bytes) / 1e9, st.pool_slots);
+                (st.dense_bytes + st.pool_bytes + st.state_bytes) / 1e9, st.pool_slots,
+                mtp_info, lookup_info, dflash_info);
     std::printf("NOTE %s\n", model.describe().c_str());
     if (s.suffix > 0 && !model.has_mtp() && !model.has_dflash())
         std::printf("NOTE the file carries no drafter: the prompt lookup drafts (--suffix-draft %d, up to %d tokens a "

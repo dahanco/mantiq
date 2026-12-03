@@ -140,8 +140,9 @@ QWEN_IDS = ("cyber-frost", "cyber-frost-3.8", "cyber-frost-3.8-ps", "cyber-frost
 # The qwen family's small model: Qwen3.6-35B-A3B-Escha-W2, a Qwen3.5/3.6-MoE (qwen35moe) fine-tune in peasantsmith's
 # GGUF (tools/qwen/download-small.json: 35B, 8 of 256 experts a token, Apache-2.0).  The qwen path serves it without
 # qwen4exp's n-gram table (--ple-gguf: a qwen35moe file has none to open) and without the MTP drafter (its NextN block
-# is not the shape this engine's drafter takes), so prompts are written whole (--prefill 0) and its drafts are prompt
-# lookup alone.  Its installer record carries "qwen_model": QWEN_SMALL - what tells a config of it from the other two.
+# is not the shape this engine's drafter takes), so prompts are read in adaptive chunks (--prefill auto) and its drafts
+# are prompt lookup alone.  Its installer record carries "qwen_model": QWEN_SMALL - what tells a config of it from the
+# other two.
 QWEN_SMALL = "escha-w2"                            # (its id: --model, the config's installer; never shown)
 QWEN_SMALL_SHOWN = "Qwen-3.6-35B-A3B (Escha-W2)"   # (its name on screen)
 # the setup ids it is asked for by (--model)
@@ -152,7 +153,8 @@ QWEN_SMALL_QUANTS = ("iq2_xxs", "iq3_xxs", "q3_k_m", "q4_k_m")
 # The qwen family's third model, and the model list's first and a first setup's default: Qwen-3.8-35B-A3B (Distill),
 # empero-ai's distillation of Qwen/Qwen3.8-35B-A3B in its own GGUF (tools/qwen/download-distill.json: 35B, 8 of 256
 # experts a token, Apache-2.0).  A qwen35moe file exactly as Escha-W2's, on the same Qwen path (no --ple-gguf, no --mtp;
-# prompts written whole, drafts the engine's prompt lookup).  Its installer record carries "qwen_model": QWEN_DISTILL -
+# prompts read in adaptive chunks, drafts the engine's prompt lookup).  Its installer record carries "qwen_model":
+# QWEN_DISTILL -
 # what tells its config from Escha-W2's and CYBER-FROST's.  It has one published quant here (its id is its key: the
 # setup offers and downloads that file).
 QWEN_DISTILL = "qwen38-distill"                    # (its id: --model, the config's installer; never shown)

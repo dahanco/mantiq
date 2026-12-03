@@ -157,7 +157,7 @@ def main() -> int:
     cmd = [a.engine, "--pack", a.pack, "--native", a.gguf, "--expert-cache", "auto",
            "--expert-profile", a.profile, "--tokens-file", tokens_file,
            "--max-new", str(a.max_new), "--max-context", str(a.max_context),
-           "--spec", str(a.spec), "--prefill", "0", "--repl", "--stop-eos"]
+           "--spec", str(a.spec), "--prefill", "auto", "--repl", "--stop-eos"]
 
     print("loading %s (%d prompt tokens; the first turn is ~30 s cold)..."
           % (os.path.basename(a.pack), len(prompt_ids)), file=sys.stderr, flush=True)

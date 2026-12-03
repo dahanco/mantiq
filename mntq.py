@@ -723,8 +723,8 @@ QWEN_KV = "int8"
 QWEN_KV_BYTES = 12 * (2 * 2 * 256 + 2 * 2 * 256 // 64 * 2 + 128)
 # Qwen-3.6-35B-A3B-Escha-W2: EschaLabs' Apache-2.0 Qwen3.5/3.6-MoE fine-tune (qwen35moe) in peasantsmith's GGUF
 # (tools/qwen/download-small.json: pinned, sha256-checked) - 35B parameters, 8 of 256 experts routed a token.  The same
-# Qwen path as CYBER-FROST's, without the pieces a qwen35moe file has none of: no n-gram table (--ple-gguf) and no
-# batched prefill (--prefill 0: prompts are written whole).  Its MTP drafter is built from the file's own NextN block
+# Qwen path as CYBER-FROST's, without the pieces a qwen35moe file has none of: no n-gram table (--ple-gguf); prompts
+# are read in adaptive chunks (--prefill auto).  Its MTP drafter is built from the file's own NextN block
 # (tools/mtp_from_gguf.py) exactly as CYBER-FROST's is, and its drafts are kept when the measuring says they are faster.
 # Text only.
 QWEN_SMALL = Q.QWEN_SMALL                            # (its id: the installer record, --model; never shown)
@@ -736,7 +736,7 @@ QWEN_SMALL_MODEL_NAME = "qwen3.6-35b-a3b-escha-w2"   # (its config's model_name:
 # Qwen-3.8-35B-A3B (Distill) - the setup's first and a first setup's default: empero-ai's Apache-2.0 distillation of
 # Qwen/Qwen3.8-35B-A3B in its own GGUF (tools/qwen/download-distill.json: pinned, sha256-checked) - 35B parameters, 8 of
 # 256 experts routed a token, the same qwen35moe shape as Escha-W2's, so the same Qwen path (no --ple-gguf; prompts
-# written whole, --prefill 0; the MTP drafter built from the file's NextN block).  Text only.
+# read in adaptive chunks, --prefill auto; the MTP drafter built from the file's NextN block).  Text only.
 QWEN_DISTILL = Q.QWEN_DISTILL                        # (its id: the installer record, --model; never shown)
 QWEN_DISTILL_SHOWN = Q.QWEN_DISTILL_SHOWN            # (its name on screen: "Qwen-3.8-35B-A3B (Distill)")
 QWEN_DISTILL_MANIFEST = ROOT / "tools" / "qwen" / "download-distill.json"
@@ -4466,6 +4466,115 @@ def stale_tuning(cfg: dict) -> str | None:
             f"measures it again at its start ({ME} --calibrate tunes it again)")
 
 
+def first_start_hardware_calibration(cfg_path: Path, cfg: dict, a=None) -> bool:
+    """First-start hardware calibration for Mantiq's CUDA / HIP engine (GLM and Qwen).
+
+    Runs once per config before `serve/server.py` starts the engine.  The default (`safe`) mode is non-disruptive:
+    it inspects this PC's GPU VRAM/unified-memory, RAM, CPU and driver, chooses conservative defaults only for flags
+    the user did not set, and records `installer.hardware_calibration`.  It does not load the model again.  Set
+    `MNTQ_FIRST_START_CALIBRATION=measure` to also run the existing measured `calibrate_config` once (MTP/prefill/
+    CPU-lane calibration where supported), or `MNTQ_FIRST_START_CALIBRATION=0` / `--no-speed-calibration` to skip.
+    Existing explicit `--expert-cache`, `--vram-reserve-mib`, `--prompt-window`, `--prefill`, `--prompt-cache`,
+    `--prompt-cache-ram` and `--mtp-max-t` values are not overridden.  Returns True when it changed/ran calibration.
+    """
+    if getattr(a, "no_speed_calibration", False):
+        return False
+    if os.environ.get("MNTQ_FIRST_START_CALIBRATION", "").lower() in ("0", "off", "no", "false"):
+        return False
+    inst = cfg.setdefault("installer", {})
+    if inst.get("hardware_calibration"):
+        return False
+    # The flags below are the CUDA / HIP engine's alone.  DeepSeek (mntq-ds4) and MiniMax (mntq-mm3) have their own
+    # engines and spell prompt chunking differently (--prefill-chunk, --chunk; their calibration sets it), and the
+    # ggml builds read the GGUF files themselves: none of them takes --prefill or the expert-cache flags.
+    backend = cfg.get("backend") or "cuda"
+    if config_family(cfg) not in ("glm", "qwen") or is_ggml_engine(backend):
+        return False
+
+    args = list(cfg.get("args") or [])
+    found = {g["index"]: g for g in S.gpus() or []}
+    selected = [found.get(i) or {} for i in (cfg.get("gpu") or [0])]
+    ram_gb = float(S.ram_gb() or 0.0)
+    try:
+        cpu_name = S.cpu_info()[0]
+    except Exception:
+        cpu_name = "?"
+    vram_gb = sum(float(g.get("vram_gb") or 0.0) for g in selected)
+    unified_memory = any(bool(g.get("unified_memory")) for g in selected)
+
+    profile = {
+        "hardware_key": hardware_key(cfg),
+        "gpu_env": gpu_env(cfg),
+        "backend": backend,
+        "gpus": selected,
+        "gpu_count": len(selected),
+        "vram_gb": vram_gb,
+        "unified_memory": unified_memory,
+        "ram_gb": ram_gb,
+        "cpu_count": os.cpu_count() or 0,
+        "cpu": cpu_name,
+    }
+
+    applied = {}
+
+    def has(flag: str) -> bool:
+        return flag in args[:-1]
+
+    def add_if_missing(flag: str, value, key: str) -> None:
+        if has(flag):
+            return
+        set_arg(args, flag, value)
+        applied[key] = str(value)
+
+    # Conservative hardware-fit defaults.  On an 8 GB class card, keep 1.5 GiB free and a narrow prompt window.
+    if not has("--vram-reserve-mib"):
+        reserve_mib = 2048 if vram_gb and vram_gb < 6 else 1500 if vram_gb and vram_gb < 10 else \
+            1024 if vram_gb and vram_gb < 16 else 512
+        add_if_missing("--vram-reserve-mib", reserve_mib, "vram_reserve_mib")
+    if not has("--expert-cache"):
+        add_if_missing("--expert-cache", "auto", "expert_cache")
+    if not has("--prompt-window"):
+        add_if_missing("--prompt-window", 8, "prompt_window")
+    if not has("--prefill"):
+        add_if_missing("--prefill", "auto", "prefill")
+    if not has("--prompt-cache"):
+        add_if_missing("--prompt-cache", 16, "prompt_cache")
+    if not has("--prompt-cache-ram"):
+        prompt_cache_ram_mib = 512 if ram_gb and ram_gb < 8 else \
+            min(4096, max(1024, int(ram_gb * 1024 * 0.125))) if ram_gb else 2048
+        add_if_missing("--prompt-cache-ram", prompt_cache_ram_mib, "prompt_cache_ram_mib")
+    if not has("--mtp-max-t"):
+        add_if_missing("--mtp-max-t", 2, "mtp_max_t")
+
+    cfg["args"] = args
+    mode = os.environ.get("MNTQ_FIRST_START_CALIBRATION", "safe").lower()
+    record = {
+        "date": time.strftime("%Y-%m-%d %H:%M"),
+        "version": mntq_version(),
+        "mode": mode,
+        "measured": False,
+        "profile": profile,
+        "applied": applied,
+    }
+    inst["hardware_calibration"] = record
+    cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
+
+    if mode in ("measure", "full", "speed", "calibrate"):
+        try:
+            record["measured"] = bool(calibrate_config(cfg_path))
+        except Exception as e:  # calibration must never make first start impossible
+            record["measure_error"] = str(e)[:300]
+            warn(f"first-start measured calibration did not finish ({e}); keeping safe hardware defaults")
+        # calibrate_config rewrites cfg; retain our hardware record if it did not preserve it.
+        now = read_json(cfg_path)
+        now.setdefault("installer", {}).setdefault("hardware_calibration", record)["measured"] = record["measured"]
+        if "measure_error" in record:
+            now["installer"]["hardware_calibration"]["measure_error"] = record["measure_error"]
+        cfg_path.write_text(json.dumps(N.env_out(now), indent=1), encoding="utf-8")
+
+    return True
+
+
 def busy_gpus(cfg: dict) -> list:
     """The config's GPUs with more than 1 GiB of VRAM in use (another engine on them): [(index, MiB)]."""
     try:
@@ -5085,6 +5194,9 @@ def server_command(cfg_path: Path, a) -> tuple:
         ok(f"{cfg_path.name}: starts from DeepSeek's shipped expert profile ({DS4_PROFILE.name}, copied into the pack)")
     cfg_path.touch()                                   # the most recently used model
     refresh_engine(cfg)
+    if first_start_hardware_calibration(cfg_path, cfg, a):   # one-time first start: choose safe settings for this PC
+        cfg = read_json(cfg_path)
+        args = cfg.get("args") or []
     unattended = unattended_start(a)
     if unattended:                                     # nobody to wait: no calibration (it loads the model two more times)
         skip_start_calibrations(cfg_path, cfg, unattended)
@@ -7748,11 +7860,12 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
                                                        #  was stamped before this call existed)
     # the Qwen path, the settings the working configs are tuned to (SignOfFour): the pack, the model file for its
     # native weights and its n-gram table, decode windows of up to 4 tokens (prompt-lookup drafts, --suffix-draft),
-    # MTP drafts off (--mtp-max-t 1), prompts written whole (--prefill 0) and stopping at the model's own end token,
-    # the experts re-picked every 16 rounds, the expert cache sized from the free VRAM
+    # MTP drafts off (--mtp-max-t 1), prompts read in adaptive chunks (--prefill auto: the largest the expert cache
+    # can lend, up to 8192) and stopping at the model's own end token, the experts re-picked every 16 rounds, the
+    # expert cache sized from the free VRAM
     args = ["--pack", str(pack), "--native", str(gguf), "--ple-gguf", str(gguf), "--max-context", str(ctx),
             "--spec", "4", "--prompt-window", "16", "--suffix-draft", "4", "--mtp-max-t", "1",
-            "--expert-cache", "auto", "--prefill", "0", "--stop-eos", "--adapt-every", "16", "--kv", QWEN_KV]
+            "--expert-cache", "auto", "--prefill", "auto", "--stop-eos", "--adapt-every", "16", "--kv", QWEN_KV]
     if profile:
         args += ["--expert-profile", str(profile), "--expert-profile-save", str(profile)]
     if vision:                                         # (pictures: GENI requests, each image's rows at its pad tokens)
@@ -8084,8 +8197,8 @@ def write_config_qwen_moe(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: 
     cfg_path = ROOT / f"{Q.config_stem('qwen', e['key'])}{'-hip' if hip else ''}.json"
     old = read_json(cfg_path)
     # the same Qwen path as CYBER-FROST's, without the pieces a qwen35moe file has none of: no --ple-gguf (no n-gram
-    # table to open) and prompts read in 512-token chunks (--prefill 512: qwen35moe's own chunked prompt path).
-    # --mtp carries the drafter the setup
+    # table to open); prompts read in adaptive chunks (--prefill auto: qwen35moe's own chunked prompt path sizes the
+    # chunk from the free VRAM, up to 8192).  --mtp carries the drafter the setup
     # built from the model's NextN block when it has one (--mtp-max-t 2: drafts of up to two tokens), and the engine's
     # prompt lookup (--suffix-draft) drafts alongside it.  --expert-profile carries this model's own file, built inside
     # its pack (qwen_expert_profile: --spec needs the device residency table the profile builds), and
@@ -8093,7 +8206,7 @@ def write_config_qwen_moe(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: 
     mtp = (pack / "mtp" / "dense.txt").exists()
     args = ["--pack", str(pack), "--native", str(gguf), "--max-context", str(ctx),
             "--spec", "4", "--prompt-window", "16", "--suffix-draft", "4", "--mtp-max-t", "2" if mtp else "1",
-            "--expert-cache", "auto", "--prefill", "512", "--stop-eos", "--adapt-every", "16", "--kv", QWEN_KV]
+            "--expert-cache", "auto", "--prefill", "auto", "--stop-eos", "--adapt-every", "16", "--kv", QWEN_KV]
     if mtp:
         args += ["--mtp", str(pack / "mtp")]
     prof = qwen_expert_profile(pack)
@@ -8338,9 +8451,11 @@ def add_model_flow(a) -> Path | None:
         args = ["--pack", str(pack), "--native", str(src)]
         if arch not in ("qwen35moe", "qwen35"):
             args += ["--ple-gguf", str(src)]
+        # (prompts read in adaptive chunks: --prefill auto sizes the chunk from what the expert cache can lend, up to
+        #  8192, instead of writing a fixed chunk - the fast path for every native pack, qwen35moe's included)
         args += ["--max-context", str(ctx),
                  "--spec", "4", "--prompt-window", "16", "--suffix-draft", "4", "--mtp-max-t", "2" if mtp else "1",
-                 "--expert-cache", "auto", "--prefill", "0", "--stop-eos", "--adapt-every", "16"]
+                 "--expert-cache", "auto", "--prefill", "auto", "--stop-eos", "--adapt-every", "16"]
         # (--spec needs the device residency table a profile builds: this pack's own, built from its geometry and its
         #  routing record when it has one - the family's shipped file is only a model's warm start, never the ranking)
         prof = qwen_expert_profile(pack)
@@ -8367,13 +8482,13 @@ def add_model_flow(a) -> Path | None:
             args = out
             mtp = False
         if small_vram >= 6:
-            tier = (("--max-context", "4096"), ("--prefill", "256"),
+            tier = (("--max-context", "4096"), ("--prefill", "auto"),
                     ("--expert-cache", "auto"), ("--spec", "2"),
                     ("--prompt-window", "8"), ("--vram-reserve-mib", "700"),
                     ("--pool-workers", "6"))
             note = "small GPU detected: expert cache sized from free VRAM (auto, ~2400 slots on 8 GB); MTP kept"
         else:
-            tier = (("--max-context", "2048"), ("--prefill", "256"),
+            tier = (("--max-context", "2048"), ("--prefill", "auto"),
                     ("--expert-cache", "150"), ("--spec", "2"),
                     ("--prompt-window", "8"), ("--vram-reserve-mib", "250"),
                     ("--pool-workers", "4"))

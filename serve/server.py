@@ -76,6 +76,7 @@ try:                        # Mantiq's release (the dashboard's About; the engin
     MNTQ_VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip() or None
 except OSError:
     MNTQ_VERSION = None
+SYSTEM_FINGERPRINT = "b" + (MNTQ_VERSION or "0")   # llama.cpp sends its build info; clients only read that it is set
 MAC_FREE_SETTLE_BYTES = 1 << 30    # macOS: the old engine's memory is back once free memory rises by less than this ...
 MAC_FREE_POLL_S = 0.5              # ... between two reads this far apart
 
@@ -2098,6 +2099,7 @@ class RequestStat:
 
     def __init__(self):
         self.first_token = None
+        self.task_id = 0                                # llama.cpp's `task N` in the slot log lines
         self.spec_off = False                           # it asked for no drafting (spec=1)
         self.base = None                                # (time, generated) at the window's start: the rate counts from it
         self.samples = collections.deque(maxlen=4096)   # the samples inside the window, oldest first
@@ -2168,6 +2170,8 @@ class Service:
         self.started_at = time.time()
         self.status_lock = threading.Lock()
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
+        self._task_seq = itertools.count(1)              # llama.cpp's `task N` for the slot log lines
+        self.log_style = (os.environ.get("MNTQ_LOG_STYLE") or "mntq").strip().lower()
         self.config_path = None                          # the run config (a context change is saved into it)
         self.savings = None                              # serve/savings.py's Ledger: what the API would have charged
         self.model_dir = None                            # the model's folder (free disk on the dashboard)
@@ -3401,7 +3405,8 @@ class Service:
     def chat_prompt(self, req: dict):
         """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
         level included), for measuring its prompt without running it."""
-        messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False))
+        messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False),
+                                                 string_tool_args=getattr(self.template, "string_tool_args", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         if req.get("strata_mcp") is True and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
@@ -3507,12 +3512,22 @@ class Service:
                 done = (f"{fresh_done:,} of {fresh_total:,} tokens ({cached:,} cached)" if fresh_total
                         else f"0 tokens ({cached:,} cached)")
             else:
-                done = f"{s.get('prompt_tokens', 0):,} tokens"   # no PP lines: only the total is known
+                # Use status totals; prompt_tokens is always set at request start, reused from the RESUME line
+                total = s.get("prompt_tokens") or 0
+                cached = s.get("reused") or 0
+                fresh_total = total - cached
+                fresh_done = max(0, min(fresh_total, total - cached))
+                done = (f"{fresh_done:,} of {fresh_total:,} tokens ({cached:,} cached)" if fresh_total
+                        else f"0 tokens ({cached:,} cached)")
             print(f"[mntq] reading the prompt: {done}, {el:.0f} s so far", flush=True)
         else:
             rate = s["generated"] / max(1e-6, now - r.first_token)
-            print(f"[mntq] {s['phase']}: {s['generated']} of max {s.get('max_tokens')} tokens, {rate:.1f} tok/s, "
-                  f"{el:.0f} s", flush=True)
+            if self.log_style == "llama":
+                slot_log("I", "print_timing", r.task_id,
+                         f"n_gen = {s['generated']:6d}, tg = {rate:6.2f} t/s, tg_3s = {rate:6.2f} t/s")
+            else:
+                print(f"[mntq] {s['phase']}: {s['generated']} of max {s.get('max_tokens')} tokens, {rate:.1f} tok/s, "
+                      f"{el:.0f} s", flush=True)
         return now
 
     @contextlib.contextmanager
@@ -3863,6 +3878,27 @@ class Service:
             if guard.events and guard.events[-1].kind == loop_guard.STOP:
                 yield LOOP_STOP                         # (run(): the answer ends here, finish "stop")
 
+    def _log_timings(self, task: int, last: dict | None, n_prompt: int, n_gen: int, elapsed: float) -> None:
+        """The request's timing block in llama-server's `slot print_timing` format (then its `release`)."""
+        last = last or {}
+        prompt_ms, decode_ms = last.get("prompt_ms"), last.get("decode_ms")
+        if prompt_ms is not None:
+            prompt_n = max(0, n_prompt - int(last.get("reused") or 0))
+            gen = int(last.get("generated") or n_gen)
+            slot_log("I", "print_timing", task, _timing_line("prompt eval time", float(prompt_ms), prompt_n))
+            slot_log("I", "print_timing", task, _timing_line("       eval time", float(decode_ms or 0), gen))
+            slot_log("I", "print_timing", task,
+                     f"      total time = {float(prompt_ms) + float(decode_ms or 0):10.2f} ms / "
+                     f"{prompt_n + gen:5d} tokens")
+            if last.get("drafts_offered") is not None:
+                offered, accepted = int(last["drafts_offered"]), int(last.get("drafts_accepted") or 0)
+                rate = accepted / offered if offered else 0.0
+                slot_log("I", "print_timing", task,
+                         f"draft acceptance = {rate:.5f} ({accepted:5d} accepted / {offered:5d} generated)")
+        else:
+            slot_log("I", "print_timing", task, f"      total time = {elapsed * 1000:10.2f} ms / {n_gen:5d} tokens")
+        slot_log("I", "release", task, f"stop processing: n_tokens = {n_prompt + n_gen}, truncated = 0")
+
     def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..})."""
         defaults = {**self.sampling_defaults, **self.shared}   # the config's, then the Chat settings shared with apps
@@ -3933,6 +3969,7 @@ class Service:
         engine_last0 = getattr(self.engine, "last", None)
         counted, my_started, my_first, queued = False, time.time(), None, False
         stat = RequestStat()                            # this request's live figures
+        stat.task_id = next(self._task_seq)
         stat.spec_off = request_spec_off(sampling)
         with self.status_lock:
             self.status["queued"] += 1
@@ -3968,6 +4005,8 @@ class Service:
                     self.last_request_at = time.time()
                 before = getattr(self.engine, "last", None)
                 last_print = time.time()
+                if self.log_style == "llama":
+                    slot_log("I", "launch_slot_", stat.task_id, "processing task, is_child = 0")
                 # the thinking budget goes to the engine with the request: a reasoning block still open after that many
                 # tokens is closed there (its next token is </think>) and the answer follows in the same decode
                 in_think = bool(thinking) and self.think_end_id is not None   # (tracked with no budget too, #786)
@@ -4311,8 +4350,16 @@ class Service:
                     rate = last["generated"] / (last["decode_ms"] / 1000) if n and last.get("generated") and \
                         last.get("decode_ms") else (n - 1) / (now - ft) if ft and n > 1 and now > ft else 0.0
                     hit_msg = f", expert cache {hit_rate*100:.1f}% hit" if hit_rate is not None else ""
-                    print(f"[mntq] done: {n} tokens in {el:.0f} s ({rate:.1f} tok/s) "
-                          f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
+                    # the speculative drafts the engine offered and kept (DONE's fields; nothing when it reported none)
+                    draft_msg = ""
+                    if last.get("drafts_offered"):
+                        off, acc = int(last["drafts_offered"]), int(last.get("drafts_accepted") or 0)
+                        draft_msg = f", drafts {acc}/{off} accepted ({100 * acc / off:.0f}%)"
+                    if self.log_style == "llama":
+                        self._log_timings(stat.task_id, last, len(ids), n, el)
+                    else:
+                        print(f"[mntq] done: {n} tokens in {el:.0f} s ({rate:.1f} tok/s) "
+                              f"({finish}, cancel={cancel.is_set()}){hit_msg}{draft_msg}", flush=True)
                     if os.environ.get("STRATA_DEBUG") and raw_ids:
                         print(f"[mntq] raw: {self.tok.decode(raw_ids)!r}", flush=True)
                 if queued:                              # never started (a cancel, an error while waiting): not waiting now
@@ -4360,6 +4407,35 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
             # the speculative drafts, as llama.cpp names them (from PR #83, @mikicvi): only when the engine reported them
             **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
                if last.get("drafts_offered") is not None else {})}
+
+
+# ------------------------------------------------------------------------------------------------ llama.cpp log
+_LOG_T0 = time.time()
+
+
+def _llama_stamp() -> str:
+    """llama.cpp's console timestamp: minutes since start, seconds, milliseconds, microseconds."""
+    el = time.time() - _LOG_T0
+    us = int((el - int(el)) * 1_000_000)
+    total = int(el)
+    return f"{total // 60}.{total % 60:02d}.{us // 1000:03d}.{us % 1000:03d}"
+
+
+def srv_log(level: str, func: str, msg: str) -> None:
+    """A line as llama-server's SRV_* macros print it (`srv  <func>: <msg>`)."""
+    print(f"{_llama_stamp()} {level} srv  {func:>12.12s}: {msg}", flush=True)
+
+
+def slot_log(level: str, func: str, task: int, msg: str, slot_id: int = 0) -> None:
+    """A line as llama-server's SLT_* macros print it (`slot <func>: id N | task N | <msg>`)."""
+    print(f"{_llama_stamp()} {level} slot {func:>12.12s}: id {slot_id:2d} | task {task} | {msg}", flush=True)
+
+
+def _timing_line(label: str, ms: float, n: int) -> str:
+    per = ms / n if n else 0.0
+    rate = n / (ms / 1000) if ms > 0 else 0.0
+    return (f"{label} = {ms:10.2f} ms / {n:5d} tokens "
+            f"({per:8.2f} ms per token, {rate:8.2f} tokens per second)")
 
 
 def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
@@ -4506,9 +4582,10 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
 
     def chunk(delta, finish=None):
         return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": svc.model,
+                "system_fingerprint": SYSTEM_FINGERPRINT,
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
 
-    yield chunk({"role": "assistant", "content": ""})
+    yield chunk({"role": "assistant", "content": None})
     calls = 0
     streamed = {}                                  # tool call id -> index, for calls sent piece by piece
     # response_format json_object / json_schema: the answer is held and its JSON sent alone at the end (Strata #762)
@@ -4554,7 +4631,9 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             elif ev.kind == "tool_start":
                 streamed[ev.call.id] = calls
                 calls += 1
-                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], **ev.call.to_openai(arguments="")}]})
+                call = ev.call.to_openai(arguments="")
+                call["function"].pop("arguments", None)      # llama.cpp sends the name first, the arguments after
+                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], **call}]})
             elif ev.kind == "tool_args":
                 yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]})
             elif ev.kind == "tool_call" and ev.call.id in streamed:
@@ -4568,10 +4647,18 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             finish = "tool_calls" if calls and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
             last = chunk({}, finish)
             pt = x.get("prompt_tokens", len(ids))     # after MCP rounds: the last round's prompt
-            last["usage"] = {"prompt_tokens": pt, "completion_tokens": x["completion_tokens"],
-                             "total_tokens": pt + x["completion_tokens"],
-                             # the part of the prompt the conversation cache already held (OpenAI's field)
-                             "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0}}
+            usage = {"prompt_tokens": pt, "completion_tokens": x["completion_tokens"],
+                     "total_tokens": pt + x["completion_tokens"],
+                     # the part of the prompt the conversation cache already held (OpenAI's field)
+                     "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0}}
+            # llama.cpp: usage goes in a last chunk with an empty `choices`, and only when the client asks for it
+            # (stream_options.include_usage).  Without that ask the web app still gets it on the finish chunk.
+            if (req.get("stream_options") or {}).get("include_usage"):
+                yield last
+                last = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": svc.model,
+                        "system_fingerprint": SYSTEM_FINGERPRINT, "choices": [], "usage": usage}
+            else:
+                last["usage"] = usage
             if x.get("timings"):
                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
             yield last
@@ -4585,7 +4672,11 @@ def carry_embeddings(local, path, chunks):
     yield from chunks
 
 
-def watch_client(handler, cancel: threading.Event, every: float = 0.5) -> None:
+ACTIVE_CANCELS = set()
+ACTIVE_CANCELS_LOCK = threading.Lock()
+
+
+def watch_client(handler, cancel: threading.Event, every: float = 0.1) -> None:
     """A request's client watched on its own thread (#314): an API request writes nothing while it waits in the queue,
     and a non-streamed one nothing until its answer is done, so a client that timed out or went away was only noticed
     at its first write - queued requests nobody waited for any more piled up for hours, and each then ran its whole
@@ -4597,19 +4688,30 @@ def watch_client(handler, cancel: threading.Event, every: float = 0.5) -> None:
     import socket
     conn, token = handler.connection, object()
     handler._client_watch = token
+    with ACTIVE_CANCELS_LOCK:
+        ACTIVE_CANCELS.add(cancel)
 
     def watch():
-        while not cancel.wait(every) and getattr(handler, "_client_watch", None) is token:
-            try:
-                ready, _, _ = select.select([conn], [], [], 0)
-                if ready and conn.recv(1, socket.MSG_PEEK) == b"":
+        try:
+            while not cancel.wait(every) and getattr(handler, "_client_watch", None) is token:
+                try:
+                    ready, _, _ = select.select([conn], [], [], 0)
+                    if ready and conn.recv(1, socket.MSG_PEEK) == b"":
+                        cancel.set()
+                        return
+                except ConnectionError:                     # (reset by the client: gone)
                     cancel.set()
                     return
-            except ConnectionError:                     # (reset by the client: gone)
-                cancel.set()
-                return
-            except (OSError, ValueError):               # (closed by this server: the request is done)
-                return
+                except OSError:
+                    # Windows/closed/reset sockets can raise OSError instead of ConnectionError.  Any socket error here
+                    # means we cannot confirm the client is still listening; cancel instead of letting the engine run.
+                    cancel.set()
+                    return
+                except ValueError:                          # (closed by this server: the request is done)
+                    return
+        finally:
+            with ACTIVE_CANCELS_LOCK:
+                ACTIVE_CANCELS.discard(cancel)
     threading.Thread(target=watch, name="client-watch", daemon=True).start()
 
 
@@ -4697,15 +4799,23 @@ def openai_collect(chunks, logprobs: bool = False) -> dict:
     entries in order - OpenAI's `content`, and `reasoning_content` when there was reasoning."""
     content, reasoning, by_index, last, mcp = [], [], {}, None, []
     lp_content, lp_reasoning = [], []
+    usage = timings = None
     for c in chunks:
         if c is None or c.get("prompt_progress"):  # a heartbeat, a prompt-progress chunk: not answer content
             continue
         if c.get("strata_mcp"):
             mcp.append(c["strata_mcp"])
-        lp = c["choices"][0].get("logprobs") or {}
+        if c.get("usage"):
+            usage = c["usage"]                       # llama.cpp's separate usage chunk (choices: [])
+        if c.get("timings"):
+            timings = c["timings"]
+        choices = c.get("choices") or []
+        if not choices:
+            continue
+        lp = choices[0].get("logprobs") or {}
         lp_content += lp.get("content") or []
         lp_reasoning += lp.get("reasoning_content") or []
-        d = c["choices"][0]["delta"]
+        d = choices[0]["delta"]
         content.append(d.get("content") or "")
         reasoning.append(d.get("reasoning_content") or "")
         for tc in d.get("tool_calls") or []:       # streamed calls arrive in pieces: merge them by index
@@ -4727,13 +4837,14 @@ def openai_collect(chunks, logprobs: bool = False) -> dict:
     if mcp:
         msg["strata_mcp"] = mcp
     out = {"id": last["id"], "object": "chat.completion", "created": last["created"], "model": last["model"],
+           "system_fingerprint": SYSTEM_FINGERPRINT,
            "choices": [{"index": 0, "message": msg, "finish_reason": last["choices"][0]["finish_reason"]}],
-           "usage": last["usage"]}
+           "usage": usage or last["usage"]}
     if logprobs:
         out["choices"][0]["logprobs"] = {"content": lp_content, "refusal": None,
                                          **({"reasoning_content": lp_reasoning} if lp_reasoning else {})}
-    if last.get("timings"):
-        out["timings"] = last["timings"]
+    if timings:
+        out["timings"] = timings
     return out
 
 
@@ -5192,7 +5303,8 @@ def make_handler(svc: Service):
             oreq = svc.with_shared(oreq, "openai")
             oreq["_api"] = "openai"
             svc.check_request(oreq)
-            messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False))
+            messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False),
+                                                     string_tool_args=getattr(svc.template, "string_tool_args", False))
             max_new = int(oreq.get("max_tokens") or 0)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
             if kw.get("_prefill"):
@@ -5640,6 +5752,9 @@ def make_handler(svc: Service):
             if not self._authorized() or self._foreign_page():
                 return
             path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true
+            if getattr(svc, "log_style", "llama") == "llama" and \
+                    path in ("/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/completions"):
+                srv_log("I", "log_server_request", f"request:  POST {path} {self.client_address[0]}")
             try:
                 if path in ("/models/load", "/models/unload"):
                     self._llamacpp_model(path.rsplit("/", 1)[1])
@@ -5655,6 +5770,9 @@ def make_handler(svc: Service):
                     return
                 if path == "/v1/strata/cancel":
                     self._job_cancel()
+                    return
+                if path == "/v1/cancel":
+                    self._cancel_all()
                     return
                 if path == "/api/context":
                     self._context()
@@ -5741,10 +5859,16 @@ def make_handler(svc: Service):
                     return
                 if path == "/v1/chat/completions":
                     self._openai(req)
+                    if getattr(svc, "log_style", "llama") == "llama":
+                        srv_log("I", "log_server_request", f"done request: POST {path} {self.client_address[0]} 200")
                 elif path == "/v1/responses":
                     self._responses(req)
+                    if getattr(svc, "log_style", "llama") == "llama":
+                        srv_log("I", "log_server_request", f"done request: POST {path} {self.client_address[0]} 200")
                 elif path == "/v1/messages":
                     self._anthropic(req)
+                    if getattr(svc, "log_style", "llama") == "llama":
+                        srv_log("I", "log_server_request", f"done request: POST {path} {self.client_address[0]} 200")
                 else:
                     self._json(404, {"error": {"message": "not found"}})
             except BadBody as e:
@@ -5999,7 +6123,8 @@ def make_handler(svc: Service):
         def _response_work(self, req, sampling, history, validation, owner, cancel, response_id=None, persist=True):
             sampling = dict(sampling)
             # Shared thinking defaults must be resolved by the same normalizer as request values.
-            messages, tools, kw = openai_to_messages(sampling)
+            messages, tools, kw = openai_to_messages(sampling,
+                                                     string_tool_args=getattr(svc.template, "string_tool_args", False))
             max_new = int(sampling.get("max_completion_tokens") or sampling.get("max_tokens") or 0)
             events = None
             svc.embeddings.path = None
@@ -6032,7 +6157,8 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "openai")
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
-            messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False))
+            messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False),
+                                                     string_tool_args=getattr(svc.template, "string_tool_args", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
@@ -6133,11 +6259,25 @@ def make_handler(svc: Service):
                 job.cancel.set()
             self._json(200, {"cancelled": job is not None})
 
+        def _cancel_all(self):
+            """POST /v1/cancel: cancel every active model request, for OpenCode/session.interrupt integration."""
+            body = self._body()                         # consume and ignore; no id required
+            with ACTIVE_CANCELS_LOCK:
+                active = list(ACTIVE_CANCELS)
+            for cancel in active:
+                cancel.set()
+            with JOBS_LOCK:
+                jobs = [j for j in JOBS.values() if not j.done]
+            for job in jobs:
+                job.cancel.set()
+            self._json(200, {"cancelled": len(active) + len(jobs)})
+
         def _anthropic(self, req):
             req = svc.with_shared(req, "anthropic")
             req["_api"] = "anthropic"
             svc.check_request(req)                             # a bad sampling field: a 400, now
-            messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False))
+            messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False),
+                                                        string_tool_args=getattr(svc.template, "string_tool_args", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer
