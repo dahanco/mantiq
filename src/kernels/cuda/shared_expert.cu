@@ -238,26 +238,39 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     const bool gate_f16 = nw.gate_f16 && nw.gate_data != nullptr;
     const bool up_f16 = nw.up_f16 && nw.up_data != nullptr;
     const bool down_f16 = nw.down_f16 && nw.down_data != nullptr;
-    const bool gate_nat = !gate_f16 && nw.gate_data != nullptr && native_mmvq_supported(nw.gate_type);
-    const bool up_nat = !up_f16 && nw.up_data != nullptr && native_mmvq_supported(nw.up_type);
-    const bool down_nat = !down_f16 && nw.down_data != nullptr && native_mmvq_supported(nw.down_type);
-    if (n_tok < 1 || n_tok > 32 || !stream || !(gate_f16 || gate_nat) || !(up_f16 || up_nat) ||
-        !(down_f16 || down_nat) || ((gate_nat || up_nat || down_nat) && !nw.q8_1))
+    const bool gate_bf16 = !gate_f16 && nw.gate_bf16 && nw.gate_data != nullptr;
+    const bool up_bf16 = !up_f16 && nw.up_bf16 && nw.up_data != nullptr;
+    const bool down_bf16 = !down_f16 && nw.down_bf16 && nw.down_data != nullptr;
+    const bool gate_nat = !gate_f16 && !gate_bf16 && nw.gate_data != nullptr && native_mmvq_supported(nw.gate_type);
+    const bool up_nat = !up_f16 && !up_bf16 && nw.up_data != nullptr && native_mmvq_supported(nw.up_type);
+    const bool down_nat = !down_f16 && !down_bf16 && nw.down_data != nullptr && native_mmvq_supported(nw.down_type);
+    if (n_tok < 1 || n_tok > 32 || !stream || !(gate_f16 || gate_bf16 || gate_nat) ||
+        !(up_f16 || up_bf16 || up_nat) || !(down_f16 || down_bf16 || down_nat) ||
+        ((gate_nat || up_nat || down_nat) && !nw.q8_1))
         throw std::invalid_argument("shared_expert_multi: needs 1..32 tokens, native weights, scratch and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
     if (gate_nat || up_nat) native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
     if (gate_f16)
         f16_proj_rows(x, (const uint16_t*) nw.gate_data, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+    else if (gate_bf16)
+        bf16_gemv_fp32_mmvf_multi(x, (int64_t) n_embd, (const uint16_t*) nw.gate_data, gate,
+                                  (int64_t) n_ff, (int64_t) n_embd, (int64_t) n_ff, n_tok, stream);
     else
         native_mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
     if (up_f16)
         f16_proj_rows(x, (const uint16_t*) nw.up_data, up, (int) n_embd, (int) n_ff, n_tok, stream);
+    else if (up_bf16)
+        bf16_gemv_fp32_mmvf_multi(x, (int64_t) n_embd, (const uint16_t*) nw.up_data, up,
+                                  (int64_t) n_ff, (int64_t) n_embd, (int64_t) n_ff, n_tok, stream);
     else
         native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     const int n = (int) (n_ff * n_tok);
     native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
     if (down_f16)
         f16_proj_rows(gate, (const uint16_t*) nw.down_data, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    else if (down_bf16)
+        bf16_gemv_fp32_mmvf_multi(gate, (int64_t) n_ff, (const uint16_t*) nw.down_data, out,
+                                  (int64_t) n_embd, (int64_t) n_ff, (int64_t) n_embd, n_tok, stream);
     else {
         native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
         native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
@@ -305,12 +318,19 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     const bool gate_f16 = native && native->gate_f16 && native->gate_data != nullptr;
     const bool up_f16 = native && native->up_f16 && native->up_data != nullptr;
     const bool down_f16 = native && native->down_f16 && native->down_data != nullptr;
-    const bool native_gate = !gate_f16 && native && native->gate_data && native_mmvq_supported(native->gate_type);
-    const bool native_up = !up_f16 && native && native->up_data && native_mmvq_supported(native->up_type);
-    const bool native_down = !down_f16 && native && native->down_data && native_mmvq_supported(native->down_type);
+    const bool gate_bf16 = !gate_f16 && native && native->gate_bf16 && native->gate_data != nullptr;
+    const bool up_bf16 = !up_f16 && native && native->up_bf16 && native->up_data != nullptr;
+    const bool down_bf16 = !down_f16 && native && native->down_bf16 && native->down_data != nullptr;
+    const bool native_gate = !gate_f16 && !gate_bf16 && native && native->gate_data &&
+                             native_mmvq_supported(native->gate_type);
+    const bool native_up = !up_f16 && !up_bf16 && native && native->up_data &&
+                           native_mmvq_supported(native->up_type);
+    const bool native_down = !down_f16 && !down_bf16 && native && native->down_data &&
+                             native_mmvq_supported(native->down_type);
     const bool native_quantized = native_gate || native_up || native_down;
-    const bool native_projection = native_quantized || gate_f16 || up_f16 || down_f16;
-    if ((use_native || gate_f16 || up_f16 || native_gate || native_up) && !x_f32)
+    const bool native_projection = native_quantized || gate_f16 || up_f16 || down_f16 || gate_bf16 || up_bf16 ||
+                                   down_bf16;
+    if ((use_native || gate_f16 || up_f16 || gate_bf16 || up_bf16 || native_gate || native_up) && !x_f32)
         throw std::invalid_argument("shared_expert native input projection requires unrounded x_f32");
     if (native_projection) {
         if (!stream || n_embd > INT_MAX || n_ff > INT_MAX || (native_quantized && !native->q8_1))
@@ -358,12 +378,16 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
         native_quantize_q8_1(x_f32, native->q8_1, (int) n_embd, 1, stream);
     if (gate_f16)
         f16_gemv_fp32_mmvf(x_f32, (const uint16_t*) native->gate_data, gate, (int) n_embd, (int) n_ff, stream);
+    else if (gate_bf16)
+        bf16_gemv_fp32_mmvf(x_f32, (const uint16_t*) native->gate_data, gate, (int) n_embd, (int) n_ff, stream);
     else if (native_gate)
         native_mmvq(native->gate_type, native->gate_data, native->q8_1, gate, (int) n_embd, (int) n_ff, 1, stream);
     else
         gemv(gate_form, gate_codes, gate_scales, gate_off, x_q8_0, x_q8k, gate, n_embd, n_ff);
     if (up_f16)
         f16_gemv_fp32_mmvf(x_f32, (const uint16_t*) native->up_data, up, (int) n_embd, (int) n_ff, stream);
+    else if (up_bf16)
+        bf16_gemv_fp32_mmvf(x_f32, (const uint16_t*) native->up_data, up, (int) n_embd, (int) n_ff, stream);
     else if (native_up)
         native_mmvq(native->up_type, native->up_data, native->q8_1, up, (int) n_embd, (int) n_ff, 1, stream);
     else
@@ -378,6 +402,8 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     // justification beyond "the kernel takes fp16".  An F16 down weight reads the F32 SwiGLU output directly.
     if (down_f16) {
         f16_gemv_fp32_mmvf(gate, (const uint16_t*) native->down_data, out, (int) n_ff, (int) n_embd, stream);
+    } else if (down_bf16) {
+        bf16_gemv_fp32_mmvf(gate, (const uint16_t*) native->down_data, out, (int) n_ff, (int) n_embd, stream);
     } else if (native_down) {
         native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, stream);
         native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, stream);

@@ -44,6 +44,10 @@ struct NativeSharedWeights {
     /// activation is dotted against it by `f16_gemv_fp32_mmvf`.  The matching `*_type` is then meaningless and
     /// `q8_1` is not read for that projection; each of the three is independent.
     bool gate_f16 = false, up_f16 = false, down_f16 = false;
+    /// A projection whose `*_data` points at a RESIDENT BF16 MATRIX (`WeightKind::Bf16InF32`), the same 2
+    /// B/elem arena form as the router's.  Read by `bf16_gemv_fp32_mmvf`; an unsloth "UD" quant keeps its
+    /// shared expert in BF16, so this is the form the Q8_K_XL file needs.
+    bool gate_bf16 = false, up_bf16 = false, down_bf16 = false;
 };
 
 /// Bytes of caller-owned scratch `shared_expert` needs.  **THE KERNEL USED TO `cudaMalloc` FOUR BUFFERS ON

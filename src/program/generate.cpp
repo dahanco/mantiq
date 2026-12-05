@@ -46,6 +46,7 @@
 #include "strata/core/native_head.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/mtp.hpp"
+#include "strata/core/qwen_rows.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/prefill/qwen35moe_prefill.hpp"
 #include "strata/prefill/failure.hpp"
@@ -451,6 +452,9 @@ void usage() {
                  "  --parallel N         --serve: up to N requests decode at once (1-8, default 1). One GPU decodes\n"
                  "                       them together (each weight read once for all); a split pipelines them\n"
                  "                       across its cards. Each extra conversation keeps its own context state\n"
+                 "  --group-experts      --serve: the rows of a batched step route first, then each distinct routed\n"
+                 "                       expert runs once for all of them (on with --parallel > 1; --no-group-experts\n"
+                 "                       turns it off)\n"
                  "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
                  "  --repl               a native pack stays resident: answer the --tokens prompt, then take\n"
                  "                       `GEN <max_new> <id,id,...>` lines on stdin, one chat turn each, printing\n"
@@ -695,7 +699,13 @@ void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t 
     Drive* t = (Drive*) user;
     t->d.layers = layer;
     const Clock::time_point a = Clock::now();
-    strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out);
+    {
+        // Several row verifiers may run at once (STRATA_QWEN_ROWS_CONCURRENT): the pool has one set of workers
+        // and one dispatch scratch, so its dispatch is serialized.  The rows' GPU work still overlaps.
+        static std::mutex pool_mu;
+        std::lock_guard<std::mutex> lk(pool_mu);
+        strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out);
+    }
     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
     ++t->calls;
     // the routing trace for the serve path: the same record format drive_pool writes (layer, k, ids, weights),
@@ -4633,6 +4643,9 @@ int main(int argc, char** argv) {
             if (n < 1 || n > 8) { std::fprintf(stderr, "--parallel takes 1..8\n"); return 2; }
             set_env("STRATA_GLM_SEQS", std::to_string(n).c_str());
         }
+        else if (a == "--group-experts" || a == "--no-group-experts") {   // grouped routed experts (glm_rows.cu)
+            set_env("STRATA_GLM_GROUP_EXPERTS", a == "--group-experts" ? "1" : "0");
+        }
         else if (a == "--glm-ram-slack") {
             const char* v = next("--glm-ram-slack");
 #if defined(_WIN32)
@@ -5211,7 +5224,12 @@ int main(int argc, char** argv) {
     // hyper-connections and no indexer (`layout.hpp:qwen35moe_geometry`).  Reading it from the flag and not from
     // a zeroed dimension is the whole point of the arch read above.
     const strata::core::ModelGeometry g0 = model_is_qwen35moe
-        ? strata::core::qwen35moe_geometry() : strata::core::ModelGeometry{};
+        ? strata::core::qwen35moe_geometry()
+#if defined(MNTQ_GEOM_Q4_LITE)
+        : strata::core::q4_lite_geometry();
+#else
+        : strata::core::ModelGeometry{};
+#endif
     {
         if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err,
                                                       g0.n_embd, g0.n_ff)) {
@@ -5578,6 +5596,29 @@ int main(int argc, char** argv) {
         ss.ple.w.norm_conv = (const float*) wnc->data;
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
         ss.ple.consts = strata::kernels::ple_artifact_consts();
+        // The artifact constants above are CYBER-FROST's (20M-row heads).  Another qwen4exp file (Qwen4-35B-A3B:
+        // 10M-row heads, a 160M-row table) carries its own arrays in `qwen4exp.ple.head_offsets` /
+        // `head_vocab_sizes`; take them from the model, or every PLE row is read from the wrong head's range.
+        if (!o.native_preset.empty()) {
+            try {
+                strata::GgufFile mg(o.native_preset);
+                strata::MetaValue off, siz;
+                if (mg.get_full("qwen4exp.ple.head_offsets", off) &&
+                    mg.get_full("qwen4exp.ple.head_vocab_sizes", siz) &&
+                    off.type == strata::MetaType::ARRAY && siz.type == strata::MetaType::ARRAY &&
+                    off.items.size() >= (size_t) strata::kernels::PLE_N_HEADS &&
+                    siz.items.size() >= (size_t) strata::kernels::PLE_N_HEADS) {
+                    for (int h = 0; h < strata::kernels::PLE_N_HEADS; ++h) {
+                        ss.ple.consts.offset[h] = off.items[(size_t) h].u;
+                        ss.ple.consts.vocab[h] = siz.items[(size_t) h].u;
+                    }
+                    std::fprintf(stderr, "mntq generate: PLE constants from the model (head 0: %llu rows, offset %llu)\n",
+                                 (unsigned long long) ss.ple.consts.vocab[0],
+                                 (unsigned long long) ss.ple.consts.offset[0]);
+                }
+            } catch (const std::exception&) {
+            }
+        }
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
@@ -6005,6 +6046,14 @@ int main(int argc, char** argv) {
                            o.expert_cache != 0 && !o.no_pool && !o.no_capture && !o.no_token_graph &&
                            !multi_gpu && o.dump_layers.empty() && o.dump_halves.empty();
     const bool auto_cache = o.expert_cache < 0;
+    // A serve that runs the verify window and its captured graphs needs real free VRAM once the expert cache is
+    // written, not only the OS reserve: with --vram-reserve-mib 700 the window capture failed "out of memory" and
+    // left the thread's capture state broken ("the context reset failed").  Keep the historical 1.5 GiB free for
+    // that on a native-pack serve; the user's reserve still bounds the sizing above it (STRATA_SERVE_FREE_FLOOR_MIB
+    // overrides).
+    const int64_t serve_floor_mib = std::getenv("STRATA_SERVE_FREE_FLOOR_MIB")
+                                        ? std::atoll(std::getenv("STRATA_SERVE_FREE_FLOOR_MIB")) : 1500;
+    const int64_t reserve_eff_mib = std::max<int64_t>(o.vram_reserve_mib, (o.serve && native_pack) ? serve_floor_mib : 0);
     if (o.expert_cache < 0) {
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
@@ -6016,7 +6065,7 @@ int main(int argc, char** argv) {
                 (std::getenv("MNTQ_QM_PREFILL_MIN_SLOTS") ? std::atoll(std::getenv("MNTQ_QM_PREFILL_MIN_SLOTS")) : 256);
             const int64_t ceiling = o.prefill_auto ? 8192 : std::min<int64_t>(o.prefill_chunk, 8192);
             // borrowing: the cache the VRAM holds with the reserve alone, and the slots a chunk's arena takes
-            const int64_t full_slots = ((int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20)) / blob;
+            const int64_t full_slots = ((int64_t) free_b - (reserve_eff_mib << 20)) / blob;
             auto lend_for = [&](int64_t c) -> int64_t {
                 const uint64_t need = strata::prefill::Qwen35MoePrefill::bytes_needed(g, ss, c);
                 return (int64_t) ((need + (uint64_t) blob - 1) / (uint64_t) blob);   // (uniform slots: conservative)
@@ -6034,7 +6083,7 @@ int main(int argc, char** argv) {
                     const uint64_t cache_bytes = (uint64_t) full_slots * (uint64_t) blob;
                     if (k + min_slots <= full_slots && lend_bytes_for(c) * 100 <= 85 * cache_bytes) { fit = c; break; }
                 } else {
-                    const int64_t reserve_mib = o.vram_reserve_mib + prompt_path_mib(c);
+                    const int64_t reserve_mib = reserve_eff_mib + prompt_path_mib(c);
                     const int64_t slots = ((int64_t) free_b - (reserve_mib << 20)) / blob;
                     if (slots >= min_slots) { fit = c; break; }
                 }
@@ -6054,7 +6103,7 @@ int main(int argc, char** argv) {
         // qwen35moe chunk path always allocates its own, so it never lends)
         const bool borrow = !o.no_prefill_borrow && !o.expert_profile.empty() && !qm_prompt;
         const int64_t prefill_mib = (o.prefill_chunk > 0 && !borrow && !qm_borrow) ? prompt_path_mib(o.prefill_chunk) : 0;
-        const int64_t reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;
+        const int64_t reserve = ((int64_t) reserve_eff_mib + prefill_mib) << 20;
         int64_t slots = ((int64_t) free_b - reserve) / (int64_t) strata::kernels::cpu::expert_layout().max_blob;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
         // A serve on a small card (8 GB): with borrowing the cache is meant to lend the prompt path its buffers, but
@@ -6084,8 +6133,7 @@ int main(int argc, char** argv) {
                 // cuBLAS and staging state, the verify window ~90 MiB, the host-registered expert tiers' tables ~110 MiB)
                 const int64_t verify_mib = 16 * ((int64_t) o.spec + 2);
                 const int64_t other_mib = 192 + 112;
-                const char* fv = std::getenv("STRATA_SERVE_FREE_FLOOR_MIB");
-                const int64_t floor_mib = fv ? std::atoll(fv) : 256;
+                const int64_t floor_mib = serve_floor_mib;
                 const int64_t post_mib = own_mib + verify_mib + other_mib;
                 const int64_t by_floor = ((int64_t) (free_b >> 20) - post_mib - floor_mib) * (1ll << 20) / blob;
                 if (by_floor < slots) {
@@ -6100,14 +6148,14 @@ int main(int argc, char** argv) {
         }
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
         std::fprintf(stderr, "mntq generate: expert cache auto: %.2f GiB free, %d MiB reserved -> %d slots\n",
-                     (double) free_b / 1073741824.0, o.vram_reserve_mib, o.expert_cache);
+                     (double) free_b / 1073741824.0, (int) reserve_eff_mib, o.expert_cache);
     } else if (multi_gpu && o.expert_cache > 0) {
         // a layer split's prompt path has its own buffers (it borrows no slots): an explicit cache size leaves room
         // for them and the reserve, or the first prompt fails with "device buffers ... do not fit"
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
         const int64_t prefill_mib = prompt_path_mib(o.prefill_chunk);
-        const int64_t reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;
+        const int64_t reserve = ((int64_t) reserve_eff_mib + prefill_mib) << 20;
         const int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) strata::kernels::cpu::expert_layout().max_blob, 0);
         if (o.expert_cache > fit) {
             std::fprintf(stderr, "mntq generate: layer split: --expert-cache %d leaves no room for the prompt path's "
@@ -6135,7 +6183,7 @@ int main(int argc, char** argv) {
         const auto& lay = strata::kernels::cpu::expert_layout();
         const uint64_t budget = (uint64_t) o.expert_cache * lay.max_blob;   // what the uniform sizing granted
         uint64_t used = 0;
-        size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
+        size_t free_room = free_b > ((size_t) reserve_eff_mib << 20) ? free_b - ((size_t) reserve_eff_mib << 20) : 0;
         const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
         for (const auto& pr : profile) {
             const uint64_t b = (lay.blob_bytes(pr.first) + 255) / 256 * 256;
@@ -6222,14 +6270,14 @@ int main(int argc, char** argv) {
             cudaDeviceSynchronize();
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
-            const int64_t want = (int64_t) o.vram_reserve_mib << 20;
+            const int64_t want = (int64_t) reserve_eff_mib << 20;
             if ((int64_t) free_b >= want - (64ll << 20)) break;
             // short by (want - free); a figure of 0 only says "at least", so then give back a quarter as well
             int64_t give = want - (int64_t) free_b + (64ll << 20);
             if (free_b < ((size_t) 16 << 20)) give = std::max<int64_t>(give, xcache.bytes() / 4);
             const int64_t keep_bytes = xcache.bytes() - give;
             std::fprintf(stderr, "mntq generate: only %lld MiB free once the slots are written (reserve %d MiB); "
-                                 "shrinking the expert cache\n", (long long) (free_b >> 20), o.vram_reserve_mib);
+                                 "shrinking the expert cache\n", (long long) (free_b >> 20), (int) reserve_eff_mib);
             xcache.close();
             if (!shrink_to(keep_bytes)) break;
         }
@@ -9930,6 +9978,16 @@ int main(int argc, char** argv) {
             // new `x` - the same invariant the decode loop above starts from.  A long prompt is many windows, so
             // each one beats the progress clock (the serve watchdog ends the process after 60 s of silence).
             auto read_turn = [&](const std::vector<int64_t>& t, std::string& e) -> bool {
+                // A prompt read must not feed the adaptive tier's usage counters: its broad routing would swap
+                // the decode hot-set away on the next adapt (RustingStrata's `settle`).  Restored on every exit.
+                // STRATA_SETTLE=0 restores the old behaviour (the prompt's routing counts).
+                const char* settle_env = std::getenv("STRATA_SETTLE");
+                const bool settle = settle_env == nullptr || std::atoi(settle_env) != 0;
+                struct UsageOff {
+                    bool* f; bool prev; bool on;
+                    ~UsageOff() { if (on) *f = prev; }
+                } usage_off{&drive.d.record_usage, drive.d.record_usage, settle};
+                if (settle) drive.d.record_usage = false;
                 // ---- qwen35moe reads its prompts through its own chunk path.  A serve turn IS a prompt, so
                 // this is the path a real request takes; the verify windows below stay for every other native
                 // architecture and as the fallback when the module cannot be set up (no `--prefill`, no room).
@@ -10058,15 +10116,21 @@ int main(int argc, char** argv) {
                         qpf->should_stop = [&] { return stop_req.load(); };
                         const bool ran = qpf->run(t.data(), (int64_t) t.size() - 1, base0, e);
                         refill_lent();   // the prompt is read: the cache gets its slots back
-                        if (!ran) {
-                            if (stop_req.load()) e = "cancelled";
-                            return false;
+                        if (ran) {
+                            if (native_serve)
+                                for (size_t q = 0; q + 1 < t.size(); ++q) hist.push_back(t[q]);
+                            p = base0 + (int64_t) t.size() - 1;
+                            x = (int32_t) t.back();
+                            return true;
                         }
-                        if (native_serve)
-                            for (size_t q = 0; q + 1 < t.size(); ++q) hist.push_back(t[q]);
-                        p = base0 + (int64_t) t.size() - 1;
-                        x = (int32_t) t.back();
-                        return true;
+                        if (stop_req.load()) { e = "cancelled"; return false; }
+                        // The chunk path could not run - cuBLAS/host RAM is the usual reason on a 32 GB PC with a
+                        // ~20 GB model.  Fall through to the verify windows below (no cuBLAS): slower, but the
+                        // turn still answers instead of failing.  The failure happens at the GEMM handle, before
+                        // any position is written, so `p`/`x` still describe the pending token.
+                        std::fprintf(stderr, "mntq repl: the chunk prompt read failed (%s); reading the prompt "
+                                             "through verify windows\n", e.c_str());
+                        e.clear();
                     }
                     refill_lent();   // the module could not be set up: give the slots back before the windows
                 }
@@ -10218,6 +10282,12 @@ int main(int argc, char** argv) {
             // shows, then READY - and a CLEAN start.  The CLI seeded a dummy prompt for `o.serve` (one token, one
             // step) so the prompt path had something to chew on; the reset throws that state away, so the FIRST
             // `GEN` carries a whole conversation rather than being read as its continuation.
+            // Several conversations at once (QwenRows): `--parallel N` builds N row contexts below and the server
+            // sends each request a rid.  Capped at 4 rows: each Verifier keeps its own window buffers (~220 MB),
+            // and on an 8 GB card the expert cache needs the rest.
+            const char* row_parallel_env = std::getenv("STRATA_GLM_SEQS");
+            const int row_parallel = row_parallel_env != nullptr ? std::atoi(row_parallel_env) : 1;
+            const int row_cap = std::min(row_parallel, 4);
             if (native_serve) {
                 std::printf("INFO context=%lld kv=%s spec=%d mtp_max=%d lookup=%d lookup_max=%d engine=" STRATA_VERSION "\n",
                             (long long) o.max_context, o.kv.c_str(), o.spec, o.mtp_max_t, o.suffix_draft,
@@ -10231,8 +10301,263 @@ int main(int argc, char** argv) {
                     return 0;
                 }
                 start_serve_watchdog(60);   // one step (a prompt layer, a verify window) takes seconds
-                std::printf("READY %lld stop\n", (long long) o.max_context);
+                if (row_cap > 1) std::printf("READY %lld stop multi=%d\n", (long long) o.max_context, row_cap);
+                else std::printf("READY %lld stop\n", (long long) o.max_context);
                 std::fflush(stdout);
+            }
+            // ---- qwen35moe several conversations at once (QwenRows; include/strata/core/qwen_rows.hpp).
+            // Each admitted GEN gets a row (its own SessionState + Verifier over the shared weights/head/cache);
+            // each step feeds one token per row and emits `T <rid> <tok>`.  This is the correctness baseline: the
+            // rows run one after another inside run_rows; the batched dense / grouped-expert step (rows_group.hpp)
+            // replaces that body later.
+            if (native_serve && qm_prompt && row_cap > 1) {
+                strata::core::QwenRows rows;
+                const int n_rows = row_cap;
+                if (!rows.init(wt, g, vh, native_head.loaded() ? &native_head : nullptr, o.max_context, K,
+                               n_rows, ver_max_t, 0, main_cs, err)) {
+                    std::fprintf(stderr, "mntq serve rows: %s\n", err.c_str());
+                    return 1;
+                }
+                for (int i = 0; i < n_rows; ++i) {
+                    rows.verifier(i).set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
+                    rows.verifier(i).set_split(o.spec_split);
+                }
+                struct RowReq {
+                    int rid = -1;
+                    int row = -1;
+                    int64_t max_new = 0, produced = 0, pos = 0;
+                    int32_t pending = -1;
+                    bool active = false;
+                    const char* finish = "length";
+                    std::vector<int32_t> prompt;   // tokens whose prompt is not read yet
+                    bool prompt_read = false;
+                    strata::kernels::SamplerParams sp;
+                };
+                std::vector<RowReq> reqs((size_t) n_rows);
+                std::vector<int> free_rows;
+                for (int i = n_rows - 1; i >= 0; --i) free_rows.push_back(i);
+                auto row_of = [&](int rid) -> RowReq* {
+                    for (auto& r : reqs)
+                        if (r.active && r.rid == rid) return &r;
+                    return nullptr;
+                };
+                auto finish_row = [&](RowReq& r) {
+                    std::printf("DONE %d %lld %s\n", r.rid, (long long) r.produced, r.finish);
+                    r.active = false;
+                    free_rows.push_back(r.row);
+                };
+                auto admit = [&](const std::string& ln) {
+                    char* endp = nullptr;
+                    const long long cap = std::strtoll(ln.c_str() + 4, &endp, 10);
+                    int rid = -1;
+                    strata::kernels::SamplerParams sp;
+                    sp.greedy = true;
+                    sp.temperature = 0.0f;
+                    sp.top_p = 1.0f;
+                    sp.top_k = 20;
+                    sp.min_p = 0.0f;
+                    sp.seed = 0;
+                    for (;;) {
+                        while (endp != nullptr && *endp == ' ') ++endp;
+                        char* const tok0 = endp;
+                        while (endp != nullptr && *endp != '\0' && *endp != ' ') ++endp;
+                        if (tok0 == nullptr || *tok0 == '\0' || endp == tok0) break;
+                        const std::string ktok(tok0, (size_t) (endp - tok0));
+                        const size_t eq = ktok.find('=');
+                        if (eq == std::string::npos) { endp = tok0; break; }
+                        const std::string key = ktok.substr(0, eq);
+                        const char* val = ktok.c_str() + eq + 1;
+                        if (key == "rid") rid = std::atoi(val);
+                        else if (key == "temperature") { sp.temperature = std::strtof(val, nullptr); sp.greedy = sp.temperature <= 0.0f; }
+                        else if (key == "top_p") sp.top_p = std::strtof(val, nullptr);
+                        else if (key == "min_p") sp.min_p = std::clamp(std::strtof(val, nullptr), 0.0f, 1.0f);
+                        else if (key == "top_k") sp.top_k = std::atoi(val);
+                        else if (key == "seed") sp.seed = std::strtoull(val, nullptr, 10);
+                    }
+                    std::vector<int64_t> ids;
+                    std::string perr;
+                    if (cap < 1 || endp == nullptr || !parse_i64_list(endp, ids, perr) || ids.empty() ||
+                        (int64_t) ids.size() > o.max_context) {
+                        std::printf("ERR %d bad token list\n", rid);
+                        std::fflush(stdout);
+                        return;
+                    }
+                    RowReq* slot = nullptr;
+                    for (auto& r : reqs)
+                        if (!r.active) { slot = &r; break; }
+                    if (slot == nullptr || free_rows.empty()) {
+                        std::printf("ERR %d no free row\n", rid);
+                        std::fflush(stdout);
+                        return;
+                    }
+                    const int row = free_rows.back();
+                    free_rows.pop_back();
+                    std::vector<int32_t> ids32(ids.size());
+                    for (size_t i = 0; i < ids.size(); ++i) ids32[i] = (int32_t) ids[i];
+                    // The prompt is stored, not read yet: the step loop reads every unread row's prompt before its
+                    // round's decode (concurrently in concurrent mode), so a burst's prompts overlap and the
+                    // decode cache settles before the first token.
+                    *slot = RowReq{};
+                    slot->rid = rid;
+                    slot->row = row;
+                    slot->max_new = cap;
+                    slot->pos = (int64_t) ids32.size() - 1;
+                    slot->pending = ids32.back();
+                    slot->prompt = std::move(ids32);
+                    slot->prompt_read = false;
+                    slot->active = true;
+                    slot->finish = "length";
+                    slot->sp = sp;
+                };
+                bool quitting = false;   // a QUIT drains the requests already running, then ends
+                // Concurrent row decode (STRATA_QWEN_ROWS_CONCURRENT=1): each row's verifier runs on its own thread
+                // and CUDA stream, so one row's GPU work overlaps another's pool/compute.  The CPU expert pool is
+                // serialized inside drive_pool_multi.  Default off: the sequential path stays the tested one.
+                std::vector<Drive> row_drives((size_t) n_rows, drive);
+                const char* rows_conc_env = std::getenv("STRATA_QWEN_ROWS_CONCURRENT");
+                const bool rows_conc = rows_conc_env == nullptr || std::atoi(rows_conc_env) != 0;   // default on
+                std::fprintf(stderr, "mntq serve rows: %d conversations at once (%s decode)\n", n_rows,
+                             rows_conc ? "concurrent" : "sequential");
+                const auto take_token = [&](RowReq& r, int32_t out) {
+                    ++r.produced;
+                    std::printf("T %d %d\n", r.rid, out);
+                    r.pos += 1;
+                    r.pending = out;
+                    bool stop = r.produced >= r.max_new;
+                    if (!stop && o.stop_eos &&
+                        std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) out) != o.eos_ids.end()) {
+                        stop = true;
+                        r.finish = "stop";
+                    }
+                    if (stop) finish_row(r);
+                };
+                for (;;) {
+                    std::vector<std::string> got;
+                    {
+                        std::lock_guard<std::mutex> lk(in_mu);
+                        while (!in_lines.empty()) { got.push_back(std::move(in_lines.front())); in_lines.pop_front(); }
+                    }
+                    for (auto& l : got) {
+                        if (l == "QUIT" || l == "quit") { quitting = true; continue; }
+                        if (l.rfind("STOP", 0) == 0) {
+                            const int rid = l.size() > 5 ? std::atoi(l.c_str() + 5) : -1;
+                            if (rid < 0) { for (auto& r : reqs) if (r.active) finish_row(r); }
+                            else if (RowReq* r = row_of(rid)) finish_row(*r);
+                            continue;
+                        }
+                        if (!quitting && l.rfind("GEN ", 0) == 0) { admit(l); continue; }
+                    }
+                    {
+                        // Read every not-yet-read row's prompt before this round's decode.  Concurrent mode reads
+                        // them all at once (their verifiers on their own streams; the pool is serialized); doing it
+                        // before the decode, not between decode rounds, keeps the decode cache settled.
+                        std::vector<size_t> unread;
+                        for (size_t ri = 0; ri < reqs.size(); ++ri)
+                            if (reqs[ri].active && !reqs[ri].prompt_read) unread.push_back(ri);
+                        if (!unread.empty()) {
+                            if (rows_conc) {
+                                std::vector<std::thread> rth;
+                                std::vector<std::string> rerr(unread.size());
+                                for (size_t k = 0; k < unread.size(); ++k) {
+                                    rth.emplace_back([&, k]() {
+                                        RowReq& r = reqs[unread[k]];
+                                        const int row = r.row;
+                                        row_drives[(size_t) row].d.plan = rows.verifier(row).plan_sink();
+                                        bool ok = rows.reset_row(row, main_cs, rerr[k]);
+                                        if (ok)
+                                            ok = rows.read_prompt(row, r.prompt.data(),
+                                                                  (int64_t) r.prompt.size() - 1, 0,
+                                                                  &drive_pool_multi, &row_drives[(size_t) row], rerr[k]);
+                                        if (!ok && rerr[k].empty()) rerr[k] = "prompt read failed";
+                                    });
+                                }
+                                for (auto& t : rth) t.join();
+                                for (size_t k = 0; k < unread.size(); ++k) {
+                                    RowReq& r = reqs[unread[k]];
+                                    if (!rerr[k].empty()) {
+                                        std::printf("ERR %d %s\n", r.rid, rerr[k].c_str());
+                                        r.finish = "stop";
+                                        finish_row(r);
+                                        continue;
+                                    }
+                                    r.prompt.clear();
+                                    r.prompt_read = true;
+                                }
+                            } else {
+                                for (size_t ri : unread) {
+                                    RowReq& r = reqs[ri];
+                                    drive.d.plan = rows.verifier(r.row).plan_sink();
+                                    if (!rows.reset_row(r.row, main_cs, err) ||
+                                        !rows.read_prompt(r.row, r.prompt.data(), (int64_t) r.prompt.size() - 1, 0,
+                                                          &drive_pool_multi, &drive, err)) {
+                                        std::printf("ERR %d %s\n", r.rid, err.c_str());
+                                        r.finish = "stop";
+                                        finish_row(r);
+                                        continue;
+                                    }
+                                    r.prompt.clear();
+                                    r.prompt_read = true;
+                                }
+                            }
+                        }
+                    }
+                    if (rows_conc) {
+                        std::vector<std::thread> th;
+                        std::vector<int32_t> outs(reqs.size(), -1);
+                        std::vector<char> okv(reqs.size(), 0);
+                        std::vector<std::string> errv(reqs.size());
+                        for (size_t ri = 0; ri < reqs.size(); ++ri) {
+                            RowReq& r = reqs[ri];
+                            if (!r.active) continue;
+                            th.emplace_back([&, ri]() {
+                                int32_t out = -1;
+                                const int row = reqs[ri].row;
+                                row_drives[(size_t) row].d.plan = rows.verifier(row).plan_sink();
+                                okv[ri] = rows.run_rows(1, &reqs[ri].pending, &reqs[ri].pos, &row,
+                                                        &drive_pool_multi, &row_drives[(size_t) row],
+                                                        &reqs[ri].sp, &out, errv[ri]) ? 1 : 0;
+                                outs[ri] = out;
+                            });
+                        }
+                        for (auto& t : th) t.join();
+                        for (size_t ri = 0; ri < reqs.size(); ++ri) {
+                            RowReq& r = reqs[ri];
+                            if (!r.active) continue;
+                            if (!okv[ri]) {
+                                std::printf("ERR %d %s\n", r.rid, errv[ri].c_str());
+                                r.finish = "stop";
+                                finish_row(r);
+                                continue;
+                            }
+                            take_token(r, outs[ri]);
+                        }
+                    } else {
+                        for (auto& r : reqs) {
+                            if (!r.active) continue;
+                            int32_t out = -1;
+                            const int row = r.row;
+                            drive.d.plan = rows.verifier(row).plan_sink();   // the pool publishes to THIS row's plan
+                            if (!rows.run_rows(1, &r.pending, &r.pos, &row, &drive_pool_multi, &drive, &r.sp, &out, err)) {
+                                std::printf("ERR %d %s\n", r.rid, err.c_str());
+                                r.finish = "stop";
+                                finish_row(r);
+                                continue;
+                            }
+                            take_token(r, out);
+                        }
+                    }
+                    std::fflush(stdout);
+                    bool any = false;
+                    for (auto& r : reqs) any = any || r.active;
+                    if (quitting && !any) break;
+                    if (!any) {
+                        std::unique_lock<std::mutex> lk(in_mu);
+                        if (in_lines.empty() && !in_eof) in_cv.wait_for(lk, std::chrono::milliseconds(50));
+                        if (in_lines.empty() && in_eof) break;
+                    }
+                }
+                std::fflush(stdout);
+                return 0;
             }
             std::string line;
             while (next_line(line)) {

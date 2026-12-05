@@ -182,6 +182,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 256;
         bytes = 98;
         return true;
+    case 19:   // IQ1_S: d (2 B) + qs (32 B) + qh (16 B) per 256 weights
+        elems = 256;
+        bytes = 50;
+        return true;
     case 20:
         elems = 32;
         bytes = 18;
@@ -489,9 +493,14 @@ private:
 // ---- architecture guard (P1.S2). The engine is specialised to ONE model; anything else must be
 // refused with a precise error rather than silently mis-run.
 struct Qwen4ExpGuard {
+#if defined(MNTQ_GEOM_Q4_LITE)
+    uint32_t block_count = 40, hidden = 2048, experts = 0, experts_used = 0, head_count = 16,
+             head_count_kv = 2;   // Qwen4-35B-A3B (q4_lite): 40 trunk layers, 2048 wide, 16/2 heads
+#else
     uint32_t block_count = 48, hidden = 2560, experts = 0, experts_used = 0, head_count = 24,
              head_count_kv = 2;   // 0 = presence-only: pruned variants (the Qwen Coder) legitimately ship
                                   // fewer experts than the canonical 512; the graph reads the true value
+#endif
 };
 
 inline std::string check_architecture(const GgufFile& g, const Qwen4ExpGuard& want = {}) {

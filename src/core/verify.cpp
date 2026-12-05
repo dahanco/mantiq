@@ -130,6 +130,10 @@ bool native_of(const WeightRef* w, const std::string& name, std::string& err) {
     // GGUF and the window can reproduce the decode path bit-for-bit.  Without this the layer-0 `attn_qkv`/
     // `attn_gate` of an F16 pack refuse the window with "run with --native" and the server never readies.
     if (w->kind == WeightKind::F16InF32 && w->data != nullptr) return true;
+    // A RESIDENT BF16 PROJECTION, the same rule: its arena bytes ARE its bf16 form and `bf16_gemv_fp32_mmvf`
+    // reads exactly those, so the window reproduces the decode path without a native GGUF copy.  Unsloth's
+    // "UD" quants keep these dense matrices in BF16, and they have no natively-served quantized copy at all.
+    if (w->kind == WeightKind::Bf16InF32 && w->data != nullptr) return true;
     if (w->native_data == nullptr) {
         err = "verify: " + name + " is not served natively (run with --native)";
         return false;
@@ -198,6 +202,17 @@ void f16_cols(const void* weights, const float* x, float* y, int n_in, int n_out
                                                       y + (size_t) c * n_out, n_out, n_in, n_out, cn, cs);
     }
 }
+// A resident BF16 projection, the same shape as `f16_cols` and the decode path's `bf16_gemv_fp32_mmvf`.  That
+// kernel's multi-row form takes up to 32 rows per launch while a prompt window may be wider, so the chunking is
+// its own bound (not kMmvqMaxCols); every chunk is the arithmetic the single-row call does for each row.
+void bf16_cols(const void* weights, const float* x, float* y, int n_in, int n_out, int ncols, void* cs) {
+    constexpr int kBf16MaxRows = 32;
+    for (int c = 0; c < ncols; c += kBf16MaxRows) {
+        const int cn = std::min(kBf16MaxRows, ncols - c);
+        strata::kernels::bf16_gemv_fp32_mmvf_multi(x + (size_t) c * n_in, n_in, (const uint16_t*) weights,
+                                                   y + (size_t) c * n_out, n_out, n_in, n_out, cn, cs);
+    }
+}
 }  // namespace
 
 // The Verifier wrappers pick the exact or interleaved kernel in one place, so record_window's many projection
@@ -209,6 +224,8 @@ void Verifier::proj_cols(const WeightRef* w, const float* x, const uint8_t* xq, 
                          int ncols, void* cs) {
     if (w->kind == WeightKind::F16InF32)
         strata::core::f16_cols(w->data, x, y, n_in, n_out, ncols, cs);
+    else if (w->kind == WeightKind::Bf16InF32)
+        strata::core::bf16_cols(w->data, x, y, n_in, n_out, ncols, cs);
     else
         strata::core::mmvq_cols(w->native_type, w->native_data, xq, xil_, y, n_in, n_out, ncols, cs);
 }
@@ -243,6 +260,12 @@ Verifier::~Verifier() {
         if (h) cudaFreeHost(h);
 }
 
+#if defined(MNTQ_GEOM_Q4_LITE)
+static constexpr int64_t kArtifactTopK = 8;    // q4_lite: 256 experts, top-8
+#else
+static constexpr int64_t kArtifactTopK = 10;   // Flash-Next: 512 experts, top-10
+#endif
+
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
                     const NativeHead* head, int max_t, std::string& err) {
     g_diag_verifier.store(this);
@@ -276,7 +299,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             err = "verify: qwen35moe geometry differs from the artifact's";
             return false;
         }
-    } else if (!strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || ss.k != 10 ||
+    } else if (!strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || ss.k != kArtifactTopK ||
                g.ssm_state_size != 128 || g.ssm_d_conv != 4) {
         err = "verify: geometry differs from the artifact's";
         return false;
@@ -602,18 +625,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!residual_norm_read(mixed_ + (size_t) t * N, Rt(t), w, N, cs, err)) return false;
                 return true;
             }
-            FusedGrArgs fa[kFusedGrMaxT];
-            for (int t = tb; t < te; ++t) {
-                FusedGrArgs& a = fa[t - tb];
-                a.R = Rt(t); a.R_out = Rt(t); a.apply = apply;
-                a.bo_prev = bo_ + t * N; a.inj_prev = inj_prev + t * HC;
-                a.w_norm = (const float*) wn[half]->data; a.w_down = (const uint16_t*) wd[half]->data;
-                a.w_up = (const uint16_t*) wu[half]->data; a.w_inject = (const uint16_t*) wi[half]->data;
-                a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
-                a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;
+            for (int t0 = tb; t0 < te; t0 += strata::kernels::kFusedGrMaxT) {
+                const int nb = std::min<int>(strata::kernels::kFusedGrMaxT, te - t0);
+                FusedGrArgs fa[strata::kernels::kFusedGrMaxT];
+                for (int q = 0; q < nb; ++q) {
+                    const int t = t0 + q;
+                    FusedGrArgs& a = fa[q];
+                    a.R = Rt(t); a.R_out = Rt(t); a.apply = apply;
+                    a.bo_prev = bo_ + t * N; a.inj_prev = inj_prev + t * HC;
+                    a.w_norm = (const float*) wn[half]->data; a.w_down = (const uint16_t*) wd[half]->data;
+                    a.w_up = (const uint16_t*) wu[half]->data; a.w_inject = (const uint16_t*) wi[half]->data;
+                    a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
+                    a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;
+                }
+                fused_gr_read_multi(fa, nb, xn_ + (size_t) t0 * HC * N, cs, (prof_on_ && grp == 0) ? prof_ : nullptr,
+                                    (int) (l * kProfPer + (half == 0 ? 27 : 30)));
             }
-            fused_gr_read_multi(fa, n, xn_ + (size_t) tb * HC * N, cs, (prof_on_ && grp == 0) ? prof_ : nullptr,
-                                (int) (l * kProfPer + (half == 0 ? 27 : 30)));
             return true;
         };
         if (!gr_read_group(0, pending, inj2_, inj_)) return false;
@@ -953,6 +980,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (wsg->kind == WeightKind::F16InF32) { nsw.gate_f16 = true; nsw.gate_data = wsg->data; }
             if (wsu->kind == WeightKind::F16InF32) { nsw.up_f16 = true; nsw.up_data = wsu->data; }
             if (wsd->kind == WeightKind::F16InF32) { nsw.down_f16 = true; nsw.down_data = wsd->data; }
+            if (wsg->kind == WeightKind::Bf16InF32) { nsw.gate_bf16 = true; nsw.gate_data = wsg->data; }
+            if (wsu->kind == WeightKind::Bf16InF32) { nsw.up_bf16 = true; nsw.up_data = wsu->data; }
+            if (wsd->kind == WeightKind::Bf16InF32) { nsw.down_bf16 = true; nsw.down_data = wsd->data; }
             nsw.q8_1 = xq_;
             if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, cs);   // contiguous rows
             else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, cs);

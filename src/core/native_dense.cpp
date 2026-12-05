@@ -178,7 +178,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data)});
             }
         }
-        if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
+        // No matrix of a supported quant type in these shards.  That is not an error: an unsloth "UD" quant
+        // keeps its dense GDN/QSA projections in BF16 (Qwen4's UD-Q8_K_XL is all-BF16 here), and the pack's
+        // canonical copy of every one of them is already in the WeightTable.  With no native override attached
+        // the engine reads those, which is exactly what it does for every tensor this path does not cover.
+        if (pending.empty()) { bytes_ = 0; return true; }
         void* allocation = nullptr;
         const auto status = cudaMalloc(&allocation, strata::kernels::native_q8_1_bytes(max_in));
         DevicePtr scratch(allocation);

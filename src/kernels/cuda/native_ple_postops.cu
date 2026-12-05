@@ -32,7 +32,11 @@
 
 namespace strata::kernels {
 namespace {
+#if defined(MNTQ_GEOM_Q4_LITE)
+constexpr int N = 2048, H = 4, D = N * H, HISTORY = 9;
+#else
 constexpr int N = 2560, H = 4, D = N * H, HISTORY = 9;
+#endif
 __device__ float warp_sum(float x) {
     for (int offset = 16; offset; offset >>= 1) x += __shfl_xor_sync(0xffffffffu, x, offset);
     return x;

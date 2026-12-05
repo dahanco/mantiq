@@ -174,6 +174,24 @@ bool gemv_quantized(const WeightRef& w, const Planes& p, const strata::kernels::
         }
         return true;
     }
+    // A RESIDENT BF16 PROJECTION (`WeightKind::Bf16InF32`, `code_bits == 0`): the arena holds the source BF16
+    // values as 2 B/elem (the pack stores them as the GGUF has them), and this reads exactly what the native
+    // decode path's `project_bf16` reads.  An unsloth "UD" quant keeps its GDN/QSA dense matrices in BF16; with
+    // no quantized copy to serve natively, this is the path that runs them.
+    if (w.kind == WeightKind::Bf16InF32) {
+        const void* bytes = w.data;
+        if (bytes == nullptr || x_f32 == nullptr || stream == nullptr || n_in != w.ne0 || n_out != w.ne1) {
+            err = name + ": a BF16 projection needs the FP32 input, the resident bytes and the exact dimensions";
+            return false;
+        }
+        try {
+            bf16_gemv_fp32_mmvf(x_f32, (const uint16_t*) bytes, y, n_in, n_out, stream);
+        } catch (const std::exception& error) {
+            err = name + ": " + error.what();
+            return false;
+        }
+        return true;
+    }
     if (w.native_data) {
         if (!x_f32 || !w.native_q8_1 || !stream || n_in != w.ne0 || n_out != w.ne1) {
             err = name + ": native projection requires matching FP32 input and session scratch";
@@ -431,7 +449,9 @@ bool moe_shared(const WeightTable& tables, const ModelGeometry& g, int64_t layer
 //      bytes are its own fp16 form and are read by `f16_gemv_fp32_mmvf` with no S-form at all, or a quantized
 //      tensor that needs its planes.  Asking `sform_of` for an F16 one is the error this guard avoids - it
 //      refuses anything with `code_bits == 0`.
-const auto wants_planes = [](const WeightRef* w) { return w->kind != WeightKind::F16InF32; };
+const auto wants_planes = [](const WeightRef* w) {
+        return w->kind != WeightKind::F16InF32 && w->kind != WeightKind::Bf16InF32;
+    };
 SForm f_gate, f_up, f_down;    if (wants_planes(w_sgate) && !sform_of(*w_sgate, f_gate, v.name("ffn_gate_shexp.weight"), err)) return false;    if (wants_planes(w_sup) && !sform_of(*w_sup, f_up, v.name("ffn_up_shexp.weight"), err)) return false;    if (wants_planes(w_sdown) && !sform_of(*w_sdown, f_down, v.name("ffn_down_shexp.weight"), err)) return false;    Planes p_gate, p_up, p_down;    if (wants_planes(w_sgate) && !plane_ptrs(*w_sgate, v.name("ffn_gate_shexp.weight"), p_gate, err)) return false;    if (wants_planes(w_sup) && !plane_ptrs(*w_sup, v.name("ffn_up_shexp.weight"), p_up, err)) return false;    if (wants_planes(w_sdown) && !plane_ptrs(*w_sdown, v.name("ffn_down_shexp.weight"), p_down, err)) return false;
 // `ffn_gate_inp_shexp` is a 1-D BF16 vector, so THE ARENA HOLDS 2 BYTES PER ELEMENT, not 4 - the loader
 // re-rounded it to the engine form like any other BF16 tensor.  Reading it as f32 is 5120 bytes past the
@@ -456,6 +476,10 @@ f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
     if (w_sgate->kind == WeightKind::F16InF32) { native.gate_f16 = true; native.gate_data = w_sgate->data; }
     if (w_sup->kind == WeightKind::F16InF32) { native.up_f16 = true; native.up_data = w_sup->data; }
     if (w_sdown->kind == WeightKind::F16InF32) { native.down_f16 = true; native.down_data = w_sdown->data; }
+    // A resident BF16 matrix (`WeightKind::Bf16InF32`) is served the same way, from its own arena bytes.
+    if (w_sgate->kind == WeightKind::Bf16InF32) { native.gate_bf16 = true; native.gate_data = w_sgate->data; }
+    if (w_sup->kind == WeightKind::Bf16InF32) { native.up_bf16 = true; native.up_data = w_sup->data; }
+    if (w_sdown->kind == WeightKind::Bf16InF32) { native.down_bf16 = true; native.down_data = w_sdown->data; }
     // The NativeDense owner publishes one shared workspace for this ordered session stream.
     native.q8_1 = w_sgate->native_q8_1 ? w_sgate->native_q8_1 :
                   w_sup->native_q8_1 ? w_sup->native_q8_1 : w_sdown->native_q8_1;

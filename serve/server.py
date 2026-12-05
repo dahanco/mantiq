@@ -1689,6 +1689,16 @@ class StrataEngine:
         except Exception:
             print(f"[mntq] the engine did not end within {wait:.0f} s: stopped", flush=True)
             self.proc.kill()
+        # The driver keeps the dead engine's VRAM for a few seconds after the process is gone.  A switch starts the
+        # next model's engine immediately, and one that measures the free cards before that memory is back sizes its
+        # expert pool from what is left (or fails) - the memory bug a model switch used to show.  Wait for the GPUs
+        # to drop this pid before the server process ends and mntq.py starts the next one.
+        pid = getattr(self.proc, "pid", None)
+        if pid is not None:
+            try:
+                wait_gpu_release(pid)
+            except Exception:
+                pass
 
 
 class Vision:
@@ -2039,6 +2049,226 @@ class ByteTokenizer:
         for t in ids:
             raw += self.SPECIALS[t - 256].encode() if t >= 256 else bytes([t])
         return raw.decode("utf-8", errors=errors)
+
+
+# ------------------------------------------------------------------------------------------------ llama lane
+class LlamaServerEngine:
+    """A bundled `llama-server` as Mantiq's engine, so a model the ggml CPU engine does not implement (Qwen4's
+    `qwen4exp`) still runs behind Mantiq's dashboard, API, templates and sampling.
+
+    llama-server streams `/completion` chunks that carry the raw generated ids (`return_tokens`) and a final chunk
+    with its timings - the same token-id contract `Service` uses with `StrataEngine`.  The server process is kept
+    resident on a private port; Mantiq's own HTTP server stays on the user's port and is the only one clients see.
+    """
+
+    gpu_busy = None
+    multi = 0
+
+    def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
+                 env: dict | None = None):
+        self.spawn = (str(exe), [str(a) for a in args], cwd, log, env)
+        self.log_path = log
+        self.log = None
+        self.proc = None
+        self.ended = False
+        self.max_context = 0
+        self.info = {}
+        self.vram = []
+        self.last = {}
+        self.load_s = 0.0
+        self.progress = None
+        self.prefill_tok_s_mean = None
+        self._port = 0
+        self._lock = threading.Lock()
+        self.model_path = (models.flag(self.spawn[1], "-m") or models.flag(self.spawn[1], "--model") or "")
+        self._start()
+
+    @property
+    def base(self) -> str:
+        return f"http://127.0.0.1:{self._port}"
+
+    @staticmethod
+    def _private_args(args: list[str]) -> list[str]:
+        """The config's llama-server arguments without the ones Mantiq owns (its public host/port)."""
+        out, i = [], 0
+        while i < len(args):
+            if args[i] in ("--host", "--port", "--parallel", "-np", "--parallel-slots"):
+                i += 2
+                continue
+            out.append(args[i])
+            i += 1
+        return out
+
+    @staticmethod
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    def _get(self, path: str, timeout: float = 10.0):
+        with urllib.request.urlopen(self.base + path, timeout=timeout) as r:
+            return json.loads(r.read())
+
+    def _start(self):
+        exe, args, cwd, log, env = self.spawn
+        self._port = self._free_port()
+        cmd = [exe, *self._private_args(args), "--host", "127.0.0.1", "--port", str(self._port),
+               "--parallel", "1", "--no-webui"]
+        if log:
+            self.log = open(log, "a", encoding="utf-8", errors="replace")
+        self.proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=self.log or subprocess.DEVNULL,
+                                     stderr=subprocess.STDOUT)
+        self.ended = False
+        t0 = time.time()
+        props = None
+        while time.time() - t0 < 900:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"llama-server exited before it was ready (see {log or 'its output'})")
+            try:
+                props = self._get("/props", timeout=5)
+                break
+            except Exception:
+                time.sleep(0.5)
+        if props is None:
+            raise RuntimeError("llama-server did not become ready")
+        settings = props.get("default_generation_settings") or {}
+        self.max_context = int(settings.get("n_ctx") or props.get("n_ctx") or 0)
+        if self.max_context <= 0:
+            raise RuntimeError("llama-server did not report a context size")
+        self.info = {"engine": str(props.get("build_info") or "llama-server"), "context": self.max_context,
+                     "logit_bias": 1}
+        self.load_s = round(time.time() - t0, 1)
+        if not self.model_path:
+            self.model_path = str(props.get("model_path") or "")
+
+    def _sampling(self, sampling: dict | None, max_new: int) -> dict:
+        s = sampling or {}
+        body = {"prompt": [], "n_predict": int(max_new), "stream": True, "return_tokens": True,
+                "return_progress": True, "cache_prompt": True,
+                # Mantiq: no temperature = greedy; llama-server's default is 0.8
+                "temperature": float(s.get("temperature", 0.0) or 0.0)}
+        for key in ("top_p", "top_k", "min_p", "seed", "presence_penalty", "frequency_penalty"):
+            if s.get(key) is not None:
+                body[key] = s[key]
+        if s.get("repetition_penalty") is not None:
+            body["repeat_penalty"] = s["repetition_penalty"]
+        if s.get("penalty_last_n") is not None:
+            body["repeat_last_n"] = s["penalty_last_n"]
+        return body
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        """Token ids in, token ids out.  None is a heartbeat while llama-server reads a long prompt."""
+        self.progress = None
+        self.prefill_tok_s_mean = None
+        body = self._sampling(sampling, max_new)
+        body["prompt"] = [int(t) for t in ids]
+        req = urllib.request.Request(self.base + "/completion", data=json.dumps(body).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"})
+        produced, t0, timings = 0, time.time(), None
+        try:
+            with urllib.request.urlopen(req, timeout=3600) as r:
+                for raw in r:
+                    if cancel.is_set():
+                        return
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    obj = json.loads(data)
+                    prog = obj.get("prompt_progress")
+                    if prog:
+                        # llama-server's [total, cache, processed, ms] while it reads the prompt
+                        if isinstance(prog, list) and len(prog) >= 3:
+                            total, cached, done = (int(prog[0]), int(prog[1]), int(prog[2]))
+                            ms = float(prog[3]) if len(prog) >= 4 else 0.0
+                            self.progress = (done, total, cached, ms)
+                            self.prefill_tok_s_mean = (done - cached) / (ms / 1000.0) if ms > 0 else None
+                        yield None
+                        continue
+                    for t in obj.get("tokens") or []:
+                        if cancel.is_set():
+                            return
+                        produced += 1
+                        yield int(t)
+                    if obj.get("stop"):
+                        timings = obj.get("timings") or {}
+                        break
+        except Exception as e:  # noqa: BLE001 - an external process and its socket
+            if cancel.is_set():
+                return
+            raise EngineDied(f"llama-server stopped answering: {e}") from None
+        finally:
+            t = timings or {}
+            self.last = {
+                "generated": int(t.get("predicted_n") or produced),
+                "decode_ms": float(t.get("predicted_ms") or (time.time() - t0) * 1000.0),
+                "prompt_ms": float(t.get("prompt_ms") or 0.0),
+                "reused": int(t.get("cache_n") or 0),
+            }
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def exit_code(self):
+        return None if self.proc is None else self.proc.returncode
+
+    def death_note(self) -> str:
+        return ("The bundled llama-server stopped; its log says why" +
+                (f" ({self.log_path})" if self.log_path else "") + ".")
+
+    def close(self):
+        p, self.proc = self.proc, None
+        if p is not None and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                try:
+                    p.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    pass
+        if self.log is not None:
+            try:
+                self.log.close()
+            except OSError:
+                pass
+            self.log = None
+        self.ended = True
+
+    def stop(self, timeout: float = 60.0):
+        self.close()
+
+    def restart(self):
+        with self._lock:
+            self.close()
+            self.ended = False
+            self._start()
+
+    def set_context(self, n: int):
+        exe, args, cwd, log, env = self.spawn
+        args = list(args)
+        for key in ("-c", "--ctx-size", "--context"):
+            if key in args[:-1]:
+                args[args.index(key) + 1] = str(int(n))
+                break
+        else:
+            args += ["-c", str(int(n))]
+        self.spawn = (exe, args, cwd, log, env)
+
+    def pause(self, keep: bool = False):
+        pass
+
+    def wrap(self):
+        pass
+
+    def command(self, line: str, expect: str, timeout: float = 60.0) -> str:
+        raise ValueError("this engine has no control commands")
+
+    def gpu_busy_now(self):
+        return None
 
 
 # ------------------------------------------------------------------------------------------------ core
@@ -6713,7 +6943,7 @@ def tee_server_log(path: str) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--engine", choices=["mock", "mntq", "strata"], default="mock")   # (strata: the old name, kept for older scripts)
+    ap.add_argument("--engine", choices=["mock", "mntq", "strata", "llama"], default="mock")   # (strata: the old name, kept for older scripts; llama: the bundled llama-server behind this server)
     ap.add_argument("--config", help="mntq engine config (JSON: exe, args, cwd, tokenizer, model_name), "
                                      "written by setup.py")
     ap.add_argument("--host", default=None,
@@ -6772,7 +7002,7 @@ def main() -> int:
         a.tokenizer = cfg["tokenizer"]
     tok = ByteTokenizer()
     tpath = Path(a.tokenizer)
-    if a.engine == "mntq" and a.config and not (tpath / "vocab.json").exists():
+    if a.engine in ("mntq", "llama") and a.config and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     if (tpath / "vocab.json").exists():
         import strata_tokenizer as ST
@@ -6854,6 +7084,15 @@ def main() -> int:
                 print("[mntq] images: the model cannot lend the vision encoder its GPU memory here - the encoder "
                       "runs on the CPU", flush=True)
                 vision = Vision(dict(vcfg, gpu=False), log=vlog, env=venv)
+    elif a.engine == "llama" and cfg:
+        # The bundled llama-server behind Mantiq's dashboard: Qwen4's qwen4exp on a CPU-only install (the ggml CPU
+        # engine does not implement it).  A dense lane added by add_dense_model keeps its direct llama-server start.
+        env = child_env(cfg)
+        sampling_defaults = sampling_defaults_from_config(cfg)
+        if "sampling" not in cfg:
+            sampling_defaults = mntq_quants.model_defaults(cfg)[0]
+        vision = None
+        engine = LlamaServerEngine(cfg["exe"], cfg.get("args") or [], cwd=cfg.get("cwd"), log=cfg.get("log"), env=env)
     else:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mntq engine."],
@@ -6922,7 +7161,11 @@ def main() -> int:
         svc.model_dir = models.shard_dir_of(cfg).resolve()
     elif "--gguf" in args[:-1]:                         # (Metal: the first GGUF file, no pack - the model's folder)
         svc.model_dir = Path(args[args.index("--gguf") + 1]).resolve().parent
-    if svc.model_dir:                                   # the model's folder: its first GGUF's header is read from it
+    elif "-m" in args[:-1]:                             # (the llama lane: its GGUF, and the folder it sits in)
+        svc.weights_file = Path(args[args.index("-m") + 1]).resolve()
+        svc.model_dir = svc.weights_file.parent
+        svc.trained_context = models.trained_context_gguf(svc.weights_file)
+    if svc.model_dir and svc.trained_context is None:   # the model's folder: its first GGUF's header is read from it
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(svc.model_dir)),
                          daemon=True).start()
     if "--pack" in args[:-1]:                           # DeepSeek's pack (its ds4.txt), MiniMax's (mm3.txt); its folder

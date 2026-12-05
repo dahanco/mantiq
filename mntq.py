@@ -2259,15 +2259,16 @@ def config_family(cfg: dict) -> str:
 
 # the models whose engine answers several requests at once (--parallel): GLM-5.3-Flash's, DeepSeek-V4.1-Flash's
 # (mntq-ds4 --parallel: a conversation's state each, their tokens decoded together), MiniMax-M3.1-Flash's (mntq-mm3
-# --parallel: a KV cache each in VRAM - no KV streaming, no DSpark)
-PARALLEL_FAMILIES = ("glm", "deepseek", "minimax")
+# --parallel: a KV cache each in VRAM - no KV streaming, no DSpark), and the Qwen 35B-A3B path (QwenRows: each
+# request its own SessionState + Verifier, the rows decoded a step at a time; drafting is not used with it)
+PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "qwen")
 
 
 def check_parallel(a, family: str) -> None:
     if getattr(a, "parallel", None) is not None and family not in PARALLEL_FAMILIES:
         model = DS4 if family == "deepseek" else MM3 if family == "minimax" else QWEN_SHOWN
-        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash and MiniMax-M3.1-Flash; {model} serves "
-             "one request at a time",
+        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and Qwen 35B-A3B; "
+             f"{model} serves one request at a time",
              "remove --parallel; saved conversations do not enable simultaneous decoding")
 
 
@@ -4526,10 +4527,10 @@ def first_start_hardware_calibration(cfg_path: Path, cfg: dict, a=None) -> bool:
         set_arg(args, flag, value)
         applied[key] = str(value)
 
-    # Conservative hardware-fit defaults.  On an 8 GB class card, keep 1.5 GiB free and a narrow prompt window.
+    # Conservative hardware-fit defaults.  Keep 700 MiB free beside the expert pool (the engine's own default);
+    # a card under 6 GB keeps 2 GB free, where the Windows desktop and the driver need more room.
     if not has("--vram-reserve-mib"):
-        reserve_mib = 2048 if vram_gb and vram_gb < 6 else 1500 if vram_gb and vram_gb < 10 else \
-            1024 if vram_gb and vram_gb < 16 else 512
+        reserve_mib = 2048 if vram_gb and vram_gb < 6 else 700
         add_if_missing("--vram-reserve-mib", reserve_mib, "vram_reserve_mib")
     if not has("--expert-cache"):
         add_if_missing("--expert-cache", "auto", "expert_cache")
@@ -5124,10 +5125,67 @@ def free_port(port: int, host: str = "127.0.0.1", wait_s: float = 15.0) -> bool:
     return False
 
 
+def external_server_command(cfg_path: Path, cfg: dict, a) -> tuple:
+    """The dashboard's server for a llama-lane model: Mantiq serves its dashboard and API, and serve/server.py runs
+    the bundled llama-server as the engine (Qwen4's qwen4exp on a CPU-only install).  There is no MoE pack and no
+    engine build: the config's exe, GGUF and tokenizer are the whole set."""
+    args = [str(x) for x in cfg.get("args") or []]
+
+    def arg(name):
+        return args[args.index(name) + 1] if name in args[:-1] else None
+
+    model = arg("-m") or arg("--model") or (cfg.get("installer") or {}).get("trunk")
+    # A config written before the dashboard drove this lane names no tokenizer: export it now (the model's own
+    # GGUF carries it), so an existing Qwen4 CPU config upgrades without being added again.
+    tok_dir = Path(str(cfg.get("tokenizer") or ""))
+    src = (cfg.get("installer") or {}).get("gguf")
+    if not (tok_dir / "vocab.json").exists() and src and Path(src).is_file():
+        tok_dir = ROOT / "models_cfg" / "packs" / cfg_path.stem.removeprefix("mntq-") / "tokenizer"
+        if not (tok_dir / "vocab.json").exists():
+            say("  Exporting the model's tokenizer (once) ...")
+            run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(src),
+                 "--out", str(tok_dir.parent)],
+                env=dict(os.environ, STRATA_GGUF_PY=str(ROOT / "third_party" / "llama.cpp" / "gguf-py")))
+        cfg["tokenizer"] = str(tok_dir)
+        cfg.setdefault("backend", "cpu")
+        cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    checks = ((Path(str(cfg.get("exe") or "")), "the llama-server engine"),
+              (Path(model) if model else None, "the model file"),
+              (tok_dir / "vocab.json", "the tokenizer"))
+    for p, what in checks:
+        if p is None or not p.exists():
+            fail(f"{cfg_path.name}: {what} is missing ({p})", f"run {ME} --setup to repair it")
+    cfg_path.touch()                                   # the most recently used model
+    port = a.port or cfg.get("port") or 7711
+    host = a.host or cfg.get("host") or "127.0.0.1"
+    key = a.api_key or cfg.get("api_key")
+    free_port(port, host)                              # before the minutes of loading: nothing else may hold it
+    cmd = [sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "llama", "--config", str(cfg_path),
+           "--port", str(port)]
+    if a.host:
+        cmd += ["--host", a.host]
+    if a.api_key:
+        cmd += ["--api-key", a.api_key]
+    if WIN or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        cmd.append("--open")
+    here = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    ctx = arg("-c") or arg("--ctx-size") or arg("--context")
+    info = {"model": cfg.get("model_name", MODEL_NAME), "quant": (cfg.get("installer") or {}).get("quant"),
+            "label": Q.config_label(cfg), "context": ctx, "dashboard": f"http://{here}:{port}/",
+            "api": f"http://{here}:{port}/v1", "log": cfg.get("log"), "key": (key or "").split(",")[0], "gpus": []}
+    env = dict(os.environ, MNTQ_RESTART_ON_UPDATE="1", MANTIQ_BACKEND=cfg.get("backend") or "cpu")
+    if S.UI is not None:
+        env["PYTHONUNBUFFERED"] = "1"          # (the setup's screen reads the server's output from a pipe)
+    info["vram"] = {}                          # (a CPU lane: no GPU starts to list)
+    return cmd, env, info
+
+
 def server_command(cfg_path: Path, a) -> tuple:
     """The dashboard's server for an installed config: (its command, its environment, what the setup's screen shows of
     it).  The engine is compiled again first when its source changed (an update)."""
     cfg = read_json(cfg_path)
+    if str(cfg.get("engine") or "") == "llama":
+        return external_server_command(cfg_path, cfg, a)
     check_parallel(a, config_family(cfg))
     rename_programs()
     renamed = fix_config_names(cfg)                    # (v1.1.16's names: the programs, and the settings as MNTQ_*)
@@ -5332,7 +5390,17 @@ def start_llama(cfg_path: Path, a) -> int:
     exe = Path(cfg["exe"])
     env = dict(os.environ)
     env["PATH"] = str(exe.parent) + os.pathsep + env.get("PATH", "")
-    cmd = [str(exe), *cfg.get("args", []), "--port", str(getattr(a, "port", None) or cfg.get("port", 7712))]
+    # The configs written since the Qwen4 CPU lane name their port in `args` (a config must start on its own too);
+    # an explicit --port here overrides it, and an older config without one gets it added.
+    args = list(cfg.get("args", []))
+    want = getattr(a, "port", None)
+    if want is not None and "--port" in args:
+        args[args.index("--port") + 1] = str(want)
+    elif want is not None:
+        args += ["--port", str(want)]
+    elif "--port" not in args:
+        args += ["--port", str(cfg.get("port", 7712))]
+    cmd = [str(exe), *args]
     if getattr(a, "host", None):
         cmd += ["--host", a.host]
     say(f"  Starting the dense engine: {exe.name} ({cfg.get('model_name', 'model')})")
@@ -5352,7 +5420,10 @@ def start_llama(cfg_path: Path, a) -> int:
 def start(cfg_path: Path, a) -> int:
     """Mantiq's server for an installed config: on a screen of its own in a terminal (tools/setup_tui.py: its
     dashboard - the Monitor's numbers from the engine - and its log), else in the terminal as it prints."""
-    if read_json(cfg_path).get("engine") == "llama":
+    lane = read_json(cfg_path)
+    # A Qwen4 CPU config (installer.lane) runs behind Mantiq's dashboard: serve/server.py drives its bundled
+    # llama-server as the engine.  A dense model added as a separate llama lane keeps its direct llama-server start.
+    if lane.get("engine") == "llama" and not (lane.get("installer") or {}).get("lane"):
         return start_llama(cfg_path, a)
     if setup_screen(a, asks=False):
         import setup_tui
@@ -7787,6 +7858,20 @@ def model_file_stem(src) -> str:
     return re.sub(r"\s+", " ", re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", stem.replace("-", " "))).strip(" .") or "model"
 
 
+def qwen4_trunk_complete(path: Path) -> bool:
+    """A Qwen4 trunk view whose last tensor fits inside the file.  An interrupted split left a truncated GGUF that
+    reads plausibly until a high PLE row ("cannot read PLE row N"); the add flow rebuilds it instead of reusing it."""
+    try:
+        from gguf_reader import GGUFFile
+        g = GGUFFile(path)
+        if not g.tensors:
+            return False
+        end = max(g.data_start + t.offset + (t.expected_bytes() or 0) for t in g.tensors)
+        return end <= path.stat().st_size
+    except Exception:
+        return False
+
+
 def gguf_quant_name(src: Path) -> str:
     """The quant a GGUF file's own name states ("...-Q4_K_M.gguf" -> "q4_k_m"), or "gguf" when its name states none;
     shown beside the model's name (mntq_quants.shown upper-cases it)."""
@@ -7882,9 +7967,10 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
-    # (the experts' RAM headroom every qwen setup runs with - SignOfFour's own; a setup again keeps what the config
-    # before says instead, and --env overrides both)
-    env = {N.read_as("MNTQ_EXPERT_HEADROOM_GB"): "2"}
+    # Do NOT force a headroom here: the engine picks a safe one (12% of RAM, at least 6 GiB).  A hard-coded 2 GiB
+    # starves cuBLAS on a 32 GB PC with a ~20 GB model (cublasCreate failed, the engine never starts).  A config
+    # before and --env still win below.
+    env = {}
     env.update(old.get("env") or {})
     env.update(parse_env(a.env))
     if env:
@@ -8223,9 +8309,9 @@ def write_config_qwen_moe(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: 
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
-    # (the experts' RAM headroom every qwen setup runs with; a setup again keeps what the config before says instead,
-    # and --env overrides both)
-    env = {N.read_as("MNTQ_EXPERT_HEADROOM_GB"): "2"}
+    # Do NOT force a headroom: the engine's default (12% of RAM, >= 6 GiB) is safe; a hard 2 GiB starves cuBLAS on a
+    # 32 GB PC with a ~20 GB model.  A config before and --env still win below.
+    env = {}
     env.update(old.get("env") or {})
     env.update(parse_env(a.env))
     if env:
@@ -8361,6 +8447,16 @@ def add_glm_model_flow(a, src: Path) -> Path | None:
     return cfg_path
 
 
+def llama_server_exe() -> Path | None:
+    """The external llama-server for the dense/llama lane: $MNTQ_LLAMA_EXE, the portable package's llama/ folder, bin/."""
+    name = "llama-server.exe" if WIN else "llama-server"
+    env = os.environ.get("MNTQ_LLAMA_EXE")
+    for c in ([Path(env)] if env else []) + [ROOT / "llama" / name, ROOT / "bin" / name]:
+        if c.is_file():
+            return c
+    return None
+
+
 def add_model_flow(a) -> Path | None:
     """The model list's last line ("Add Your Model"): a GLM-5.3-Flash or Qwen3.5/3.6-MoE GGUF file of the user's own.
     It asks for the file's full path, builds its pack - the engine's index of the model file, and the MTP drafter from
@@ -8398,11 +8494,69 @@ def add_model_flow(a) -> Path | None:
         return cfg_path
     files = gguf_shards(src)
     pack = ROOT / "models_cfg" / "packs" / name
+    # Qwen4-35B-A3B is `qwen4exp` at the q4_lite geometry.  Its published file is llama.cpp's merged layout
+    # (attn_qkv_gate, ssm_beta_alpha, hc_*_down_inject) with the 41st block as the in-file MTP block; the
+    # q4_lite engine wants the 40-block trunk with those tensors split, and its PLE table is in the last shard.
+    ggml_lane = is_ggml_engine(a.backend) or is_ggml_engine(built_backend())
+    q4lite = (arch == "qwen4exp" and int(meta.get("qwen4exp.embedding_length") or 0) == 2048)
+    trunk = None
+    if q4lite:
+        stem = SHARD_RE.sub("", src.name)
+        # CUDA reads the PLE table separately (--ple-gguf); the CPU/ggml lane reads one GGUF, so its trunk carries it.
+        trunk = src.with_name(f"{stem}-trunk40{'-ple' if ggml_lane else ''}.gguf")
+        env_trunk = dict(os.environ, STRATA_GGUF_PY=str(ROOT / "third_party" / "llama.cpp" / "gguf-py"))
+        if trunk.exists() and not qwen4_trunk_complete(trunk):
+            warn(f"{trunk.name} is truncated (the last tensor runs past the file): writing it again")
+            trunk.unlink(missing_ok=True)
+        if not trunk.exists():
+            say(f"  Writing the 40-block trunk view of {src.name} in {trunk} (a few minutes) ...")
+            cmd = [sys.executable, str(ROOT / "tools" / "qwen4_split_gguf.py"), "--gguf", str(files[0]),
+                   "--out", str(trunk)]
+            if ggml_lane:
+                cmd += ["--with-ple", str(files[-1])]
+            run(cmd, env=env_trunk)
+        else:
+            ok(f"trunk view: {trunk}")
+    pack_src = trunk if q4lite else files[0]
+    if q4lite and ggml_lane:
+        # The native Mantiq CPU engine now implements qwen4exp itself (hyper-connections, GDN, QSA, PLE, MoE): the
+        # combined trunk (the PLE table inside it) runs in mntq-cpu through the same serve protocol the dashboard
+        # drives every Mantiq engine with.  No llama-server lane.
+        exe = ROOT / BUILD_DIRS["cpu"] / engine_name("cpu")
+        if not exe.is_file():
+            fail(f"the native CPU engine is not built ({exe})",
+                 "run build-cpu.bat, or use a portable package that carries build-cpu")
+        # Mantiq's dashboard tokenizes the prompt itself and drives the engine with token ids: export the GGUF's
+        # tokenizer and chat template for it (the same export a CUDA pack gets).
+        tok_dir = pack / "tokenizer"
+        if not (tok_dir / "vocab.json").exists():
+            say("  Exporting the model's tokenizer ...")
+            run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(files[0]),
+                 "--out", str(pack)], env=env_trunk)
+        port = 7712
+        args = ["--gguf", str(trunk), "--max-context", "32768", "--suffix-draft", "0", "--no-mtp"]
+        cfg = {"exe": str(exe), "args": args, "cwd": str(ROOT), "port": port,
+               "backend": "cpu", "gpu": [],
+               "tokenizer": str(tok_dir),
+               "model_name": "qwen4exp", "architecture": "qwen4exp",
+               "sampling": dict(Q.MODEL_DEFAULTS["qwen"][0]),
+               "log": str(ROOT / f"{cfg_path.stem}.log"),
+               "installer": {"family": "qwen", "models_dir": str(src.parent), "quant": f"pack-{name}",
+                             "qwen_quant": gguf_quant_name(src), "gguf": str(src),
+                             "geometry": "q4_lite", "trunk": str(trunk), "lane": "mntq-cpu",
+                             "written": time.strftime("%Y-%m-%d %H:%M")}}
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+        ok(f"config: {cfg_path}")
+        ok(f"start script: {write_run_script(cfg_path, port)}")
+        say()
+        say(f"  {Q.shown('qwen', cfg['installer']['qwen_quant'], name=name)} was added to the native Mantiq CPU engine.")
+        return cfg_path
     llama = add_model_setup(a)                       # (llama.cpp's gguf-py for the pack, and the engine to run it)
     prev = next((c for c in map(read_json, configs()) if Q.family_of(c) == "qwen"), {})
     ctx = int(flag_value(prev.get("args") or [], "--max-context") or DEFAULT_CONTEXT)
     port = int(prev.get("port") or 7711)
-    metal = is_ggml_engine(a.backend) or is_ggml_engine(prev.get("backend"))
+    metal = is_ggml_engine(a.backend) or is_ggml_engine(prev.get("backend")) or (q4lite and ggml_lane)
     gpulist = S.gpus() or []
     vram_gbs = [g.get("vram_gb", 0) for g in gpulist]
     def _cc(g):                                      # CUDA reports an int; a HIP arch is a string ("gfx1151")
@@ -8423,7 +8577,7 @@ def add_model_flow(a) -> Path | None:
     # files are the same whichever engine serves it
     env = dict(os.environ, STRATA_GGUF_PY=str(llama / "gguf-py"))
     say(f"  Building the pack of {src.name} in {pack} (a few minutes) ...")
-    run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(files[0]), "--out", str(pack),
+    run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(pack_src), "--out", str(pack),
          "--compat-bf16"], env=env)
     missing = [f for f in PACK_FILES if not (pack / f).exists()]
     if missing:
@@ -8432,33 +8586,49 @@ def add_model_flow(a) -> Path | None:
         # ggml reads the GGUF file itself (as write_config's metal branch): none of the CUDA / HIP engine's flags.
         # Its profile is the pack's own, seeded from the routing table its native_experts.txt records (just written) -
         # without one --expert-profile-save would rewrite an empty order after every request
-        args = ["--gguf", str(files[0]), "--max-context", str(ctx),
+        model_gguf = trunk if q4lite else files[0]
+        args = ["--gguf", str(model_gguf), "--max-context", str(ctx),
                 "--expert-profile-save", str(pack / "expert-profile.bin")]
-        prof = qwen_expert_profile(pack) or ggml_expert_profile(files[0], pack / "expert-profile.bin")
+        prof = qwen_expert_profile(pack) or ggml_expert_profile(model_gguf, pack / "expert-profile.bin")
         if prof:
             args += ["--expert-profile", str(prof)]
     else:
-        mtp = gguf_has_mtp(mtp_shard(files))
-        if mtp:
-            say("  The MTP drafter from the model's NextN block (a few minutes) ...")
-            r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_shard(files)),
-                     "--out", str(pack / "mtp")], env=env, check=False)
-            if r.returncode != 0 or not (pack / "mtp" / "dense.txt").exists():
-                warn("no MTP drafter could be built from this model file: drafting falls back to prompt lookup alone")
-                mtp = False
-        # (PLE is qwen4exp's alone: the engine opens a --ple-gguf table whenever it is given one, and a qwen35moe / qwen35
-        # file has no per_layer_token_embd.weight to open, so passing it there fails the start)
-        args = ["--pack", str(pack), "--native", str(src)]
-        if arch not in ("qwen35moe", "qwen35"):
-            args += ["--ple-gguf", str(src)]
-        # (prompts read in adaptive chunks: --prefill auto sizes the chunk from what the expert cache can lend, up to
-        #  8192, instead of writing a fixed chunk - the fast path for every native pack, qwen35moe's included)
-        args += ["--max-context", str(ctx),
-                 "--spec", "4", "--prompt-window", "16", "--suffix-draft", "4", "--mtp-max-t", "2" if mtp else "1",
-                 "--expert-cache", "auto", "--prefill", "auto", "--stop-eos", "--adapt-every", "16"]
+        if q4lite:
+            # Qwen4's MTP block (blk.40) uses nextn.hc_* and is not the Flash-Next fc_* layout the current drafter
+            # builds: the engine runs without --mtp (lookup drafting only, as upstream does for this model).
+            mtp = False
+            args = ["--pack", str(pack), "--native", str(trunk),
+                    "--native-dense-gguf", str(trunk),
+                    "--ple-gguf", str(files[-1]), "--ple-io", "mmap",
+                    "--max-context", str(ctx),
+                    "--spec", "2", "--prompt-window", "16", "--suffix-draft", "4", "--mtp-max-t", "1",
+                    "--expert-cache", "auto", "--prefill", "auto", "--stop-eos", "--adapt-every", "16"]
+        else:
+            mtp = gguf_has_mtp(mtp_shard(files))
+            if mtp:
+                say("  The MTP drafter from the model's NextN block (a few minutes) ...")
+                r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_shard(files)),
+                         "--out", str(pack / "mtp")], env=env, check=False)
+                if r.returncode != 0 or not (pack / "mtp" / "dense.txt").exists():
+                    warn("no MTP drafter could be built from this model file: drafting falls back to prompt lookup alone")
+                    mtp = False
+            # (PLE is qwen4exp's alone: the engine opens a --ple-gguf table whenever it is given one, and a qwen35moe / qwen35
+            # file has no per_layer_token_embd.weight to open, so passing it there fails the start)
+            args = ["--pack", str(pack), "--native", str(src)]
+            if arch not in ("qwen35moe", "qwen35"):
+                args += ["--ple-gguf", str(src)]
+            # (prompts read in adaptive chunks: --prefill auto sizes the chunk from what the expert cache can lend, up to
+            #  8192, instead of writing a fixed chunk - the fast path for every native pack, qwen35moe's included)
+            args += ["--max-context", str(ctx),
+                     "--spec", "4", "--prompt-window", "16", "--suffix-draft", "4", "--mtp-max-t", "2" if mtp else "1",
+                     "--expert-cache", "auto", "--prefill", "auto", "--stop-eos", "--adapt-every", "16"]
         # (--spec needs the device residency table a profile builds: this pack's own, built from its geometry and its
         #  routing record when it has one - the family's shipped file is only a model's warm start, never the ranking)
         prof = qwen_expert_profile(pack)
+        if q4lite and not prof:
+            run([sys.executable, str(ROOT / "tools" / "make_profile.py"), "--no-base", "--n-layer", "40",
+                 "--n-expert", "256", "--out", str(pack / "expert-profile.bin")], check=False)
+            prof = qwen_expert_profile(pack)
         if prof:
             args += ["--expert-profile", str(prof), "--expert-profile-save", str(prof)]
         if mtp:
@@ -8514,17 +8684,30 @@ def add_model_flow(a) -> Path | None:
         env0[headroom] = "1"
         env0["MNTQ_EXPDEC"] = "0"
         env0["MNTQ_LOOKUP_MAX_T"] = "0"
-    cfg = {"exe": str(EXE), "args": args, "cwd": str(ROOT),
+    q4exe = None
+    if q4lite and not metal:
+        exe_name = "mntq.exe" if WIN else "mntq"
+        for cand in (ROOT / "build-q4lite-portable" / exe_name, ROOT / "build-q4lite" / exe_name):
+            if cand.is_file():
+                q4exe = cand
+                break
+        if q4exe is None:
+            fail("the Qwen4 q4_lite engine is not built",
+                 "run build-q4lite.bat, or use a portable package that carries build-q4lite")
+    cfg = {"exe": str(q4exe or EXE), "args": args, "cwd": str(ROOT),
            "env": env0,
-           "tokenizer": str(pack / "tokenizer"), "model_name": "qwen35moe", "gpu": gpus,
+           "tokenizer": str(pack / "tokenizer"), "model_name": ("qwen4exp" if q4lite else "qwen35moe"), "gpu": gpus,
            "sampling": dict(sampling), "reasoning_effort": effort,
-           "lib_dirs": prev.get("lib_dirs") or [str(EXE.parent)], "port": port,
+           "lib_dirs": ([str(q4exe.parent)] if q4exe else (prev.get("lib_dirs") or [str(EXE.parent)])), "port": port,
            "log": str(ROOT / f"{cfg_path.stem}.log"),
            "installer": {"family": "qwen", "models_dir": str(src.parent), "quant": f"pack-{name}",
                          "qwen_quant": gguf_quant_name(src), "gguf": str(src),
+                         **({"geometry": "q4_lite", "trunk": str(trunk)} if q4lite else {}),
                          "draft": "mtp" if mtp else "none", "written": time.strftime("%Y-%m-%d %H:%M")}}
     if metal:
-        cfg["backend"] = a.backend if is_ggml_engine(a.backend) else prev.get("backend")
+        cfg["backend"] = (a.backend if is_ggml_engine(a.backend)
+                          else prev.get("backend") if is_ggml_engine(prev.get("backend"))
+                          else built_backend())
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok(f"config: {cfg_path}")

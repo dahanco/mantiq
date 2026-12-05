@@ -31,4 +31,5 @@ function New-PkgZip($root, $out) {
 }
 
 New-PkgZip 'C:\tmp3\dist\Mantiq-Portable-CPU'    'C:\tmp3\dist\Mantiq-Portable-CPU.zip'
-New-PkgZip 'C:\tmp3\dist\Mantiq-Portable-CUDA'   'C:\tmp3\dist\Mantiq-Portable-CUDA.zip'
+# (the one CUDA download carries the canonical engine AND build-q4lite, so it serves every CUDA model.
+#  `_repack_qwen4.ps1` packs it as Mantiq-Portable-CUDA.zip; no separate CUDA zip is built.)

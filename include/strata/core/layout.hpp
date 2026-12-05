@@ -126,6 +126,39 @@ inline ModelGeometry qwen35moe_geometry() {
     return g;
 }
 
+/// Qwen4-35B-A3B: `qwen4exp` at the `q4_lite` shape (upstream Strata's geometry name).  It shares the
+/// Qwen3.5/3.6-MoE trunk dimensions (2048 wide, 40 trunk layers, 16/2 heads, 256 experts top-8, ff 512,
+/// GDN with 32 value heads) but keeps qwen4exp's hyper-connections (hc 4, low rank 256) and its DSA indexer
+/// (4 query heads, 128-wide key).  The canonical Flash-Next qwen4exp shape (2560/640/48/24/Top-10) is NOT
+/// this model; the engine compiled for that shape refuses it at the expert and prefill geometry checks.
+inline ModelGeometry q4_lite_geometry() {
+    ModelGeometry g;
+    g.arch = ModelArch::Qwen4Exp;
+    g.n_embd = 2048;              // embedding_length
+    g.n_layers = 40;              // block_count 41 minus the in-file MTP block
+    g.qsa_interval = 4;           // full_attention_interval: layers 3, 7, ... 39
+
+    g.ssm_state_size = 128;
+    g.ssm_k_heads = 16;
+    g.ssm_v_heads = 32;
+    g.ssm_d_conv = 4;
+    g.ssm_conv_channels = 2 * 128 * 16 + 128 * 32;   // = 8192
+    g.ssm_value_dim = 128 * 32;                      // = 4096
+
+    g.n_head = 16;
+    g.n_head_kv = 2;
+    g.head_dim = 256;
+    g.idx_q_heads = 4;
+    g.idx_key_dim = 128;
+
+    g.hc = 4;
+    g.hc_lr = 256;
+
+    g.n_expert = 256;
+    g.n_ff = 512;
+    return g;
+}
+
 /// One layer's tensors, resolved by NAME.  `get("attn_qkv.weight")` looks up `blk.<layer>.attn_qkv.weight`
 /// and returns null if the pack does not have it - a null is information, because a GDN layer has no
 /// `attn_q` and a QSA layer has no `attn_qkv`.

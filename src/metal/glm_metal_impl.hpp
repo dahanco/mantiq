@@ -21,6 +21,7 @@ struct TensorLoc {
     int fd = -1;
     uint64_t offset = 0;      // file offset of the tensor data
     ggml_tensor* meta = nullptr;
+    uint64_t size = 0;        // the file's size, so a truncated shard is caught at load
 };
 
 size_t free_memory();   // glm_metal_load.cpp: what this Mac could give the process now
@@ -70,6 +71,8 @@ struct LayerState {             // what a layer keeps between tokens
     ggml_tensor* ssm_snap = nullptr;
     ggml_tensor* conv_win = nullptr;    // KDA, verify window: [dc + W, d_inner, 3] the conv inputs of the window
     ggml_tensor* ssm_win = nullptr;     // KDA, verify window: [S*S*H, W] the state after each row, newest first
+    ggml_tensor* ple_hist = nullptr;    // qwen4exp PLE: [(kern-1)*ngram, hc_dim] causal-conv history, oldest first
+    ggml_tensor* ple_hist_snap = nullptr;   // its snapshot (the serve loop's prompt reuse)
 };
 
 struct GlmMetal::Impl {
@@ -94,6 +97,7 @@ struct GlmMetal::Impl {
     TensorLoc embd;                 // read row by row on the CPU (as the CUDA engine does)
     std::vector<int64_t> img_pos;   // absolute positions whose embedding is an image row
     std::vector<float> img_rows;
+    std::vector<int32_t> hist;      // qwen4exp PLE: the last two tokens before the current slice, oldest first
 
     // state + carries between the graphs of one slice
     ggml_context* sctx = nullptr;
@@ -142,6 +146,9 @@ struct GlmMetal::Impl {
     ggml_tensor* wl(int il, const char* suffix) const; // blk.<il>.<suffix>
     bool embed(const int32_t* tok, int n, std::vector<float>& out, std::string& err) const;   // rows pos .. pos+n-1
     bool embed_raw(const int32_t* tok, int n, std::vector<float>& out, std::string& err) const;   // no image rows
+    // qwen4exp PLE: the sixteen n-gram rows of `prev2`/`tok`, and one raw row dequantized to PLE_HEAD_DIM floats
+    void ple_ngram_rows(const int32_t* prev2, int32_t tok, uint32_t* rows) const;
+    bool ple_row(uint32_t row, float* out, std::string& err) const;
     size_t graph_size(int T) const;   // tensors a T-token slice's graph may hold
     bool run_slice(const int32_t* tok, int n, std::vector<float>& logits, std::string& err, bool window = false);
     bool load_dflash(std::string& err);

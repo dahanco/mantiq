@@ -31,6 +31,18 @@ foreach ($d in @('third_party\beellama.cpp','third_party\exllamav3')) {
 New-Item -ItemType Directory -Path (Join-Path $dst 'build-cpu') -Force | Out-Null
 Copy-Item (Join-Path $src 'build-cpu-portable\Release\mntq-cpu.exe') (Join-Path $dst 'build-cpu\mntq-cpu.exe')
 
+# ---- the llama-server lane (Qwen4-35B-A3B on CPU: mntq-cpu does not implement qwen4exp).  Static, single exe.
+$llamaBin = 'C:\Users\doko\AppData\Local\Temp\opencode\llama-static\bin'
+$llamaExe = Join-Path $llamaBin 'llama-server.exe'
+if (Test-Path $llamaExe) {
+    New-Item -ItemType Directory -Path (Join-Path $dst 'llama') -Force | Out-Null
+    Copy-Item $llamaExe (Join-Path $dst 'llama\llama-server.exe')
+    Get-ChildItem $llamaBin -Filter '*.dll' -ErrorAction SilentlyContinue |
+        ForEach-Object { Copy-Item $_.FullName (Join-Path $dst 'llama') }
+} else {
+    Write-Warning "llama-server.exe not found in $llamaBin - the CPU package will not run Qwen4"
+}
+
 # ---- the build stamp.  mntq.py's refresh_engine compares its "src" against the hash of the source the package
 # ships and recompiles the engine when they differ: without the stamp (or with another tree's) every start tried
 # to build again, and with no llama.cpp source here that build could only warn.

@@ -57,6 +57,24 @@ BF16_PROJECTIONS = (
 )
 BF16_OUTPUT = {"output_hc_down.weight", "output_hc_up.weight"}
 
+# The dense GDN/QSA/shared-expert projections the native dense path serves from GGUF when they are quantized
+# (src/core/native_dense.cpp's `eligible`).  An unsloth "UD" quant may store them all in BF16 instead; there is
+# no natively-served quantized copy then, and the engine's projection paths are written for a resident F16
+# matrix (`WeightKind::F16InF32`) or native blocks, not BF16 (the BF16 form is reserved for the tensors the
+# dedicated BF16 kernels read: the router, the hyper-connections, the indexer, the GDN gates and the PLE key).
+# Storing these as F16 is exact for every normal-range BF16 value - F16 has 10 mantissa bits to BF16's 7 and
+# covers the range of model weights - and it lets decode, prefill, the shared expert and the verify window all
+# use the existing, tested resident-F16 code.
+DENSE_PROJECTIONS = (
+    ".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight",
+    ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight",
+    ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight",
+)
+
+
+def dense_source_f16(name: str, type_name: str) -> bool:
+    return type_name == "BF16" and name.startswith("blk.") and name.endswith(DENSE_PROJECTIONS)
+
 # The architectures the packer knows.  The BF16-preserve lists are PER ARCHITECTURE because each
 # engine reads different projections as high-precision: qwen4exp's hyper-connections use the
 # down/up/inject bottleneck names, glm5-next's mHC uses fn/base/scale, and their indexers do not
@@ -230,6 +248,7 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False, arch: st
     rows, at = [], 0
     served = 0
     converted = []
+    dense_f16 = []
     with open(out / "dense.bin", "wb") as fo:
         for name, (g, t, mm, _) in model.where.items():
             if is_expert(t.name) or t.name in NOT_IN_PACK:
@@ -247,9 +266,23 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False, arch: st
                 return 1
             ne0, ne1 = index_shape(t.shape)
             convert = compat_bf16 and needs_bf16(t.name, t.type_name, arch) and t.type_name != "BF16"
+            to_f16 = dense_source_f16(t.name, t.type_name)
             if t.type_name in FLOAT or convert:
                 raw = tensor_bytes(mm, g, t).tobytes()
-                if convert:
+                if to_f16:
+                    # BF16 bits -> F32 -> F16 (round to nearest even).  Exact for every normal F16 range
+                    # value; a magnitude below F16's smallest subnormal becomes 0, and above 65504 raises.
+                    bits = np.frombuffer(raw, dtype=np.uint16)
+                    values = (bits.astype(np.uint32) << 16).view(np.float32)
+                    if not np.isfinite(values).all():
+                        raise ValueError(f"{t.name}: non-finite BF16 values")
+                    narrowed = values.astype(np.float16)
+                    if not np.isfinite(narrowed).all():
+                        raise ValueError(f"{t.name}: BF16 values outside the F16 range")
+                    raw = narrowed.tobytes()
+                    kind = "5"
+                    dense_f16.append({"name": t.name, "source_type": "BF16", "bytes": len(raw)})
+                elif convert:
                     raw = bf16_bytes(np.frombuffer(raw, dtype=np.uint8), t.type_name)
                     kind = "4"
                     converted.append({"name": t.name, "source_type": t.type_name, "bytes": len(raw)})
@@ -285,9 +318,13 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False, arch: st
     if compat_bf16:
         (out / "compat-bf16.json").write_text(json.dumps({
             "source": str(src), "rounding": "nearest-even", "tensors": converted,
+            "dense_bf16_to_f16": dense_f16,
         }, indent=2) + "\n", encoding="utf-8")
         print("compat-bf16: %d tensors, %.2f GiB; expert and PLE table bytes unchanged"
               % (len(converted), sum(t["bytes"] for t in converted) / 2**30))
+    if dense_f16:
+        print("dense BF16 -> F16: %d tensors, %.2f GiB (the engine's resident-F16 projection path)"
+              % (len(dense_f16), sum(t["bytes"] for t in dense_f16) / 2**30))
     return 0
 
 

@@ -1,0 +1,126 @@
+// src/core/qwen_rows.cpp - see include/strata/core/qwen_rows.hpp.
+#include "strata/core/qwen_rows.hpp"
+#include "strata/core/progress.hpp"
+
+#include <cuda_runtime.h>
+
+namespace strata::core {
+
+QwenRows::~QwenRows() { free(); }
+
+bool QwenRows::init(const WeightTable& wt, const ModelGeometry& g, const VerifyHits& hits, const NativeHead* head,
+                    int64_t max_cells, int64_t k, int n_rows, int max_t, int dev, void* stream, std::string& err) {
+    free();
+    if (n_rows < 1) {
+        err = "qwen rows: needs at least one row";
+        return false;
+    }
+    if (dev >= 0) cudaSetDevice(dev);
+    const uint64_t bytes = session_bytes(g, max_cells, k);
+    if (bytes == 0) {
+        err = "qwen rows: the session layout is empty";
+        return false;
+    }
+    dev_ = dev;
+    g_ = &g;
+    max_t_ = std::max(1, max_t);
+    rows_.reserve((size_t) n_rows);
+    for (int i = 0; i < n_rows; ++i) {
+        auto r = std::make_unique<Row>();
+        if (cudaMalloc(&r->arena, bytes) != cudaSuccess) {
+            cudaGetLastError();
+            err = "qwen rows: session state " + std::to_string(i) + " (" + std::to_string(bytes >> 20) +
+                  " MB) did not fit on CUDA" + std::to_string(dev) + " - fewer rows (--parallel)";
+            return false;
+        }
+        if (session_init(g, max_cells, k, r->arena, r->ss) == 0) {
+            err = "qwen rows: session_init failed for row " + std::to_string(i);
+            return false;
+        }
+        session_zero(r->ss, g, nullptr, stream);
+        if (!r->ver.init(wt, g, r->ss, hits, head, max_t, err)) return false;
+        rows_.push_back(std::move(r));
+    }
+    return true;
+}
+
+bool QwenRows::run_rows(int n, const int32_t* tokens, const int64_t* pos, const int* seqs,
+                        PoolMultiFn pool, void* user, const strata::kernels::SamplerParams* sps,
+                        int32_t* out, std::string& err) {
+    if (n < 0 || n > size()) {
+        err = "qwen rows: bad row count " + std::to_string(n);
+        return false;
+    }
+    if (dev_ >= 0) cudaSetDevice(dev_);
+    for (int j = 0; j < n; ++j) {
+        const int i = seqs ? seqs[j] : j;
+        if (i < 0 || i >= size()) {
+            err = "qwen rows: row " + std::to_string(i) + " is out of range";
+            return false;
+        }
+        Verifier& v = rows_[(size_t) i]->ver;
+        if (sps) v.set_sampling(sps[j]);
+        // One window token per row at its own position, then commit it (the accepted state: GDN conv/recurrence
+        // and the PLE history).  This is the single-sequence arithmetic for that conversation, exactly.
+        if (!v.run(1, &tokens[j], pos[j], pool, user, &out[j], err)) return false;
+        if (!v.commit(1, err)) return false;
+        strata::core::progress_beat();   // the serve watchdog: one row's token is work
+    }
+    return true;
+}
+
+bool QwenRows::read_prompt(int i, const int32_t* tokens, int64_t n, int64_t pos0, PoolMultiFn pool, void* user,
+                           std::string& err) {
+    if (i < 0 || i >= size()) {
+        err = "qwen rows: row " + std::to_string(i) + " is out of range";
+        return false;
+    }
+    if (n <= 0) return true;
+    if (dev_ >= 0) cudaSetDevice(dev_);
+    Verifier& v = rows_[(size_t) i]->ver;
+    v.set_head_sampling(false);   // a prompt read: the picks are discarded, so no sampler launch per token
+    // Read the prompt in the widest verify window (T tokens at consecutive positions): the dense weights are
+    // read once for T and the window's experts are grouped, instead of one full forward per prompt token.  The
+    // window appends the T rows' K/V and `commit(T)` advances the GDN/conv state for them, exactly the token
+    // path's state - no chunk module and no expert-cache churn.
+    const int T = std::max(1, max_t_);
+    std::vector<int32_t> discarded((size_t) T);
+    for (int64_t t = 0; t < n;) {
+        const int k = (int) std::min<int64_t>((int64_t) T, n - t);
+        if (!v.run(k, tokens + t, pos0 + t, pool, user, discarded.data(), err)) {
+            v.set_head_sampling(true);
+            return false;
+        }
+        if (!v.commit(k, err)) {
+            v.set_head_sampling(true);
+            return false;
+        }
+        t += k;
+        strata::core::progress_beat();   // a long prompt is many windows: keep the watchdog fed
+    }
+    v.set_head_sampling(true);
+    return true;
+}
+
+bool QwenRows::reset_row(int i, void* stream, std::string& err) {
+    if (i < 0 || i >= size() || g_ == nullptr) {
+        err = "qwen rows: row " + std::to_string(i) + " is out of range";
+        return false;
+    }
+    if (dev_ >= 0) cudaSetDevice(dev_);
+    session_zero(rows_[(size_t) i]->ss, *g_, nullptr, stream);
+    return true;
+}
+
+void QwenRows::free() {
+    if (dev_ >= 0) cudaSetDevice(dev_);
+    for (auto& r : rows_) {
+        if (r->arena != nullptr) cudaFree(r->arena);
+        r->arena = nullptr;
+    }
+    rows_.clear();
+    dev_ = -1;
+    g_ = nullptr;
+}
+
+}  // namespace strata::core

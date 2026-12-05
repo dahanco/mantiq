@@ -1,3 +1,5 @@
+# SUPERSEDED: the single CUDA download is pack-portable-qwen4.ps1's tree, which carries the canonical engine
+# (build) AND the q4_lite engine (build-q4lite) and therefore serves every CUDA model.  Kept for reference.
 $ErrorActionPreference = 'Stop'
 $src = 'C:\tmp3\project-mantiq'
 $dst = 'C:\tmp3\dist\Mantiq-Portable-CUDA'

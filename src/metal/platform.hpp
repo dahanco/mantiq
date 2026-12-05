@@ -52,6 +52,7 @@ namespace mntq::metal::plat {
 inline int file_open_ro(const char* path) { return ::_open(path, _O_RDONLY | _O_BINARY); }
 inline int file_close(int fd) { return ::_close(fd); }
 inline int file_nocache(int) { return 0; }   // macOS' F_NOCACHE; ReadFile never fills the page cache's place here
+inline int64_t file_size(int fd) { return (int64_t) _filelengthi64(fd); }
 
 // ReadFile with its own offset: it does not move the handle's file pointer, so the parallel reader's workers can share
 // one fd - the guarantee POSIX pread gives.
@@ -84,6 +85,10 @@ inline int file_nocache(int fd) {
 }
 inline int64_t file_pread(int fd, void* dst, size_t bytes, uint64_t offset) {
     return (int64_t) ::pread(fd, dst, bytes, (off_t) offset);
+}
+inline int64_t file_size(int fd) {
+    struct stat st{};
+    return ::fstat(fd, &st) == 0 ? (int64_t) st.st_size : -1;
 }
 
 #endif

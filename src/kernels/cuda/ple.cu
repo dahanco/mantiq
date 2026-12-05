@@ -233,7 +233,11 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         throw std::invalid_argument("ple_block: native key requires Q2_0, IQ3_XXS or IQ4_XS weights, input/output, private scratch and explicit stream");
     if (emb == nullptr || hidden == nullptr || hist_rows == nullptr || out.result == nullptr) return;
     const int n_embd = NG_N_EMBD, hc = NG_HC, hc_dim = NG_HC_DIM;
+#if defined(MNTQ_GEOM_Q4_LITE)
+    static_assert(NG_N_EMBD == 2048 && NG_HC_DIM == 8192, "native PLE key geometry changed");
+#else
     static_assert(NG_N_EMBD == 2560 && NG_HC_DIM == 10240, "native PLE key geometry changed");
+#endif
     const size_t float_bytes = (size_t) (5 * hc_dim + n_embd + hc) * sizeof(float);
     cudaStream_t st = (cudaStream_t) stream;
 

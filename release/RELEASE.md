@@ -10,9 +10,12 @@ scripts if the checkout moves.
 1. Set `VERSION` and commit it. Both `CMakeLists.txt` and the build stamps read that file.
 2. `release\build_release_182.bat` - configures and builds `build-cuda\Release\mntq.exe` and
    `build-cpu-portable\Release\mntq-cpu.exe` with `STRATA_PORTABLE=ON` (`/MT`).
-3. `powershell -File release\pack-portable-cpu.ps1` and `...\pack-portable-cuda.ps1` - copy sources, engine, and the
-   portable Python into `C:\tmp3\dist\Mantiq-Portable-{CPU,CUDA}` and write `MNTQ-BUILD.json` stamps.
-4. `powershell -File release\_repack.ps1` - zip both trees and write LF-terminated `.sha256` sidecars.
+3. `powershell -File release\pack-portable-cpu.ps1` and `...\pack-portable-qwen4.ps1` - copy sources, engines, and
+   the portable Python into `C:\tmp3\dist\Mantiq-Portable-CPU` and `...\Mantiq-Portable-CUDA` and write the
+   `MNTQ-BUILD.json` stamps.  `pack-portable-qwen4.ps1` builds the one CUDA tree: the canonical engine and
+   `build-q4lite` (every CUDA model, Qwen4 included).
+4. `powershell -File release\_repack.ps1` (CPU) and `...\_repack_qwen4.ps1` (CUDA) - zip both trees and write
+   LF-terminated `.sha256` sidecars.
 5. `python release\_zip_verify.py` - check structure, VERSION, embedded engine version, and hash.
 6. Re-run `decode_mntq.ps1 -Exe ...\build-cuda\Release\mntq.exe` and the 5-turn prompt-cache harness against the
    shipping binary. Confirm the output hash `02039B7067E348731EC4A6B9A29B10D0CC3EBC725693DC80A93DE29AA1D9BB49`,

@@ -28,8 +28,13 @@
 namespace strata::kernels {
 
 // ---- geometry, every value confirmed against the artifact ----
+#if defined(MNTQ_GEOM_Q4_LITE)
+inline constexpr int NG_N_EMBD = 2048;          // n_embd
+inline constexpr int PLE_HEAD_DIM = 128;        // qwen4exp.embedding_length_per_layer_input
+#else
 inline constexpr int NG_N_EMBD = 2560;          // n_embd
 inline constexpr int PLE_HEAD_DIM = 160;        // qwen4exp.embedding_length_per_layer_input
+#endif
 inline constexpr int NGRAM_SIZE = 3;            // qwen4exp.ple.ngram_size
 inline constexpr int HEADS_PER_NGRAM = 8;       // qwen4exp.ple.heads_per_ngram
 inline constexpr int PLE_N_HEADS = (NGRAM_SIZE - 1) * HEADS_PER_NGRAM;   // 16
@@ -41,10 +46,18 @@ inline constexpr int NG_HIST = (PLE_CONV_KERNEL - 1) * NGRAM_SIZE;       // 9
 inline constexpr int32_t TOKEN_NULL = -1;       // LLAMA_TOKEN_NULL
 inline constexpr float NG_RMS_EPS = 1e-6f;
 
-// The table: [160, 320001536] IQ4_NL.  ne0 = 160 is the FAST axis, so one row is 160 contiguous elements =
-// 5 blocks of 32 at 18 bytes = 90 bytes.  The head-slowest flatten then makes 16 rows exactly n_embd = 2560.
+// The table: [160, 320001536] in the original's IQ4_NL, and [128, 160003584] in Qwen4-35B-A3B's quants.
+// ne0 (PLE_HEAD_DIM) is the FAST axis, so one row is contiguous: (PLE_HEAD_DIM/32) blocks of 32 elements.
+// IQ4_NL stores such a block in 18 bytes, Q8_0 in 34.  The head-slowest flatten then makes 16 rows exactly
+// n_embd wide.
 inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;
-inline constexpr int PLE_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;           // 90
+inline constexpr int PLE_IQ4NL_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;     // 90 (q4_lite: 72)
+inline constexpr int PLE_Q8_0_ROW_BYTES = (PLE_HEAD_DIM / 32) * 34;      // 170 (q4_lite: 136)
+inline constexpr int PLE_MAX_ROW_BYTES = PLE_IQ4NL_ROW_BYTES > PLE_Q8_0_ROW_BYTES ? PLE_IQ4NL_ROW_BYTES
+                                                                                  : PLE_Q8_0_ROW_BYTES;
+// The raw-row contract MNTQ_PLE_COMPACT uses (raw IQ4_NL bytes to the device dequant).  Not the table's only
+// possible row size: PleTable::open accepts Q8_0 too, and then reads (and dequantizes) PLE_Q8_0_ROW_BYTES rows.
+inline constexpr int PLE_ROW_BYTES = PLE_IQ4NL_ROW_BYTES;               // 90
 
 /// The artifact's own hash constants:
 ///
@@ -95,6 +108,14 @@ int iq4nl_code(int code);
 /// so byte j carries elements j and j+16 - NOT 2j and 2j+1, which is the natural reading and which produces
 /// a perfectly plausible embedding of the wrong 160 values.
 void iq4nl_dequant_row(const uint8_t* row, float* out160);
+
+/// One Q8_0 row -> PLE_HEAD_DIM floats.  A Q8_0 block is `ggml_half d; int8_t qs[32];` (34 bytes) and the row
+/// is `PLE_HEAD_DIM/32` of them: `value[j] = d * qs[j]`, with no codebook and no offset, so unlike IQ4_NL the
+/// bytes are stored in order (qs[j] is element j, not j and j+16).
+///
+/// Qwen4's published Q8_K_XL stores `per_layer_token_embd.weight` as Q8_0, while its IQ1_S / Q4_K_M files
+/// store IQ4_NL.  Both are the same 160M-row (or 320M-row) table and both must be readable.
+void q8_0_dequant_row(const uint8_t* row, float* out160);
 
 /// How the table's rows are read (plan v0.3 P2). `Direct` is the default: unbuffered 4 KiB reads from the SSD,
 /// so the table never occupies RAM or the OS file cache. `Mmap` is the earlier memory-mapped path, kept as the

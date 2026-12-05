@@ -47,6 +47,10 @@ class ChatTemplate:
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
+        # transformers' newer chat templates (Qwen4's) wrap the assistant body in
+        # {% generation %} ... {% endgeneration %}: an assistant-mask marker for their tokenizer, a no-op for
+        # rendering.  Drop the tags (keep the body) or plain Jinja2 refuses the whole template as unknown syntax.
+        self.source = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", self.source)
         self.template = env.from_string(self.source)
         # GLM-5.x: the template knows reasoning_effort "low" and "high" only - anything else, an absent one included,
         # is "Max", its most verbose - and it always opens <think> (no enable_thinking).  The server's levels are

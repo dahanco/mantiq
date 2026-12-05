@@ -1289,30 +1289,46 @@ bool Glm5Model::fast_setup(std::string& err) {
             if (R >= 2) {
                 const size_t extra = (size_t) (R - 1) * 8 * sstride;
                 std::vector<unsigned long long> sp((size_t) RT * 8);
-                if (cudaMalloc(&F->rows_scratch, extra) != cudaSuccess ||
-                    cudaMalloc((void**) &F->rows_scr, sp.size() * sizeof(unsigned long long)) != cudaSuccess) {
+                // Default-on for several conversations at once: if the card is too full for the group's scratch and
+                // route state, fall back to the per-row experts rather than fail the load (a later win_alloc frees the
+                // partial window state and retries).  STRATA_GLM_GROUP_EXPERTS=1 keeps a failure fatal.
+                bool setup = cudaMalloc(&F->rows_scratch, extra) == cudaSuccess &&
+                             cudaMalloc((void**) &F->rows_scr, sp.size() * sizeof(unsigned long long)) == cudaSuccess;
+                if (setup) {
+                    for (size_t i = 0; i < sp.size(); ++i) {
+                        const size_t j = i % ((size_t) R * 8);
+                        sp[i] = (unsigned long long) (j < 8 ? F->scratch + j * sstride
+                                                            : F->rows_scratch + (j - 8) * sstride);
+                    }
+                    cudaMemcpy(F->rows_scr, sp.data(), sp.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice);
+                    size_t f0 = 0, f1 = 0, tot = 0;
+                    cudaMemGetInfo(&f0, &tot);
+                    setup = win_alloc(kWinMax, err);   // the group's route state: a window's, its rows a group's
+                    if (setup) {
+                        cudaMemGetInfo(&f1, &tot);
+                        F->win_bytes += f0 > f1 ? f0 - f1 : 0;
+                        F->scratch_bytes += extra;
+                        cpu_win_alloc(F, g, exl3_);   // the merged CPU lane's rows (win_cpu_merged)
+                        F->rows_group = R;
+                        F->rows_scr_rows = RT;
+                        std::fprintf(stderr, "glm fast: CUDA%d grouped rows' experts (STRATA_GLM_GROUP_EXPERTS): up to %d "
+                                     "rows, %.0f MB of scratch slots and %.0f MB of route state\n", dev_, R,
+                                     (double) extra / 1e6, (double) (f0 > f1 ? f0 - f1 : 0) / 1e6);
+                    }
+                }
+                if (!setup) {
                     cudaGetLastError();
-                    err = "glm fast: the grouped rows' scratch slots (" + std::to_string(extra >> 20) +
-                          " MB) did not allocate";
-                    return false;
+                    if (F->rows_scr != nullptr) { cudaFree(F->rows_scr); F->rows_scr = nullptr; }
+                    if (F->rows_scratch != nullptr) { cudaFree(F->rows_scratch); F->rows_scratch = nullptr; }
+                    if (glmfast::group_experts_forced()) {
+                        if (err.empty()) err = "glm fast: the grouped rows' experts could not be set up";
+                        return false;
+                    }
+                    err.clear();   // (the per-row path; the window state a failed win_alloc left is freed on its retry)
+                    std::fprintf(stderr, "glm fast: CUDA%d not enough free memory for grouped rows' experts (%d rows): the "
+                                 "rows run their experts one by one (STRATA_GLM_GROUP_EXPERTS=0 silences this)\n",
+                                 dev_, R);
                 }
-                for (size_t i = 0; i < sp.size(); ++i) {
-                    const size_t j = i % ((size_t) R * 8);
-                    sp[i] = (unsigned long long) (j < 8 ? F->scratch + j * sstride : F->rows_scratch + (j - 8) * sstride);
-                }
-                cudaMemcpy(F->rows_scr, sp.data(), sp.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice);
-                F->scratch_bytes += extra;
-                size_t f0 = 0, f1 = 0, tot = 0;
-                cudaMemGetInfo(&f0, &tot);
-                if (!win_alloc(kWinMax, err)) return false;
-                cudaMemGetInfo(&f1, &tot);
-                F->win_bytes += f0 > f1 ? f0 - f1 : 0;
-                cpu_win_alloc(F, g, exl3_);   // the merged CPU lane's rows (win_cpu_merged)
-                F->rows_group = R;
-                F->rows_scr_rows = RT;
-                std::fprintf(stderr, "glm fast: CUDA%d grouped rows' experts (STRATA_GLM_GROUP_EXPERTS): up to %d rows, "
-                             "%.0f MB of scratch slots and %.0f MB of route state\n", dev_, R, (double) extra / 1e6,
-                             (double) (f0 > f1 ? f0 - f1 : 0) / 1e6);
             }
         }
         // a parallel split load: the parts pin their prompt paths, size their pools and plan their RAM tiers one at a

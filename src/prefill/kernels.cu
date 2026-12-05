@@ -15,8 +15,16 @@
 namespace strata::prefill {
 namespace {
 
+#if defined(MNTQ_GEOM_Q4_LITE)
+constexpr int N = 2048, HC = 4, D = N * HC, LR = 256;
+#else
 constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
+#endif
+#if defined(MNTQ_GEOM_Q4_LITE)
+constexpr int S = 128, HK = 16, HV = 32, C = 8192;
+#else
 constexpr int S = 128, HK = 16, HV = 48, C = 10240;
+#endif
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll

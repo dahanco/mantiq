@@ -31,8 +31,13 @@ namespace {
 // THE BLOB'S OWN GEOMETRY, from `include/strata/kernels/cpu/expert.hpp`.  Restated as literals because that
 // header is the CPU path's and this file must not silently follow it if the two ever disagree: the sizes below
 // are what the CPU kernel's indexing computes, and a parity check compares the two end to end.
+#if defined(MNTQ_GEOM_Q4_LITE)
+constexpr int H = 2048;
+constexpr int FF = 512;
+#else
 constexpr int H = 2560;
 constexpr int FF = 640;
+#endif
 constexpr int QK = 64;                       // Q2_0's group: one fp16 scale per 64 weights
 constexpr int ROW_GU = H / 4;                // 640 B of codes per gate/up row (2 bits per element)
 constexpr int ROW_D = FF / 4;                // 160 B per down row

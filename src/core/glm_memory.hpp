@@ -39,13 +39,25 @@ inline bool off_by_default_on_amd(const char* env) {
     return true;
 #endif
 }
-// STRATA_GLM_GROUP_EXPERTS=1: the batched rows' routed experts each run once for all the rows of a group (glm_rows.cu)
+// STRATA_GLM_GROUP_EXPERTS: the batched rows' routed experts each run once for all the rows of a group (glm_rows.cu).
+// ON by default when several conversations share a step (the batched rows path, --parallel > 1): a decoded token then
+// reads an expert two rows chose once instead of twice, and the group's RAM-tier misses are one merged request.  A
+// single conversation (--parallel 1) allocates nothing and pays nothing, so the default never costs a lone user.
+// STRATA_GLM_GROUP_EXPERTS=0 turns it off; an explicit =1 keeps a failed setup fatal instead of falling back to the
+// per-row experts (group_experts_forced).
 inline bool group_experts_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_GLM_GROUP_EXPERTS");
-        return v != nullptr && std::atoi(v) != 0;
+        return v == nullptr || *v == '\0' || std::atoi(v) != 0;
     }();
     return on;
+}
+inline bool group_experts_forced() {
+    static const bool forced = [] {
+        const char* v = std::getenv("STRATA_GLM_GROUP_EXPERTS");
+        return v != nullptr && *v != '\0' && std::atoi(v) != 0;
+    }();
+    return forced;
 }
 // STRATA_GLM_SKIP_EMPTY=1: the batched rows leave out the launches their routes have no work for (glm_rows.cu)
 inline bool skip_empty_on() {

@@ -11,10 +11,15 @@
 namespace strata::kernels {
 namespace {
 
+#if defined(MNTQ_GEOM_Q4_LITE)
+constexpr int N = 2048;         // n_embd (q4_lite)
+constexpr int LR = 256;         // hc_lr (q4_lite)
+#else
 constexpr int N = 2560;         // n_embd
-constexpr int HC = 4;           // streams
-constexpr int D = N * HC;       // 10240
 constexpr int LR = 320;         // hc_lr
+#endif
+constexpr int HC = 4;           // streams
+constexpr int D = N * HC;       // 10240 (8192 on q4_lite)
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int DOWN_BLOCKS = LR / WARPS;          // 40 blocks of 8 rows; one more for the inject rows
@@ -182,7 +187,11 @@ __global__ void __launch_bounds__(THREADS) gr_norm_multi_kernel(GrMulti m) {
 #if defined(__HIPCC__)
 constexpr int TILE = 1280;             // eight-token tile fits gfx1100's 64 KiB LDS limit
 #else
+#if defined(MNTQ_GEOM_Q4_LITE)
+constexpr int TILE = 2048;             // q4_lite: 256 chunks of 8, 8 per lane
+#else
 constexpr int TILE = 2560;             // xn floats per token staged at a time: 320 chunks of 8, 10 per lane
+#endif
 #endif
 constexpr int TQ = TILE / 8 / 32;      // uint4 weight chunks per lane per tile
 

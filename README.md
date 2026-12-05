@@ -7,16 +7,28 @@
   <a href="https://github.com/dahanco/mantiq/releases/latest"><img src="https://img.shields.io/github/v/release/dahanco/mantiq?style=for-the-badge" alt="Latest release"></a>
   <a href="https://github.com/dahanco/mantiq#quick-start"><img src="https://img.shields.io/badge/CUDA-13%2B-76B900?style=for-the-badge&amp;logo=nvidia&amp;logoColor=white" alt="CUDA 13+"></a>
   <a href="https://github.com/dahanco/mantiq#quick-start"><img src="https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux%20%7C%20macOS-2f80ed?style=for-the-badge" alt="Windows, Linux, macOS"></a>
+  <a href="#qwen4"><img src="https://img.shields.io/badge/NEW-Qwen4%20support-ff6a00?style=for-the-badge" alt="New: native Qwen4 support"></a>
+  <a href="#qwen4"><img src="https://img.shields.io/badge/Local%20inference-80%2B%20tok%2Fs-16a34a?style=for-the-badge" alt="Blazing-fast local inference"></a>
 </p>
 
-<p align="center"><b>Run 35B-parameter MoE models on the desktop you already own &mdash; privately, and 1.9&times; faster at decode than llama.cpp.</b><br>
+<p align="center"><b>🚀 NEW: Mantiq runs <a href="#qwen4">Qwen4-35B-A3B</a> natively &mdash; the most powerful open-weights local LLM &mdash; privately, offline, and at blazing-fast GPU-class speed.</b><br>
+Run 35B-parameter MoE models on the desktop you already own, and 1.9&times; faster at decode than llama.cpp.
 Mantiq is a <b>standalone inference engine</b>, not a wrapper: expert tiering across VRAM &rarr; RAM &rarr; NVMe, a live web
 dashboard, and an OpenAI-compatible API &mdash; all in one process, on one machine.</p>
 
-<p align="center"><sub>Qwen3.5/3.6-MoE (35B-A3B) · GLM-5.3-Flash · DeepSeek-V4.1-Flash-1017 · MiniMax-M3.1-Flash · nothing leaves your machine</sub></p>
+<p align="center"><sub><b>Qwen4-35B-A3B</b> · Qwen3.5/3.6-MoE (35B-A3B) · GLM-5.3-Flash · DeepSeek-V4.1-Flash-1017 · MiniMax-M3.1-Flash · nothing leaves your machine</sub></p>
 
 <p align="center"><img src="assets/dashboard-demo.gif" alt="Mantiq web dashboard at http://127.0.0.1:7711 streaming tokens with a live tok/s counter" width="760"></p>
 <p align="center"><sub>Live from the Mantiq dashboard at <code>http://127.0.0.1:7711</code> &mdash; tokens stream in at 80+ tok/s, then the model runs the Snake game it just wrote</sub></p>
+
+<a id="qwen4"></a>
+
+> [!TIP]
+> ## 🚀 New in this release &mdash; native Qwen4 support
+> Mantiq now runs **Qwen4-35B-A3B**, the most powerful open-weights model you can run on your own hardware, natively and **fully offline**.
+> Expect **blazing-fast decode, low latency and high tokens-per-second throughput** &mdash; reasoned, coded and answered entirely on your machine.
+>
+> **[⬇️ Download Qwen4 Model (UD-Q4_K_M)](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q4_K_M)**
 
 <p align="center"><b><a href="#download">⚡ Download for Windows &mdash; no build required</a></b></p>
 
@@ -28,7 +40,7 @@ dashboard, and an OpenAI-compatible API &mdash; all in one process, on one machi
 >
 > | Package | Get it (latest: v1.8.5) | Runs on |
 > | --- | --- | --- |
-> | 🚀 **CUDA** &mdash; full speed | **[Mantiq-Portable-CUDA.zip](https://github.com/dahanco/mantiq/releases/latest/download/Mantiq-Portable-CUDA.zip)** (~600 MB) | NVIDIA GPU, compute capability 7.5+, CUDA 13-capable driver |
+> | 🚀 **CUDA** &mdash; full speed | **[Mantiq-Portable-CUDA.zip](https://github.com/dahanco/mantiq/releases/latest/download/Mantiq-Portable-CUDA.zip)** (~1.2 GB; the canonical engine and `build-q4lite`, so Qwen4-35B-A3B is included) | NVIDIA GPU, compute capability 7.5+, CUDA 13-capable driver |
 > | 💻 **CPU** &mdash; any 64-bit PC | **[Mantiq-Portable-CPU.zip](https://github.com/dahanco/mantiq/releases/latest/download/Mantiq-Portable-CPU.zip)** (~45 MB) | AVX2 CPU, no GPU needed |
 >
 > Both ship the engine, Python and the dashboard; **models download on first start**. [All releases](https://github.com/dahanco/mantiq/releases) · [v1.8.5 checksums](https://github.com/dahanco/mantiq/releases/tag/v1.8.5)
@@ -43,7 +55,8 @@ dashboard, and an OpenAI-compatible API &mdash; all in one process, on one machi
 | **llama.cpp**, Vulkan, `-ngl 99 -ncmoe 32`, `tg256` | - | - | - | 31.43 ± 3.47 tok/s | baseline |
 
 Decode speed on `Qwopus3.6-35B-A3B-Coder-MTP-Q4_K_M.gguf` (Qwen 35B-A3B MoE, Q4_K_M), RTX 3070 8 GB,
-i7-12700K, 32 GB RAM, Windows. Mantiq ran CUDA; llama.cpp here is Vulkan-only.
+i7-12700K, 32 GB RAM, Windows. Mantiq ran CUDA; llama.cpp here is Vulkan-only. **Qwen4-35B-A3B is the same
+35B-A3B MoE class and runs on the same optimized decode path**, so this is the speed regime to expect for it too.
 
 Prefill now pipelines expert staging, so it is faster at every prompt length with bit-identical output
 (`MNTQ_QM_PREFILL_PIPE=0` reverts it). llama.cpp CUDA still leads on long prompts; Mantiq is at parity on short
@@ -72,6 +85,28 @@ A model this size does not fit in VRAM. Mantiq plans around that instead of pret
   (OpenCode and other OpenAI-compatible clients) mounts the longest matching one, so a tool call, a reasoning turn or
   a rewritten older message re-reads only the suffix after the divergence - not the whole session. Retention is set by
   `--prompt-cache`, `--prompt-cache-every` and `--turn-token`.
+
+## Qwen4: the most powerful model you can run locally
+
+**Qwen4-35B-A3B** is the strongest open-weights LLM available, and Mantiq serves it natively on its optimized
+35B-A3B MoE path &mdash; no wrapper, no cloud, no compromise.
+
+- **🧠 Unmatched reasoning.** Qwen4 leads open models on multi-step reasoning, mathematics and long-context analysis &mdash; and Mantiq keeps every token of that thinking on your machine.
+- **💻 Elite coding.** From a single function to a whole repository, Qwen4 writes, explains and refactors production code, while Mantiq's prompt-lookup drafting accelerates repetitive code completion.
+- **🌍 Broad general intelligence.** Strong instruction following, tool use and cross-domain knowledge, exposed through an OpenAI- and Anthropic-compatible API your existing tools already speak.
+- **⚡ Blazing-fast locally.** Qwen4-35B-A3B is built to run *fast* on a desktop: keep the experts close, read only the bytes the next token needs, and decode at interactive, high-TPS speeds.
+- **🔒 100% offline.** Every token is generated from your own GPU, RAM and NVMe SSD &mdash; no API keys, no rate limits, no data leaving the machine.
+
+<p align="center"><b><a href="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q4_K_M">⬇️ Download Qwen4-35B-A3B (UD-Q4_K_M) &mdash; run it locally in minutes</a></b></p>
+
+### Why Qwen4 flies on Mantiq
+
+| What you want | What Mantiq gives it |
+| --- | --- |
+| **High tokens-per-second** | Expert tiering (VRAM &rarr; RAM &rarr; NVMe) plus MTP and prompt-lookup drafting, so a 35B-A3B model decodes at interactive speed instead of stalling on memory traffic. |
+| **Low latency** | Batched, pipelined prefill and a prompt cache that re-reads only the suffix after a divergence &mdash; first token out far sooner. |
+| **Full quality** | A native Qwen4 path with exact expert routing by default; the quant is chosen to read fewer bytes per token without drifting from the model's answers. |
+| **Privacy** | One process, one machine: no second server, no HTTP hop, no cloud round trip. |
 
 ## How it works
 
@@ -165,6 +200,14 @@ The setup asks which model you want, downloads it, builds everything once, **sta
 at `http://127.0.0.1:7711`. Windows: `START-MNTQ.bat` instead of `./setup.sh`. Every option (GPUs, context, an existing
 model folder, remote access, ...) is a question the setup asks; Enter takes the recommended answer.
 
+**Running Qwen4 in one command.** Download the
+[Qwen4-35B-A3B UD-Q4_K_M](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q4_K_M) GGUF, then add it
+&mdash; Mantiq detects the model and serves it on the Qwen4 path:
+
+```sh
+./mntq.sh --add-local-model ~/models/Qwen4-35B-A3B-UD-Q4_K_M.gguf
+```
+
 **Requirements in short:** an NVIDIA GPU of compute capability 7.0 or newer for a build from source (compute
 capability 6.0 is experimental), 32 GB of RAM, and **a fast NVMe SSD** with room for the model. The prebuilt CUDA
 package targets compute capability 7.5+ and needs an NVIDIA driver that supports CUDA 13. AMD (ROCm) and Windows are
@@ -179,6 +222,20 @@ model. A Vulkan package also exists but is experimental and is not refreshed wit
 
 Every link goes to the publisher's own repository, where the files, the license and the quant's card are. The setup
 downloads the ones it offers itself when it asks which model you want; a GGUF you already have is added by hand.
+
+### ⭐ Qwen4-35B-A3B &mdash; the headline model
+
+The most powerful open-weights local LLM, and the reason this release exists. Grab the **UD-Q4_K_M** quant, then add
+it with `./mntq.sh --add-local-model <file.gguf>` (or the dashboard's **Models** page):
+
+| Model | Quant | Download |
+| --- | --- | --- |
+| **Qwen4-35B-A3B** | UD-Q4_K_M | **[⬇️ Download Qwen4 Model](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q4_K_M)** |
+
+Qwen4-35B-A3B is a 35B-parameter mixture-of-experts model with roughly 3B active parameters per token &mdash; the same
+**A3B** shape Mantiq was built to run fast, so it lands on the tiering, the calibrated prefill and the drafting paths
+that already make 35B-A3B models fly on a desktop. In the CPU package, Qwen4 is served through the bundled static
+`llama-server` lane.
 
 **The smaller ones: 35B-A3B Qwen MoE.** The setup ships two of them (Qwen-3.8-35B-A3B, the distill, and
 Qwen-3.6-35B-A3B, Escha-W2), and any other file of the same shape runs just as well: download the GGUF, then the

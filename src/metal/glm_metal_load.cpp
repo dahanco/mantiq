@@ -44,7 +44,7 @@ struct Meta {
     std::string arch;
 
     int64_t key(const std::string& k) const {
-        for (const char* pre : {"glm5-next.", "glm5next.", "qwen35moe.", "qwen35."}) {
+        for (const char* pre : {"glm5-next.", "glm5next.", "qwen35moe.", "qwen35.", "qwen4exp."}) {
             const int64_t id = gguf_find_key(c, (pre + k).c_str());
             if (id >= 0) return id;
         }
@@ -143,7 +143,8 @@ bool GlmMetal::Impl::open_files(const std::string& path, std::string& err) {
         const size_t base = gguf_get_data_offset(c);
         for (int64_t i = 0; i < gguf_get_n_tensors(c); ++i) {
             const char* name = gguf_get_tensor_name(c, i);
-            loc[name] = {fd, base + gguf_get_tensor_offset(c, i), ggml_get_tensor(meta, name)};
+            loc[name] = {fd, base + gguf_get_tensor_offset(c, i), ggml_get_tensor(meta, name),
+                         (uint64_t) plat::file_size(fd)};
         }
     }
     return true;
@@ -153,7 +154,9 @@ bool GlmMetal::Impl::read_geometry(std::string& err) {
     const gguf_context* c = ggufs[0];
     const int64_t a = gguf_find_key(c, "general.architecture");
     const std::string arch = a >= 0 && gguf_get_kv_type(c, a) == GGUF_TYPE_STRING ? gguf_get_val_str(c, a) : "";
-    if (arch == "qwen35moe" || arch == "qwen35" || arch == "qwen4exp") {
+    if (arch == "qwen4exp") {
+        g.arch = GlmGeometry::Arch::Qwen4;
+    } else if (arch == "qwen35moe" || arch == "qwen35") {
         g.arch = GlmGeometry::Arch::Qwen;
     } else if (arch == "glm5-next" || arch == "glm5next") {
         g.arch = GlmGeometry::Arch::Glm;
@@ -162,6 +165,100 @@ bool GlmMetal::Impl::read_geometry(std::string& err) {
         return false;
     }
     Meta m{c, arch};
+    if (g.arch == GlmGeometry::Arch::Qwen4) {
+        // Qwen4-35B-A3B (qwen4exp): 4-stream hyper-connections around a hybrid GDN/QSA trunk, a 256-expert
+        // top-8 MoE and the one n-gram PLE layer.  The table itself is not a dense weight: it is read on the host.
+        g.n_layers = (int) m.num("block_count", 40);
+        g.n_embd = (int) m.num("embedding_length", 2048);
+        g.n_head = (int) m.num("attention.head_count", 16);
+        g.n_head_kv = (int) m.num("attention.head_count_kv", 2);
+        g.n_embd_head = (int) m.num("attention.key_length", 256);
+        g.rms_eps = (float) m.num("attention.layer_norm_rms_epsilon", 1e-6);
+        g.n_rot = (int) m.num("rope.dimension_count", 64);
+        for (int i = 0; i < 4; ++i) g.rope_sections[i] = (int) m.num("rope.dimension_sections", 0.0, (size_t) i);
+        g.rope_freq_base = (float) m.num("rope.freq_base", 1e7);
+        g.hc = (int) m.num("hyper_connection.count", 4);
+        g.hc_lr = (int) m.num("hyper_connection.low_rank", 256);
+        g.hc_eps = (float) m.num("hyper_connection.epsilon", 1e-6);
+        g.d_conv = (int) m.num("ssm.conv_kernel", 4);
+        g.gdn_head_dim = (int) m.num("ssm.state_size", 128);
+        g.gdn_k_heads = (int) m.num("ssm.group_count", 16);
+        g.gdn_v_heads = (int) m.num("ssm.time_step_rank", 32);
+        g.gdn_key_dim = g.gdn_head_dim * g.gdn_k_heads;
+        g.gdn_value_dim = g.gdn_head_dim * g.gdn_v_heads;
+        g.gdn_conv_channels = 2 * g.gdn_key_dim + g.gdn_value_dim;
+        g.n_ff_exp = (int) m.num("expert_feed_forward_length", 512);
+        g.n_ff_shexp = (int) m.num("expert_shared_feed_forward_length", 512);
+        g.n_expert = (int) m.num("expert_count", 256);
+        g.n_expert_used = (int) m.num("expert_used_count", 8);
+        g.n_dense_lead = 0;
+        g.expert_weights_scale = (float) m.num("expert_weights_scale", 1.0);
+        g.expert_weights_norm = m.num("expert_weights_norm", 1) != 0;
+        g.idx_heads = (int) m.num("attention.indexer.head_count", 4);
+        g.idx_key = (int) m.num("attention.indexer.key_length", 128);
+        g.idx_top_k = (int) m.num("attention.indexer.top_k", 2048);
+        g.ple_layer = (int) m.num("ple.layers", -1, 0);
+        g.ple_head_dim = (int) m.num("embedding_length_per_layer_input", 128);
+        g.ple_ngram = (int) m.num("ple.ngram_size", 3);
+        g.ple_heads_per_ngram = (int) m.num("ple.heads_per_ngram", 8);
+        g.ple_conv = (int) m.num("ple.conv_kernel", 4);
+        g.ple_eos = (int32_t) m.num("ple.eos_token_id", -1);
+        for (int i = 0; i < g.ple_ngram; ++i)
+            g.ple_mult.push_back((uint64_t) m.num("ple.layer_multipliers", 0.0, (size_t) i));
+        const int ple_heads_cfg = (g.ple_ngram - 1) * g.ple_heads_per_ngram;
+        for (int i = 0; i < ple_heads_cfg; ++i) {
+            g.ple_head_offsets.push_back((uint64_t) m.num("ple.head_offsets", 0.0, (size_t) i));
+            g.ple_head_vocab.push_back((uint64_t) m.num("ple.head_vocab_sizes", 0.0, (size_t) i));
+        }
+        const auto ple_tab = loc.find("per_layer_token_embd.weight");
+        if (ple_tab != loc.end() && ple_tab->second.meta) {
+            const ggml_tensor* pt = ple_tab->second.meta;
+            g.ple_rows = (uint64_t) pt->ne[1];
+            const uint64_t need = (uint64_t) ggml_nbytes(pt);
+            const uint64_t row = (uint64_t) ggml_row_size(pt->type, g.ple_head_dim);
+            if (pt->ne[0] != g.ple_head_dim || row * g.ple_rows != need) {
+                err = "the PLE table's rows do not match its type and head width";
+                return false;
+            }
+            if (ple_tab->second.size != 0 && ple_tab->second.offset + need > ple_tab->second.size) {
+                err = "the GGUF is truncated: the PLE table needs " + std::to_string(need) + " bytes at offset " +
+                      std::to_string(ple_tab->second.offset) + ", but the file is " +
+                      std::to_string(ple_tab->second.size) + " bytes - rebuild the combined trunk with "
+                      "qwen4_split_gguf.py --with-ple";
+                return false;
+            }
+        }
+        if (g.n_embd <= 0 || g.n_layers <= 0 || g.n_head <= 0 || g.n_head_kv <= 0 || g.n_embd_head <= 0 ||
+            g.hc != 4 || g.hc_lr <= 0 || g.n_expert <= 0 || g.n_expert_used <= 0 ||
+            (int) g.ple_head_offsets.size() != ple_heads_cfg || g.ple_head_dim <= 0) {
+            err = "inconsistent qwen4exp geometry (heads, hyper-connections, experts or PLE)";
+            return false;
+        }
+        if (g.ple_layer >= 0 && (g.ple_ngram != 3 || g.ple_conv < 2 || g.ple_mult.size() != 3 ||
+                                 g.ple_rows == 0 || g.ple_eos < 0)) {
+            err = "qwen4exp PLE geometry is incomplete (ngram, conv, constants or table)";
+            return false;
+        }
+        const bool has_rec = m.has("attention.recurrent_layers");
+        g.recurrent.assign((size_t) g.n_layers, 0);
+        g.compress_ratio.assign((size_t) g.n_layers, 0);
+        for (int l = 0; l < g.n_layers; ++l) {
+            g.recurrent[(size_t) l] = has_rec ? (int) m.num("attention.recurrent_layers", 0.0, (size_t) l)
+                                               : ((l + 1) % 4 != 0 ? 1 : 0);
+            if (!g.recurrent[(size_t) l])
+                g.compress_ratio[(size_t) l] = (int) m.num("attention.compress_ratios", 0.0, (size_t) l);
+        }
+        g.clamp_exp.assign((size_t) g.n_layers, 0.0f);
+        g.clamp_shexp.assign((size_t) g.n_layers, 0.0f);
+        const auto emb = loc.find("token_embd.weight");
+        if (emb == loc.end() || !emb->second.meta || emb->second.meta->ne[0] != g.n_embd) {
+            err = "inconsistent qwen4exp geometry (token_embd width)";
+            return false;
+        }
+        embd = emb->second;
+        g.n_vocab = (int) embd.meta->ne[1];
+        return true;
+    }
     if (g.arch == GlmGeometry::Arch::Qwen) {
         const int blocks = (int) m.num("block_count", 41);
         g.n_layers = blocks - (int) m.num("nextn_predict_layers", 0);
@@ -292,6 +389,56 @@ bool GlmMetal::Impl::read_geometry(std::string& err) {
     }
     embd = ev->second;
     g.n_vocab = (int) embd.meta->ne[1];
+    return true;
+}
+
+void GlmMetal::Impl::ple_ngram_rows(const int32_t* prev2, int32_t tok, uint32_t* rows) const {
+    // qwen4exp's host hash (src/kernels/ngram.cpp): ctx[0] is the token, the two older tokens follow; a missing or
+    // EOS predecessor cuts the window and every position from there on is EOS.
+    int64_t ctx[3];
+    ctx[0] = tok;
+    bool cut = false;
+    for (int s = 1; s < 3; ++s) {
+        const int32_t t = cut ? g.ple_eos : prev2[s - 1];
+        cut = cut || t < 0 || t == g.ple_eos;
+        ctx[s] = cut ? g.ple_eos : t;
+    }
+    for (int n = 2; n <= 3; ++n) {
+        uint64_t mixed = (uint64_t) ctx[0] * g.ple_mult[0];
+        for (int j = 1; j < n; ++j) mixed ^= (uint64_t) ctx[j] * g.ple_mult[(size_t) j];
+        const int base = (n - 2) * g.ple_heads_per_ngram;
+        for (int h = 0; h < g.ple_heads_per_ngram; ++h) {
+            const size_t i = (size_t) base + (size_t) h;
+            rows[i] = (uint32_t) (mixed % g.ple_head_vocab[i] + g.ple_head_offsets[i]);
+        }
+    }
+}
+
+bool GlmMetal::Impl::ple_row(uint32_t row, float* out, std::string& err) const {
+    const auto it = loc.find("per_layer_token_embd.weight");
+    if (it == loc.end() || !it->second.meta) {
+        err = "per_layer_token_embd.weight is missing";
+        return false;
+    }
+    const ggml_tensor* t = it->second.meta;
+    const int64_t row_bytes = ggml_row_size(t->type, g.ple_head_dim);
+    if (row >= (uint32_t) t->ne[1]) {
+        std::memset(out, 0, sizeof(float) * (size_t) g.ple_head_dim);
+        return true;
+    }
+    std::vector<uint8_t> raw((size_t) row_bytes);
+    const int64_t got = plat::file_pread(it->second.fd, raw.data(), raw.size(),
+                                         it->second.offset + (uint64_t) row * (uint64_t) row_bytes);
+    if (got != (int64_t) raw.size()) {
+        err = "cannot read PLE row " + std::to_string(row);
+        return false;
+    }
+    const ggml_type_traits* tr = ggml_get_type_traits(t->type);
+    if (!tr || !tr->to_float) {
+        err = "the PLE table's type has no dequantizer";
+        return false;
+    }
+    tr->to_float(raw.data(), out, g.ple_head_dim);
     return true;
 }
 
@@ -441,7 +588,8 @@ bool GlmMetal::Impl::load_weights(std::string& err) {
     // every trunk tensor except the token embedding (CPU rows) and the routed experts (the pool)
     std::vector<std::pair<std::string, TensorLoc>> dense;
     for (const auto& [name, l] : loc) {
-        if (name == "token_embd.weight" || name.find("_exps.") != std::string::npos) continue;
+        if (name == "token_embd.weight" || name == "per_layer_token_embd.weight" ||
+            name.find("_exps.") != std::string::npos) continue;
         if (name.rfind("blk.", 0) == 0 && std::strtol(name.c_str() + 4, nullptr, 10) >= g.n_layers + (g.mtp ? 1 : 0))
             continue;
         dense.push_back({name, l});
@@ -452,6 +600,42 @@ bool GlmMetal::Impl::load_weights(std::string& err) {
 
     // every tensor the graph reads must be there: fail at load, not mid-forward
     std::vector<std::string> need = {"output_norm.weight", "output.weight"};
+    if (g.arch == GlmGeometry::Arch::Qwen4) {
+        need.clear();
+        for (const char* s : {"output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", "output.weight"})
+            need.push_back(s);
+        for (int l = 0; l < g.n_layers; ++l) {
+            const std::string b = "blk." + std::to_string(l) + ".";
+            for (const char* s : {"hc_attn_norm.weight", "hc_attn_down.weight", "hc_attn_up.weight",
+                                  "hc_attn_inject.weight", "hc_ffn_norm.weight", "hc_ffn_down.weight",
+                                  "hc_ffn_up.weight", "hc_ffn_inject.weight", "ffn_gate_inp.weight",
+                                  "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight",
+                                  "ffn_gate_inp_shexp.weight"})
+                need.push_back(b + s);
+            if (g.recurrent[(size_t) l]) {
+                for (const char* s : {"attn_qkv.weight", "attn_gate.weight", "ssm_conv1d.weight", "ssm_dt.bias",
+                                      "ssm_a", "ssm_beta.weight", "ssm_alpha.weight", "ssm_norm.weight",
+                                      "ssm_out.weight"})
+                    need.push_back(b + s);
+            } else {
+                for (const char* s : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_q_norm.weight",
+                                      "attn_k_norm.weight", "attn_output.weight", "indexer.q_proj.weight",
+                                      "indexer.k_proj.weight", "indexer.q_norm.weight", "indexer.k_norm.weight"})
+                    need.push_back(b + s);
+            }
+            if (l == g.ple_layer) {
+                for (const char* s : {"ple_key.weight", "ple_value.weight", "ple_norm_key.weight",
+                                      "ple_norm_query.weight", "ple_norm_conv.weight", "ple_conv1d.weight"})
+                    need.push_back(b + s);
+            }
+        }
+        for (const std::string& n : need)
+            if (!w(n)) {
+                err = "the GGUF has no " + n;
+                return false;
+            }
+        return true;
+    }
     if (g.arch == GlmGeometry::Arch::Qwen) {
         for (int l = 0; l < g.n_layers; ++l) {
             const std::string b = "blk." + std::to_string(l) + ".";
@@ -639,6 +823,44 @@ bool GlmMetal::Impl::init_experts(std::string& err) {
 }
 
 bool GlmMetal::Impl::init_state(std::string& err) {
+    if (g.arch == GlmGeometry::Arch::Qwen4) {
+        const int held = g.n_layers;
+        const int64_t hc_dim = (int64_t) g.hc * g.n_embd;
+        const int64_t hist = (int64_t) (g.ple_conv - 1) * g.ple_ngram;
+        ggml_init_params ip{ggml_tensor_overhead() * (size_t) (held * 10 + 24), nullptr, true};
+        sctx = ggml_init(ip);
+        ls.assign((size_t) held, LayerState{});
+        for (int l = 0; l < held; ++l) {
+            LayerState& s = ls[(size_t) l];
+            if (g.recurrent[(size_t) l]) {
+                s.conv = ggml_new_tensor_3d(sctx, GGML_TYPE_F32, g.d_conv - 1, g.gdn_conv_channels, 1);
+                s.ssm = ggml_new_tensor_4d(sctx, GGML_TYPE_F32, g.gdn_head_dim, g.gdn_head_dim, g.gdn_v_heads, 1);
+                s.conv_snap = ggml_dup_tensor(sctx, s.conv);
+                s.ssm_snap = ggml_dup_tensor(sctx, s.ssm);
+            } else {
+                // dense attention until the block indexer lands: every cached cell is attended
+                s.k_cache = ggml_new_tensor_3d(sctx, GGML_TYPE_F16, g.n_embd_head, g.n_head_kv, n_ctx);
+                s.v_cache = ggml_new_tensor_3d(sctx, GGML_TYPE_F16, g.n_embd_head, g.n_head_kv, n_ctx);
+            }
+            if (l == g.ple_layer) {
+                s.ple_hist = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, hc_dim, hist);
+                s.ple_hist_snap = ggml_dup_tensor(sctx, s.ple_hist);
+            }
+        }
+        const int64_t U = o.n_ubatch;
+        c_x = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, g.n_embd, U);
+        c_w = ggml_new_tensor_3d(sctx, GGML_TYPE_F32, 1, g.n_expert_used, U);
+        c_shexp = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, g.n_embd, U);
+        c_qadd = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, g.n_embd, U);
+        hid = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, g.n_embd, 1);
+        sbuf = ggml_backend_alloc_ctx_tensors_from_buft(sctx, ggml_backend_cpu_buffer_type());
+        if (!sbuf) {
+            err = "cannot allocate the Qwen4 state for " + std::to_string(n_ctx) + " tokens";
+            return false;
+        }
+        st.state_bytes = ggml_backend_buffer_get_size(sbuf);
+        return true;
+    }
     const int held0 = g.n_layers + (g.mtp ? 1 : 0);
     if (g.arch == GlmGeometry::Arch::Qwen) {
         ggml_init_params qip{ggml_tensor_overhead() * (size_t) ((held0 + 1) * 8 + 16), nullptr, true};

@@ -135,6 +135,18 @@ def pack_of(cfg: dict) -> Path | None:
     return None
 
 
+def llama_model_of(cfg: dict) -> Path | None:
+    """The GGUF a llama-server lane runs: its `-m` (the combined trunk for Qwen4, the model itself for a dense
+    lane), else the installer's record of it.  These configs have no MoE pack, which is why `missing` must not
+    demand one from them."""
+    args = cfg.get("args") or []
+    p = flag(args, "-m") or flag(args, "--model")
+    if not p:
+        inst = cfg.get("installer") or {}
+        p = inst.get("trunk") or inst.get("gguf")
+    return Path(p) if p else None
+
+
 def shard_dir_of(cfg: dict) -> Path | None:
     """The folder a config's model files (the GGUF shards) are in.  A GLM pack sits beside the other models' packs,
     under models_cfg/packs, while its GGUF files stay in their own folder, which its "env" names (MNTQ_GLM_SHARD_DIR -
@@ -156,6 +168,18 @@ def trained_context(model_dir) -> int | None:
         if not shards:
             return None
         md = GGUFFile(shards[0]).metadata
+        n = md.get(f"{md.get('general.architecture', '')}.context_length")
+        return int(n) if isinstance(n, int) and n > 0 else None
+    except Exception:  # noqa: BLE001 - a header it can't read: the fallback range
+        return None
+
+
+def trained_context_gguf(path) -> int | None:
+    """`<arch>.context_length` from one GGUF file (a llama-lane config names its exact file; the folder may hold
+    several models, so the folder glob of `trained_context` is not enough).  None when it cannot be read."""
+    try:
+        from gguf_reader import GGUFFile
+        md = GGUFFile(Path(path)).metadata
         n = md.get(f"{md.get('general.architecture', '')}.context_length")
         return int(n) if isinstance(n, int) and n > 0 else None
     except Exception:  # noqa: BLE001 - a header it can't read: the fallback range
@@ -317,7 +341,10 @@ def choices(cfg: dict) -> dict:
 def settings_of(cfg: dict) -> dict:
     args = cfg.get("args") or []
     env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()}
-    out = {"context": _int(flag(args, "--max-context"), 32768), "gpus": gpus_of(cfg), "env": env}
+    context = flag(args, "--max-context")
+    if str(cfg.get("engine") or "") == "llama":        # (llama-server's own context flag; no MoE pack settings)
+        context = flag(args, "-c") or flag(args, "--ctx-size") or flag(args, "--context") or context
+    out = {"context": _int(context, 32768), "gpus": gpus_of(cfg), "env": env}
     if family(cfg) == "minimax":                       # (mntq-mm3's own defaults where the config names none)
         vision, kvs = flag(args, "--vision"), flag(args, "--kv-streaming")
         out.update(images=vision == "on" or (vision is None and mm3_pack_has(cfg, "vision.hidden_size")),
@@ -425,6 +452,41 @@ def apply(cfg: dict, settings: dict) -> dict:
     unknown = sorted(set(settings) - set(known))
     if unknown:
         raise ValueError(f"not a setting of this model: {', '.join(unknown)}")
+    if str(cfg.get("engine") or "") == "llama":
+        # The llama lane has no pack, no GPUs, no expert cache and no drafter flags: its engine setting is the
+        # llama-server context (-c/--ctx-size/--context), and its environment.
+        s = {**settings_of(cfg), **settings}
+        out = copy.deepcopy(cfg)
+        args = [str(a) for a in out.get("args") or []]
+        ctx = _num(s, "context", 1024, 1048576, "Context size", none_ok=False)
+        for key in ("-c", "--ctx-size", "--context"):
+            if key in args[:-1]:
+                args[args.index(key) + 1] = str(ctx)
+                break
+        else:
+            args += ["-c", str(ctx)]
+        out["args"] = args
+        env = s.get("env") or {}
+        if not isinstance(env, dict):
+            raise ValueError("Environment: name = value pairs")
+        clean = {}
+        for k, v in env.items():
+            k = str(k).strip()
+            if not k:
+                continue
+            if not ENV_NAME.match(k):
+                raise ValueError(f"Environment: {k!r} is not a variable name (letters, digits and _)")
+            if str(v) == MASK and SECRET.search(k) and k in (cfg.get("env") or {}):
+                v = (cfg.get("env") or {})[k]
+            if ENV_LOADER.match(k) and str((cfg.get("env") or {}).get(k)) != str(v):
+                raise ValueError(f"Environment: {k} changes which programs or libraries the engine loads - not from "
+                                 "the page (the setup's --env sets it)")
+            clean[k] = str(v)
+        if clean:
+            out["env"] = clean
+        else:
+            out.pop("env", None)
+        return out
     s = {**settings_of(cfg), **settings}
     can = choices(cfg)
     out = copy.deepcopy(cfg)
@@ -720,7 +782,18 @@ def quant_label(cfg: dict, path: Path) -> str:
 
 def missing(cfg: dict) -> str | None:
     """What keeps a config from starting (mntq.py stops at it - a switch to it would leave no model running): None when
-    its engine and pack are named and the pack is on this PC."""
+    its engine and pack are named and the pack is on this PC.  A llama-server lane (`engine: "llama"`, e.g. Qwen4 on
+    a CPU-only install) has NO MoE pack: its engine and its GGUF are what must be there."""
+    if str(cfg.get("engine") or "") == "llama":
+        exe = cfg.get("exe")
+        if not exe or not Path(exe).is_file():
+            return "its llama-server engine is not on this PC"
+        model = llama_model_of(cfg)
+        if model is None:
+            return "its model file is not set"
+        if not model.is_file():
+            return f"its model file is not on this PC ({model})"
+        return None
     pack = pack_of(cfg)
     if not cfg.get("exe") or pack is None:
         return "its engine or pack is not set"
@@ -732,6 +805,7 @@ def missing(cfg: dict) -> str | None:
 def describe(path: Path, running: str | None) -> dict:
     cfg = read(path)
     pack = pack_of(cfg)
+    lm = llama_model_of(cfg) if str(cfg.get("engine") or "") == "llama" else None
     why = missing(cfg)
     inst = cfg.get("installer") or {}
     script = next((s.name for s in (path.with_name(f"run-{path.stem}.sh"), path.with_name(f"run-{path.stem}.bat"))
@@ -747,8 +821,11 @@ def describe(path: Path, running: str | None) -> dict:
             "model_label": mntq_quants.config_label(cfg),   # (the model as users see it: "Qwopus3.6 ... Hermes · Q8_0")
             "quant": quant_label(cfg, path), "backend": cfg.get("backend") or "cuda", "written": inst.get("written"),
             "used": used, "running": running is not None and str(path.resolve()) == str(Path(running).resolve()),
-            "port": cfg.get("port"), "script": script, "folder": str(shard_dir_of(cfg)) if pack else None,
-            "size": folder_size(pack, shard_dir_of(cfg)), "ok": why is None, "missing": why,
+            "port": cfg.get("port"), "script": script,
+            "folder": str(lm.parent) if lm else (str(shard_dir_of(cfg)) if pack else None),
+            "size": ((lm.stat().st_size if lm.is_file() else None) if lm
+                     else folder_size(pack, shard_dir_of(cfg))),
+            "ok": why is None, "missing": why,
             "settings": cur, "setup": setup, "choices": choices(cfg), "command": command(cfg),
             "contexts": {"deepseek": DS4_CONTEXTS, "minimax": MM3_CONTEXTS, "qwen": QWEN_CONTEXTS}.get(family(cfg),
                                                                                                        CONTEXTS),

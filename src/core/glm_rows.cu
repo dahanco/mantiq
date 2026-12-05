@@ -8,9 +8,10 @@
 // (mHC), the KDA recurrence, the DSA indexer and attention against that conversation's caches, and the routed
 // experts (the tiers serve the n routes one after another, as they serve the layers of a token).  So each row's
 // token is the one the token path gives that conversation alone - as long as the tiers hold the same experts
-// (greedy with the CPU lane off: the multi bench compares them).  STRATA_GLM_GROUP_EXPERTS=1 instead routes every row of
-// the step first and runs each distinct routed expert once for all the rows that chose it (rows_moe_grouped, the verify
-// window's batched MoE) - each row's output bit for bit the per-row kernels' for it.
+// (greedy with the CPU lane off: the multi bench compares them).  STRATA_GLM_GROUP_EXPERTS (on by default with
+// --parallel > 1, =0 turns it off) instead routes every row of the step first and runs each distinct routed expert once
+// for all the rows that chose it (rows_moe_grouped, the verify window's batched MoE) - each row's output bit for bit the
+// per-row kernels' for it - and the group's RAM-tier misses are one merged request.
 //
 // Each part's row activations live in its own arena (rows_alloc, at load, before the expert pool takes the rest of the
 // card); the per-row scratch the token path's kernels use in between (the conv outputs, the gates, the DSA scores and

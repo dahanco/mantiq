@@ -289,6 +289,10 @@ struct ExpertDispatch {
     /// a session that failed at layer 5 has already fed `moe_combine` whatever `parts` held, so every layer
     /// after it is built on a hole - and resuming into a plausible-looking token is the exact outcome this
     /// whole mechanism exists to prevent.  `failed` is what the short-circuit reads.
+    /// Whether routing this dispatch feeds the adaptive tier's `usage` counters.  A PROMPT READ sets it false:
+    /// its routing is broad and would swap the decode hot-set out (RustingStrata's `settle`).  Decode leaves it
+    /// true, so the placement follows the phase that pays for misses.
+    bool record_usage = true;
     bool failed = false;
     const char* fail = nullptr;
     int64_t fail_layer = -1;

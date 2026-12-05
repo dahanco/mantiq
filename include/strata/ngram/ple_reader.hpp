@@ -56,13 +56,16 @@ public:
     /// validated GGUF parse (PleTable::open checks the table exactly fills the file from there).
     /// `io_thread` (default): a worker thread submits and reaps reads, so `issue` costs the caller no ReadFile
     /// calls. false: the caller's thread does it (A/B arm).
+    /// `row_bytes` is the on-disk encoded size of one row (IQ4_NL: 90, Q8_0: 170 in the 160-wide geometry);
+    /// the default is the original's IQ4_NL row.
     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
-              uint64_t cache_rows, std::string& err, bool io_thread = true);
+              uint64_t cache_rows, std::string& err, bool io_thread = true, uint32_t row_bytes = ROW_BYTES);
     void close();
     bool is_open() const;
 
-    /// Start fetching `n` rows; row i's 90 raw bytes land at `out_raw + 90 * i`. `out_raw` must stay valid
-    /// until `collect` returns. Out-of-range rows produce 90 zero bytes (the mmap path's behaviour).
+    /// Start fetching `n` rows; row i's `row_bytes` raw bytes land at `out_raw + row_bytes * i`. `out_raw` must
+    /// stay valid until `collect` returns. Out-of-range rows produce `row_bytes` zero bytes (the mmap path's
+    /// behaviour).
     Ticket issue(const uint32_t* rows, size_t n, uint8_t* out_raw);
 
     /// Block until every row of the ticket is in `out_raw`. Returns false on an I/O error (message in `err`).

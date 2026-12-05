@@ -29,7 +29,7 @@ struct GlmGeometry {
     // GQA full-attention layers with interleaved mrope + gated delta net layers, MoE with softmax routing and a
     // sigmoid-gated shared expert).  The memory plan (resident dense weights, routed experts in a slot pool, the
     // graph cut at every router) is the same for both.
-    enum class Arch { Glm, Qwen };
+    enum class Arch { Glm, Qwen, Qwen4 };
     Arch arch = Arch::Glm;
     int n_vocab = 0;
     int n_embd = 0;
@@ -37,6 +37,7 @@ struct GlmGeometry {
     bool mtp = false;           // the NextN block (layer n_layers) is loaded: GlmOptions::mtp and the GGUF has one
     int n_head = 0;
     int hc = 4;
+    int hc_lr = 0;              // qwen4exp: hyper_connection.low_rank (the down/up bottleneck)
     int hc_iters = 20;
     float hc_eps = 1e-6f;
     float rms_eps = 1e-5f;
@@ -69,6 +70,18 @@ struct GlmGeometry {
     int idx_top_k = 0;
     int idx_kpool = 0;
     bool idx_select_tail = false;
+    std::vector<int> compress_ratio;    // qwen4exp QSA: per layer, the block ratio (>0) or 0 for a GDN layer
+    // qwen4exp PLE (one layer, its n-gram table read on the host)
+    int ple_layer = -1;                 // the layer whose PLE module runs (-1: none)
+    int ple_head_dim = 0;
+    int ple_ngram = 0;
+    int ple_heads_per_ngram = 0;
+    int ple_conv = 0;
+    int32_t ple_eos = -1;
+    uint64_t ple_rows = 0;
+    std::vector<uint64_t> ple_mult;
+    std::vector<uint64_t> ple_head_offsets;
+    std::vector<uint64_t> ple_head_vocab;
     // FFN / MoE
     int n_ff = 0;
     int n_expert = 0;
