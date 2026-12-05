@@ -41,7 +41,7 @@ dashboard, and an OpenAI-compatible API &mdash; all in one process, on one machi
 > | Package | Get it (latest: v1.9.0) | Runs on |
 > | --- | --- | --- |
 > | 🚀 **CUDA** &mdash; full speed | **[Mantiq-Portable-CUDA.zip](https://github.com/dahanco/mantiq/releases/latest/download/Mantiq-Portable-CUDA.zip)** (~1.2 GB; the canonical engine and `build-q4lite`, so Qwen4-35B-A3B is included) | NVIDIA GPU, compute capability 7.5+, CUDA 13-capable driver |
-> | 💻 **CPU** &mdash; any 64-bit PC | **[Mantiq-Portable-CPU.zip](https://github.com/dahanco/mantiq/releases/latest/download/Mantiq-Portable-CPU.zip)** (~120 MB; ships the static `llama-server` lane, so Qwen4-35B-A3B runs on CPU too) | AVX2 CPU, no GPU needed |
+> | 💻 **CPU** &mdash; any 64-bit PC | **[Mantiq-Portable-CPU.zip](https://github.com/dahanco/mantiq/releases/latest/download/Mantiq-Portable-CPU.zip)** (~120 MB; runs Qwen4-35B-A3B natively) | AVX2 CPU, no GPU needed |
 >
 > Both ship the engine, Python and the dashboard; **models download on first start**. [All releases](https://github.com/dahanco/mantiq/releases) · [v1.9.0 checksums](https://github.com/dahanco/mantiq/releases/tag/v1.9.0)
 
@@ -234,8 +234,7 @@ it with `./mntq.sh --add-local-model <file.gguf>` (or the dashboard's **Models**
 
 Qwen4-35B-A3B is a 35B-parameter mixture-of-experts model with roughly 3B active parameters per token &mdash; the same
 **A3B** shape Mantiq was built to run fast, so it lands on the tiering, the calibrated prefill and the drafting paths
-that already make 35B-A3B models fly on a desktop. In the CPU package, Qwen4 is served through the bundled static
-`llama-server` lane.
+that already make 35B-A3B models fly on a desktop. It runs natively on CPU as well &mdash; no GPU required.
 
 **The smaller ones: 35B-A3B Qwen MoE.** The setup ships two of them (Qwen-3.8-35B-A3B, the distill, and
 Qwen-3.6-35B-A3B, Escha-W2), and any other file of the same shape runs just as well: download the GGUF, then the
