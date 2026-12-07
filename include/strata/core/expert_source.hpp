@@ -275,6 +275,15 @@ struct ExpertDispatch {
     GpuPlanSink* plan = nullptr;
     int pcie_num = 0;
     int64_t pcie_experts = 0;      ///< distinct experts the GPU read over PCIe in verify windows
+    /// `--tail-skip R`, 0 = off: a CPU expert whose best routed rank in the window is R or lower is neither read
+    /// nor computed, and its router weight is dropped (the other weights are not rescaled) - PolyStrata's route
+    /// tail skip.  Resident (VRAM/PCIe) experts always run.  `ids` come from `router_top10`, a stable descending
+    /// argsort of the softmax, so an entry's rank is its position `j` within its token.
+    int tail_skip = 0;
+    int64_t tail_picks = 0;        ///< routed entries that reached the CPU branch
+    int64_t tail_dropped = 0;      ///< of those, the picks this dropped
+    /// Best (lowest) CPU rank per expert + 1; 0 = no CPU entry this layer.  Reused, reset after every layer.
+    std::vector<int32_t> tail_best;
     double ms_plan = 0, ms_actq = 0, ms_jobs = 0, ms_run = 0;   ///< verify-window dispatch sections
     /// Plan v0.3 P6: decayed routing counts per (layer, expert) during decode (sized by the caller; empty = off),
     /// which the driver uses to swap the most-routed missing experts into the VRAM tier between rounds.

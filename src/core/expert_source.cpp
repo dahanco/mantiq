@@ -866,6 +866,17 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
             continue;
         }
 
+        // --tail-skip R: this path serves ONE token, whose picks arrive in descending router weight, so the
+        // entry's rank is `i`.  A dropped pick leaves a zero row; `moe_combine` then adds weight * 0.
+        if (d.tail_skip > 0) {
+            ++d.tail_picks;
+            if (i >= d.tail_skip) {
+                std::memset(out + (size_t) i * (size_t) n_embd, 0, (size_t) n_embd * sizeof(float));
+                ++d.tail_dropped;
+                continue;
+            }
+        }
+
         // `njobs` indexes the JOB ARRAY and `i` indexes the OUTPUT - they are the same only when nothing is a
         // hit, and using one for the other is how a hit's row would get two experts summed into it.
         ExpertJob& j = d.jobs[(size_t) njobs++];
@@ -1049,6 +1060,21 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int64_t i = 0; i < n; ++i) if (d.remote[r]->owns(i)) kind[i] = 2;
         }
     }
+    // ---- --tail-skip R: a CPU expert whose BEST rank in this window is R or lower is neither read nor
+    // computed.  `ids` come from `router_top10`, a stable descending argsort of the softmax, so an entry's rank
+    // is its position `j` in its token.  The decision is per EXPERT: if any token of the window ranks it above
+    // R, the expert runs for every row (a job reads the expert's weights once anyway).  GPU entries - VRAM
+    // residents and the PCIe share - always run.  `tail_best` holds rank + 1, 0 = no CPU entry this layer.
+    if (d.tail_skip > 0) {
+        if ((int64_t) d.tail_best.size() != d.n_expert) d.tail_best.assign((size_t) d.n_expert, 0);
+        for (int64_t i = 0; i < n; ++i) {
+            const int32_t e = ids[i];
+            if (kind[i] >= 0 || e < 0 || e >= d.n_expert) continue;
+            const int32_t rp1 = (int32_t) (i % k) + 1;
+            int32_t& b = d.tail_best[(size_t) e];
+            if (b == 0 || rp1 < b) b = rp1;
+        }
+    }
     const auto c1 = std::chrono::steady_clock::now();
     if (native && lay.fmt[(size_t) d.layers].gu_type == 42 && q2_own_kernels())   // a native Q2_0 pack: the Q2_0 kernels' activations
         for (int64_t t = 0; t < n_tok; ++t) act_quant_any(x_f + (size_t) t * n_embd, (int) n_embd, d.act_multi[(size_t) t]);
@@ -1075,6 +1101,21 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (kind[i] == 0) ++d.cache_hits;
                 std::memset(row, 0, (size_t) n_embd * sizeof(float));
                 continue;
+            }
+            // --tail-skip: the row stays zero, so `moe_combine` adds weight * 0; the other weights are NOT
+            // rescaled (PolyStrata's semantics).  Without this the row would hold a stale value from the reused
+            // pinned `out` buffer, which is the one failure mode this must not have.
+            if (d.tail_skip > 0) {
+                ++d.tail_picks;
+                if (d.tail_best[(size_t) e] > d.tail_skip) {
+                    std::memset(row, 0, (size_t) n_embd * sizeof(float));
+                    ++d.tail_dropped;
+                    // A dropped pick must not make the adaptive tier promote the expert into VRAM, where GPU
+                    // picks always run and the skip would stop paying: undo the count added above.
+                    if (d.record_usage && !d.usage.empty())
+                        d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] -= 1.0f;
+                    continue;
+                }
             }
             ++d.cache_refused;
             int16_t& jo = d.job_of[(size_t) e];
@@ -1136,7 +1177,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.ms_run += ms(c3, c4);
     for (int64_t i = 0; i < n_tok * k; ++i) {
         const int64_t e = ids[i];
-        if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;
+        if (e >= 0 && e < d.n_expert) {
+            d.job_of[(size_t) e] = -1;
+            if (!d.tail_best.empty()) d.tail_best[(size_t) e] = 0;
+        }
     }
     d.multi_misses += njobs;
     ++d.layers;

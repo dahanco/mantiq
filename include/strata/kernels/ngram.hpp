@@ -119,12 +119,14 @@ void q8_0_dequant_row(const uint8_t* row, float* out160);
 
 /// How the table's rows are read (plan v0.3 P2). `Direct` is the default: unbuffered 4 KiB reads from the SSD,
 /// so the table never occupies RAM or the OS file cache. `Mmap` is the earlier memory-mapped path, kept as the
-/// A/B arm; it returns the same bytes.
+/// A/B arm; it returns the same bytes. `Ram` keeps the mapping but warms the whole table into the OS file cache
+/// at load: its sixteen rows a token are random pages of an 11-27 GiB mapping, and on Windows every one is a page
+/// fault on the token path (measured 2.1-2.6 ms/token against ~0.1 ms when the pages are resident).
 ///
 /// NEVER KEEP THE SHARD MAPPED WHILE READING IT DIRECT: a live section on the same file serializes the unbuffered
 /// reads (311 -> 1,575 us per token). Direct mode drops its own mapping
 /// after the header parse; nothing else in the process may hold one.
-enum class PleIo { Direct, Mmap };
+enum class PleIo { Direct, Mmap, Ram };
 
 struct PleIoOptions {
     PleIo mode = PleIo::Direct;
@@ -185,7 +187,10 @@ public:
     /// One line of reader statistics (Direct mode), e.g. for --stats. Empty in Mmap mode.
     std::string io_report() const;
     PleIo mode() const;
-
+    /// `PleIo::Ram`: fault every page of the table into the OS file cache. Call it AFTER the expert arena has
+    /// loaded - a warm done at open is evicted by those 10 GiB. Prints the size and the time; false with `err`
+    /// when there is no mapping to warm.
+    bool warm(std::string& err);
 private:
     struct Impl;
     Impl* impl_ = nullptr;

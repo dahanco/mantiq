@@ -187,7 +187,126 @@ Within noise / slightly worse: Xolotl's +8% was on a dense 27B with 8-token DFla
 verify windows are 2–4 tokens and expert traffic dominates. Kept as an opt-in knob for other models.
 Harness: `C:\tmp3\b6_ab.ps1`; log `C:\tmp3\_b6_ab.log`.
 
-## Layer-major super-chunk prefill — audited, not ported
+## Route tail skip - `--tail-skip R`, `STRATA_TAIL_SKIP` (opt-in, default off)
+
+Ported from PolyStrata's route tail skip through RustingStrata (`--tail-skip`, `src/cpu_worker.rs`). An expert that is
+**outside VRAM** and whose best routed rank in the verify window is `R` or lower is neither read nor computed; its
+weight is dropped (the other weights are not rescaled). Resident (VRAM/PCIe) experts always run. `router_top10` emits
+the picks in descending router weight, so an entry's rank is its position in its token, and the decision is per
+expert: if any token of the window ranks it above `R`, the expert runs for every row.
+
+* `expert_pool_dispatch_multi` computes the per-expert best rank and leaves a dropped pick's `out` row zero, which
+  `moe_combine` adds as `weight * 0` (the one failure mode - a stale row from the reused pinned buffer - is why the
+  row is written, not skipped). The single-token dispatch does the same by router position.
+* A dropped pick is also removed from the adaptive tier's `usage` counters. Without that, the tier promotes the
+  dropped expert into VRAM, where GPU picks always run, and the skip stops paying: measured +9.7% with a static
+  placement but only +5-6% before the fix.
+* `R = 0` is off. `R = 8` drops nothing (checked: output identical to `R = 0`), so the threshold is the router width.
+* Interacts with the verify window: an expert needed by one token at rank < R runs for all tokens of the window,
+  which is also how RustingStrata defines it. Not applied to the prefill path, which streams experts to the GPU.
+
+### Measured A/B (128-expert REAP50 Q4_K_XL, RTX 3070, `build-q4lite`, profile + adaptive tier at defaults)
+
+200-token README prompt, 32 new tokens, greedy, three runs per arm. Decode tok/s (mean):
+
+| Arm | Dropped CPU picks | Decode | Change | Output |
+|---|---:|---:|---:|---|
+| `--tail-skip 0` | - | 49.79 | - | baseline |
+| `--tail-skip 7` | 14.8% | 51.59 | +3.6% | identical 32/32 |
+| `--tail-skip 6` | 25.0% | 53.64 | +7.7% | identical 32/32 |
+| `--tail-skip 5` | 44.0% | 56.16 | +12.8% | identical 32/32 |
+| `--tail-skip 4` | 57.4% | 57.64 | +15.8% | identical 32/32 |
+
+Static placement (`--adapt-every 0`), same prompt, two runs per arm: `0` 46.32, `6` 50.81 (+9.7%), `4` 57.02 (+23.1%).
+
+Quality is **prompt-dependent**: a second 180-token technical prompt with 64 new tokens diverged at token 3-4 even at
+`--tail-skip 6` (near-ties; the rest of the reply follows). The skip is therefore opt-in and off by default.
+`--tail-skip 7` is the conservative setting (drops at most the last of 8 picks); `6` drops the last two.
+
+
+## PLE table in RAM - `--ple-io ram` (opt-in, default `direct`)
+
+RustingStrata keeps Qwen4's 14.3 GiB n-gram table in RAM ("the second shard holds the n-gram table, which stays
+in RAM", docs/MODELS.md). Mantiq's PLE gather reads sixteen random rows a token from an 11-27 GiB mapping, and on
+Windows each row is a page fault: **2.1-2.6 ms a token**, which was 78% of a 4K prefill. `--ple-io ram` keeps the
+mapping and, after the expert arena has loaded, faults every page once (`PleTable::warm`); the mapping's pages are
+the file cache, so the resident cost is the table once, not a copy. The prefetch pass is issued in 64 MiB ranges,
+then a touch per 4 KiB page waits for them.
+
+* The warm runs in `generate.cpp` right after `session is up`, not in `PleTable::open`: warming at open was measured
+  useless because the 10 GiB expert arena that loads next evicted every page.
+* `warm` checks free RAM first and keeps the mapping when the table would not fit beside the arena (table + 2 GiB);
+  `PleIo::Ram` then degrades to `Mmap`, which keeps its per-token prefetch. So the flag is safe on a 16 GB box.
+* The cost is ~5.5 s of load time for 10.7 GiB on this NVMe.
+
+### Measured A/B (128-expert REAP50 Q4_K_XL, RTX 3070, `build-q4lite`, profile + adaptive tier)
+
+Greedy, one run an arm; the `output :` line was **identical** in every pair.
+
+| Prompt | Prefill `mmap` | Prefill `ram` | PLE time `mmap` | PLE time `ram` | Decode `mmap` | Decode `ram` |
+|---|---:|---:|---:|---:|---:|---:|
+| 200 tokens | 166.8 tok/s | **194.6** | 575 ms | **14 ms** | 53.0 | 56.0 |
+| 3999 tokens | 325.6 tok/s | **1361.8** | 9344 ms | **10.5** | 50.6 | 51.6 |
+| 7999 tokens | 352.1 tok/s | **1674.8** | 17444 ms | **10.9** | 41.2 | 43.2 |
+
+Warm: 10.7 GiB in 5.5-5.6 s with the prefetch pass (9.4-10.2 s when the pages were faulted one at a time).
+
+## Chunked prompt reads in `--serve` (native qwen4) - `MNTQ_SERVE_PREFILL`
+
+The serve path for a native pack reads a prompt through **teacher-forced verify windows** (`read_turn`), not the
+chunked `Prefill` the command line uses: a 4K prompt measured **38.5 s** (98 tok/s). The chunked path on the same
+file measures **1362 tok/s**. The new branch in `read_turn` runs the generic `Prefill` for a prompt segment above
+512 tokens, borrowing the expert cache's tail exactly as qwen35moe's module does and refilling it after; the verify
+windows stay for short segments (their first-call setup is ~1.4 s) and as the fallback when the module cannot be
+set up. It is **opt-in** (`MNTQ_SERVE_PREFILL=1`): the verify windows are the proven path and the default. When
+enabled, it is used only for the first long fresh prompt of the process (below).
+
+* The chunked branch runs for **every read** - a fresh conversation and a delta (a `checkpoint restore` at `p > 0`
+  plus new tokens) - as one run for that read (`q4_whole_prompt`). The module is rebuilt for each read (`q4pf`
+  reset when `!read_fresh`), so it never sits over slots a refill gave back to the experts. History, each case a
+  test that still applies:
+  - a chunked read at `p > 0` after a restore decoded to `N N N N ...` with the old segmented read (the first fix
+    pinned the branch to `p == 0`). One run plus a rebuilt module fixed it: a 4029-token delta after a restore at
+    `pp=6669` read in 2.9 s (1382 tok/s) and answered correctly;
+  - a *second* fresh conversation after a `RESET` decoded to CJK/N garbage with the old segmented read, flakily.
+    One run per read and `q4pf.reset()` on every `ctx_reset` removed that. Verified with two different fresh
+    6670-token prompts on one process: 970 and 1312 tok/s, both correct;
+  - a segment **shorter than the module's chunk** (the old request was cut at `<|im_start|>` turns and 2048-token
+    seams, so a turn could leave 513..1023 tokens before the next seam) decoded to `N N N` when it was the *first*
+    chunk of a run. A shorter chunk reads the MoE's padding rows past its picks; after the refill that gives the
+    borrowed slots back those rows hold expert blobs, and those bytes are NaN as floats. `0 * NaN` poisons every
+    row the mask was meant to drop. Found with the real OpenCode request (6670 tokens: a 3239-token tools turn,
+    then the system turn): the 857-token segment after the turn was the first short chunk, and `STRATA_DBG_NAN=1`
+    showed `GU 0`, `H 0`, `Dm 114688`, `bo 114688` non-finite for that chunk, then 8192/8192 in the prompt-end
+    residual. The same request with `--prefill 512` (every chunked run starts with a full 512) answers and reports
+    no non-finite values at all.
+    The fix is `q4_whole_prompt`: the chunked path reads the **whole prompt in one run** (the cut points exist for
+    the checkpoint chain, which the chunked path then skips), so the module is borrowed once and refilled once,
+    and never reused after the refill overwrote its buffers. `q4_fits` in `read_turn` stays as a second guard for
+    any short segment that reaches the path. Measured on the 6670-token OpenCode prompt, one run each: 8.7 s (all
+    chunks, the broken run), 32.5 s with the windows fallback, 8.6 s at a 1024 chunk (775 tok/s), 7.2 s at 1536
+    (926), 6.5 s at 1792 (1025), 6.7 s at 1920 (989). A 2048 chunk needs the deep ring to fit the borrow
+    (`STRATA_PREFILL_RING=96`, the model config writes it): 5.6 s end to end (1199 tok/s, 1570 in the chunk read)
+    with the decode tier intact (786 slots, 57 tok/s). 2048 is also `STREAM_ALL_MIN`, so that chunk runs every
+    layer's experts through the deep ring instead of the 8-slot staging one. When a start has less VRAM than the
+    run that measured this, the read retries in 256-token steps (a 720-slot cache gives 1792: 5.1-6.9 s,
+    970-1312 tok/s in two runs) before it gives up on the chunk path - the windows cost 149 tok/s.
+* The chunk is `min(--prefill, 1024)` under `--prefill auto`: 2048-token chunks borrowed more of the cache and
+  measured slower with the decode tier squeezed.
+* `--prompt-cache-ram 2048` is written by the add-model flow: the 8 GiB default leaves the PLE table's warm with
+  ~12.2 GiB free against 10.7 GiB + headroom, and the guard then keeps the mapping (PLE back to 2.4 ms/token).
+* The first generated token matches the command line's batched read at 8K (2933).
+
+Measured on the REAP50 Q4_K_XL, `build-q4lite`, `--serve` GEN line, `--ple-io ram`, one run an arm:
+
+| Prompt | Verify windows (old) | Chunked serve (new) | Gain |
+|---|---:|---:|---:|
+| 200 tokens | 1.39 s | 1.39 s (windows, by design) | - |
+| 4K | 38.5 s | **5.75 s** | 6.7x |
+| 8K | (not measured) | **10.16 s** | - |
+
+
+## Layer-major super-chunk prefill - audited, not ported
 
 Xolotl's layer-major prompt path (`prefill.cpp:5967-7141`) walks a super-chunk of S tokens layer by layer and runs
 each routed expert once for all S rows, with attention in sub-chunks. Mantiq's `qwen35moe_prefill.cu` already has

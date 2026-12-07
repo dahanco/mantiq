@@ -7839,6 +7839,31 @@ def gguf_has_mtp(src) -> bool:
     return int(meta.get(f"{arch}.nextn_predict_layers") or 0) > 0
 
 
+def gguf_has_tensor(src, needle: str) -> bool:
+    """Whether a GGUF file carries a tensor whose name contains `needle` (the header only; no tensor data is read)."""
+    if str(ROOT / "tools") not in sys.path:
+        sys.path.insert(0, str(ROOT / "tools"))
+    import gguf_reader as G
+    try:
+        return bool(G.GGUFFile(Path(src)).find(needle))
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def qwen4_ple_gguf(src: Path, files: list) -> Path | None:
+    """The GGUF that holds qwen4exp's per_layer_token_embd.weight when the model's own file does not.  The official
+    Qwen4 split keeps the table in its last shard; a REAP/pruned repack drops it entirely, so a *PLE*.gguf beside the
+    model is preferred and then any other .gguf beside it that carries the tensor.  None when none is found."""
+    if any(gguf_has_tensor(f, "per_layer_token_embd.weight") for f in files):
+        return files[-1]
+    cands = [p for p in sorted(src.parent.glob("*.gguf")) if p not in files]
+    named = [p for p in cands if "ple" in p.name.lower()]
+    for p in named + [p for p in cands if p not in named]:
+        if gguf_has_tensor(p, "per_layer_token_embd.weight"):
+            return p
+    return None
+
+
 QUANT_IN_NAME = re.compile(r"[iI]?[Qq]\d+(?:_[A-Za-z0-9]+)*")
 
 
@@ -8499,6 +8524,7 @@ def add_model_flow(a) -> Path | None:
     # q4_lite engine wants the 40-block trunk with those tensors split, and its PLE table is in the last shard.
     ggml_lane = is_ggml_engine(a.backend) or is_ggml_engine(built_backend())
     q4lite = (arch == "qwen4exp" and int(meta.get("qwen4exp.embedding_length") or 0) == 2048)
+    ple_gguf = qwen4_ple_gguf(src, files) if q4lite else None
     trunk = None
     if q4lite:
         stem = SHARD_RE.sub("", src.name)
@@ -8513,7 +8539,11 @@ def add_model_flow(a) -> Path | None:
             cmd = [sys.executable, str(ROOT / "tools" / "qwen4_split_gguf.py"), "--gguf", str(files[0]),
                    "--out", str(trunk)]
             if ggml_lane:
-                cmd += ["--with-ple", str(files[-1])]
+                if ple_gguf is None:
+                    fail(f"{src.name} has no per_layer_token_embd.weight, and no other GGUF beside it carries one",
+                         "download Qwen4-35B-A3B-PLE-Q4.gguf (or the model's official last shard) into the same "
+                         "folder and add the model again")
+                cmd += ["--with-ple", str(ple_gguf)]
             run(cmd, env=env_trunk)
         else:
             ok(f"trunk view: {trunk}")
@@ -8597,11 +8627,20 @@ def add_model_flow(a) -> Path | None:
             # Qwen4's MTP block (blk.40) uses nextn.hc_* and is not the Flash-Next fc_* layout the current drafter
             # builds: the engine runs without --mtp (lookup drafting only, as upstream does for this model).
             mtp = False
+            if ple_gguf is None:
+                fail(f"{src.name} has no per_layer_token_embd.weight, and no other GGUF beside it carries one",
+                     "download Qwen4-35B-A3B-PLE-Q4.gguf (or the model's official last shard) into the same folder "
+                     "and add the model again")
             args = ["--pack", str(pack), "--native", str(trunk),
                     "--native-dense-gguf", str(trunk),
-                    "--ple-gguf", str(files[-1]), "--ple-io", "mmap",
+                    # ram: warm the n-gram table into RAM after the expert arena loads. Its 16 random rows a token
+                    # otherwise fault (2.4 ms/token): 4K prefill measured 325 -> 1362 tok/s, 8K 352 -> 1675. The
+                    # engine keeps the mapping when the table would not fit beside the arena.
+                    "--ple-gguf", str(ple_gguf), "--ple-io", "ram",
                     "--max-context", str(ctx),
                     "--spec", "2", "--prompt-window", "16", "--suffix-draft", "4", "--mtp-max-t", "1",
+                    # a 2 GiB conversation cache: the 8 GiB default fights the PLE table's 10.7 GiB for RAM
+                    "--prompt-cache-ram", "2048",
                     "--expert-cache", "auto", "--prefill", "auto", "--stop-eos", "--adapt-every", "16"]
         else:
             mtp = gguf_has_mtp(mtp_shard(files))

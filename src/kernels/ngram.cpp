@@ -10,6 +10,9 @@
 #include <cstring>
 #include <vector>
 #include <stdexcept>
+#include <algorithm>
+#include <chrono>
+#include <fstream>
 
 #if defined(_WIN32)
 // `PrefetchVirtualMemory` (memoryapi.h, Windows 8+) is the whole point of the change in `gather` below.
@@ -212,6 +215,11 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         close();
         return false;
     }
+    if (io.mode == PleIo::Ram) {
+        // The pages are warmed AFTER the expert arena is loaded (generate.cpp calls `warm` once the session is
+        // up): warming here would be evicted by the 10 GiB arena that loads next, which is exactly what the
+        // first attempt measured.  Mode Ram also skips the per-token prefetch in `issue`.
+    }
     if (io.mode == PleIo::Direct) {
         // The parse above is the validated source of the offset; the mapping itself is not kept, so no page of
         // the table can enter this process's working set or the file cache through it.
@@ -243,6 +251,55 @@ void PleTable::close() {
 
 bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
 PleIo PleTable::mode() const { return impl_->mode; }
+bool PleTable::warm(std::string& err) {
+    if (impl_->data == nullptr) {
+        err = "the PLE table has no mapping to warm";
+        return false;
+    }
+    // One read a page: the fault brings the whole 4 KiB page in, and the mapping's pages are the file cache, so
+    // the resident cost is the table once (a copy doubled it and made cublasCreate fail on this 32 GB box).
+    const uint64_t need = impl_->n_rows * (uint64_t) impl_->row_bytes;
+#if defined(_WIN32)
+    // Do not warm a table that will not fit beside the expert arena: the process would page the arena's own hot
+    // rows and lose more than the gather costs. The 1 GiB is the OS/process working room (2 GiB refused the warm
+    // on a 32 GB box whose serve mode had 12.2 GiB free against a 10.7 GiB table).
+    {
+        MEMORYSTATUSEX st{};
+        st.dwLength = sizeof st;
+        const uint64_t avail = GlobalMemoryStatusEx(&st) ? (uint64_t) st.ullAvailPhys : 0;
+        if (avail != 0 && avail < need + (1ull << 30)) {
+            impl_->mode = PleIo::Mmap;   // keep the mapping's per-token prefetch
+            char buf[192];
+            std::snprintf(buf, sizeof buf,
+                          "only %.1f GiB free, the table needs %.1f GiB + 1 GiB; keeping the mapping",
+                          (double) avail / (1024.0 * 1024.0 * 1024.0), (double) need / (1024.0 * 1024.0 * 1024.0));
+            err = buf;
+            return false;
+        }
+    }
+#endif
+    const auto t0 = std::chrono::steady_clock::now();
+#if defined(_WIN32)
+    // One prefetch a 64 MiB chunk before the touch loop: the 4 KiB faults of a serial scan measured ~1.1 GB/s,
+    // and this lets the reads overlap (hint only; a range it does not fetch is faulted by the touch below).
+    {
+        constexpr uint64_t kChunk = 64ull << 20;
+        std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+        ranges.reserve((size_t) (need / kChunk) + 1);
+        for (uint64_t off = 0; off < need; off += kChunk)
+            ranges.push_back({(PVOID) (impl_->data + off), (SIZE_T) std::min<uint64_t>(kChunk, need - off)});
+        if (!ranges.empty()) (void) PrefetchVirtualMemory(GetCurrentProcess(), ranges.size(), ranges.data(), 0);
+    }
+#endif
+    volatile uint8_t sink = 0;
+    for (uint64_t off = 0; off < need; off += 4096) sink = (uint8_t) (sink ^ impl_->data[off]);
+    (void) sink;
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "mntq generate: PLE table: %.1f GiB warmed into the file cache (%.1f s)\n",
+                 (double) need / (1024.0 * 1024.0 * 1024.0), secs);
+    err.clear();
+    return true;
+}
 uint64_t PleTable::rows() const { return impl_->n_rows; }
 uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
 
@@ -276,7 +333,7 @@ bool PleTable::issue(const uint32_t* rows16) {
         return true;
     }
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->mode == PleIo::Mmap && impl_->data != nullptr && g_ple_prefetch) {
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -389,7 +446,7 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // and cannot change the answer - a range it does not fetch is simply faulted in by the read that follows -
     // so the only risk is that it does nothing.
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->mode == PleIo::Mmap && impl_->data != nullptr && g_ple_prefetch) {
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {

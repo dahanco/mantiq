@@ -1,4 +1,4 @@
-// src/program/generate.cpp - P2.S6: `strata generate`.
+﻿// src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
 // component; this is the thing that composes them into a token:
@@ -334,6 +334,10 @@ struct Options {
     /// A promoted miss must beat its victim's decayed route count by this much.  Lowering it makes the tier
     /// more aggressive; 1.5f is the shipped value.
     float adapt_gain = 1.5f;
+    /// `--tail-skip R` (0 = off): decode only.  A CPU expert whose best routed rank in a verify window is R or
+    /// lower is not read or computed, and its router weight is dropped (the others are not rescaled).  Resident
+    /// experts always run.  PolyStrata's route tail skip, as in RustingStrata (`--tail-skip`).
+    int tail_skip = 0;
     /// Keep a pinned RAM mirror of the VRAM-resident experts too.  Without it an adaptive swap has no victim:
     /// the RAM tier only holds the experts VRAM does not, so evicting a resident expert would send its next
     /// route back to the model file.  Off by default: it costs about the VRAM tier's size in extra RAM.
@@ -463,8 +467,9 @@ void usage() {
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
                  "  --ple-gguf PATH      required PLE table (original second GGUF shard)\n"
                  "  --no-ple             explicit diagnostic ablation of the PLE layer\n"
-                 "  --ple-io direct|mmap  n-gram table reads (plan v0.3 P2). direct (default): unbuffered SSD\n"
-                 "                       reads, the table never enters RAM or the file cache; mmap: A/B arm\n"
+                 "  --ple-io direct|mmap|ram  n-gram table reads (plan v0.3 P2). direct (default): unbuffered\n"
+                 "                       SSD reads; mmap: the A/B mapping; ram: warm the table into the OS\n"
+                 "                       file cache at load (16 random pages a token otherwise fault)\n"
                  "  --ple-row-cache N    bounded cache of fetched rows, 90 B each (default 1048576; 0 = off)\n"
                  "  --ple-inflight N     outstanding SSD reads (default 64)\n"
                  "  --ple-delay-us U     fault injection: each row read completes no earlier than U us\n"
@@ -596,6 +601,10 @@ void usage() {
                   "                       can evict them without an SSD read.  Costs about the VRAM tier's size in\n"
                   "                       extra RAM; off by default.\n"
                   "  --adapt-gain F       a routed miss must beat its victim's decayed count by F (default 1.5).\n"
+                 "  --tail-skip R        decode only: a CPU expert whose best routed rank in a window is R or\n"
+                 "                       lower is neither read nor computed, and its weight is dropped (the rest\n"
+                 "                       are not rescaled).  Resident experts always run.  0 = off (default);\n"
+                 "                       R=7 drops at most the last of 8 picks, R=6 the last two.\n"
                   "  --no-host-worker     R2.2: the A/B arm.  By default the HOST THREAD joins the drain, so the\n"
                  "                       pool is six threads on six cores instead of five plus an idle core;\n"
                  "                       this flag restores the five-worker form for comparison on `pool phases`.\n"
@@ -4766,6 +4775,7 @@ int main(int argc, char** argv) {
         else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
         else if (a == "--adapt-every") o.adapt_every = std::atoi(next("--adapt-every"));
         else if (a == "--adapt-gain") o.adapt_gain = (float) std::atof(next("--adapt-gain"));
+        else if (a == "--tail-skip") o.tail_skip = std::max(0, std::atoi(next("--tail-skip")));
         else if (a == "--spec-min-p") {
             o.spec_min_p = std::atof(next("--spec-min-p"));
             o.spec_min_p_set = true;
@@ -4870,8 +4880,11 @@ int main(int argc, char** argv) {
         }
         }
     }
-    // ---- the ARCHITECTURE, read before anything qwen4exp-shaped.
-    //
+    // --tail-skip: the flag, or STRATA_TAIL_SKIP so an A/B can switch it without editing the config.
+    if (o.tail_skip <= 0) {
+        if (const char* ts = std::getenv("STRATA_TAIL_SKIP")) o.tail_skip = std::max(0, std::atoi(ts));
+    }
+    // ---- the ARCHITECTURE, read before anything qwen4exp-shaped.    //
     // Two checks below this point assume the model is qwen4exp BEFORE either looks at it: `--native` is
     // required to pair with `--ple-gguf` (PLE is a qwen4exp key), and `cpu_require_expert_support` demands
     // AVX-512 for the canonical Q2_0 CPU expert kernel.  A qwen35moe file has neither a PLE key nor an
@@ -5062,7 +5075,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    if ((o.ple_io != "direct" && o.ple_io != "mmap") || o.ple_row_cache < 0 || o.ple_inflight < 1 ||
+    if ((o.ple_io != "direct" && o.ple_io != "mmap" && o.ple_io != "ram") || o.ple_row_cache < 0 || o.ple_inflight < 1 ||
         o.ple_inflight > 1024 || !(o.ple_delay_us >= 0)) {
         std::fprintf(stderr, "mntq generate: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
         return 2;
@@ -5553,7 +5566,8 @@ int main(int argc, char** argv) {
     float* ple_scratch = nullptr;
     if (!o.ple_gguf.empty()) {
         strata::kernels::PleIoOptions pio;
-        pio.mode = o.ple_io == "mmap" ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
+        pio.mode = o.ple_io == "ram" ? strata::kernels::PleIo::Ram
+             : o.ple_io == "mmap" ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
         pio.max_inflight = (uint32_t) o.ple_inflight;
         pio.cache_rows = (uint64_t) o.ple_row_cache;
         pio.io_thread = !o.ple_sync_submit;
@@ -6722,6 +6736,13 @@ int main(int argc, char** argv) {
 
     mem_mark("the expert cache and the graphs");
     std::fprintf(stderr, "mntq generate: session is up (engine %s)\n", STRATA_VERSION);
+    // --ple-io ram: warm the table's pages NOW, after the expert arena took its 10 GiB. Warming at open was
+    // measured useless: the arena's own load evicted the pages before the first token.
+    if (o.ple_io == "ram" && ss.ple.table && ss.ple.table->is_open()) {
+        std::string werr;
+        if (!ss.ple.table->warm(werr))
+            std::fprintf(stderr, "mntq generate: PLE table warm: %s\n", werr.c_str());
+    }
     auto run_head = [&](void* stream) -> bool {
         if (!native_head.loaded())
             return strata::core::lm_head(wt, g, ss.block, d_logits, stream, err);
@@ -7583,6 +7604,7 @@ int main(int argc, char** argv) {
         }
         drive.d.plan = ver.plan_sink();
         drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
+        drive.d.tail_skip = o.tail_skip;
         if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         cudaStream_t adapt_stream = nullptr;
         if (cudaStreamCreateWithFlags(&adapt_stream, cudaStreamNonBlocking) != cudaSuccess) {
@@ -9308,6 +9330,11 @@ int main(int argc, char** argv) {
         // then, and null again if it cannot be set up - the windows stay the fallback.
         std::unique_ptr<strata::prefill::Qwen35MoePrefill> qpf;
         bool qpf_borrowed = false;   // its arena is a borrowed region of the expert cache (never cudaFree'd)
+        /// qwen4exp (and any other native pack that is not qwen35moe): the generic chunked Prefill the generate
+        /// path uses.  The verify windows read a 4K prompt at ~100 tok/s; the chunked path measured 1362 tok/s on
+        /// the same file.  Built on the first prompt, null when it cannot be set up (the windows stay the fallback).
+        std::unique_ptr<strata::prefill::Prefill> q4pf;
+        bool q4pf_borrowed = false;
         strata::core::VerifyHits vh;
         vh.d_res = thits.d_res;
         vh.cache_base = thits.cache_base;
@@ -9335,6 +9362,7 @@ int main(int argc, char** argv) {
         drive.d.pcie_num = (int) (o.pcie_frac * 256.0 + 0.5);
         if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;
         if (drive.d.pcie_num > 256) drive.d.pcie_num = 256;
+        drive.d.tail_skip = o.tail_skip;
         const int64_t pcie0 = drive.d.pcie_experts;
         if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         int64_t swaps_total = 0;
@@ -9427,6 +9455,14 @@ int main(int argc, char** argv) {
         };
         int64_t p = spec_pos;
         int32_t x = (int32_t) tok;
+        /// This request reads its prompt from position 0: the chunked serve prompt path is safe for it (it builds
+        /// the state from zero).  A resumed turn restores a checkpoint/live state and its delta stays on the verify
+        /// windows - a chunked read at p > 0 after a restore produced `N N N`, found by a two-turn test.
+        bool read_fresh = false;
+        /// This request may use the chunked path.  Set at the request start from `read_fresh`: every fresh
+        /// conversation may, because the whole prompt is read in one run and `ctx_reset` rebuilds the module, so
+        /// nothing of the clobbered borrowed arena is reused across conversations.
+        bool chunk_ok = false;
         // --dump-logits (issue #658): the rows of the positions a window keeps, in order.  A native pack's prompt
         // positions the batched path left (--prefill-until) are read here first, through teacher-forced windows
         // (every token committed, the draft layer given their residuals as the batched chunks give it), so their rows
@@ -9707,6 +9743,11 @@ int main(int argc, char** argv) {
         if (rounds > 0 && !drive.d.usage.empty())
             std::printf("%-24s %lld experts swapped into the VRAM tier (every %d rounds, %.3f ms/round)\n", "adaptive tier",
                         (long long) swaps_total, o.adapt_every, ms_adapt / rounds);
+        if (rounds > 0 && drive.d.tail_picks > 0)
+            std::printf("%-24s %lld of %lld CPU expert picks dropped (%.1f%%, rank >= %d)\n", "tail skip",
+                        (long long) drive.d.tail_dropped, (long long) drive.d.tail_picks,
+                        drive.d.tail_picks ? 100.0 * (double) drive.d.tail_dropped / (double) drive.d.tail_picks : 0.0,
+                        drive.d.tail_skip);
         if (rounds > 0 && drive.d.pcie_num > 0)
             std::printf("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",
                         "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),
@@ -9852,6 +9893,10 @@ int main(int argc, char** argv) {
                 // and wait for the zeroing itself: the next window runs on another stream again.
                 if (!synced("after the reset")) return false;
                 ver.reset();
+                // The chunked serve prompt path's module holds device state from the sequence that just ended; a
+                // new conversation must build it again (a reused module decoded the next prompt to CJK garbage).
+                q4pf.reset();
+                q4pf_borrowed = false;
                 hist.clear();
                 checks.clear();   // every snapshot belongs to the sequence that no longer exists
                 p = 0;
@@ -10133,6 +10178,149 @@ int main(int argc, char** argv) {
                         e.clear();
                     }
                     refill_lent();   // the module could not be set up: give the slots back before the windows
+                }
+                // ---- qwen4exp: the generic chunked Prefill, the same read the command line uses (the verify
+                // windows cost ~10 ms a token at 4K; the chunked path measured 0.7 ms).  Above 512 tokens: a
+                // short segment is faster through the windows (the chunk path's first-call setup is ~1.4 s).
+                // MNTQ_SERVE_PREFILL=0 restores the windows.  It borrows the cache tail like qwen35moe's module.
+                static const bool q4_prefill_on = [] {
+                    const char* v = std::getenv("MNTQ_SERVE_PREFILL");
+                    return v != nullptr && std::atoi(v) != 0;   // opt-in: the windows are the proven path
+                }();
+                // A module carved for a longer chunk must not read a shorter segment: the MoE's padding rows past
+                // this chunk's picks then hold whatever the borrowed slots held when the module was built - pristine
+                // at the first prompt, expert blobs after a refill, and those bytes are NaN as floats.  0 * NaN
+                // poisons the block: the serve `N N N`.  Every chunked read therefore starts with a full chunk; a
+                // segment shorter than the module's chunk stays on the verify windows.
+                // A module left from an earlier read sat over slots the refill gave back to the experts, so its
+                // buffers are gone.  Rebuild it for every read; the carve then matches THIS read's size (a delta
+                // can be shorter than the prompt before it).
+                if (q4pf != nullptr && !read_fresh) { q4pf.reset(); q4pf_borrowed = false; }
+                const bool q4_fits = q4pf == nullptr || (int64_t) t.size() - 1 >= q4pf->chunk();
+                if (!qm_prompt && q4_prefill_on && chunk_ok && q4_fits && o.prefill_chunk > 0 &&
+                    (int64_t) t.size() > 512) {
+                    int64_t chunk = std::max<int64_t>(
+                        256, std::min<int64_t>(o.prefill_auto ? 1024 : o.prefill_chunk, (int64_t) t.size() - 1));
+                    int64_t qk = 0;
+                    int32_t qfirst = -1;
+                    const bool can_borrow = !o.no_prefill_borrow && o.expert_cache > 0 && xcache.valid() &&
+                                            !host_res.empty() && d_res != nullptr;
+                    // The borrow must leave 256 slots and 15% of the cache's bytes.  A chunk that does not fit is no
+                    // reason to hand the prompt to the verify windows: try half of it (2048 misses the 96-slot ring
+                    // and 1024 drops to the 8-slot one, which needs far less).  Without a borrow the chunk is as asked.
+                    while (can_borrow) {
+                        const uint64_t need = strata::prefill::Prefill::bytes_needed(g, ss, chunk);
+                        const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
+                        qk = (int64_t) ((need + (uint64_t) blob - 1) / (uint64_t) blob);
+                        if (xcache.slot_offsets() != nullptr) {
+                            qk = 0;
+                            while (qk < xcache.slots() &&
+                                   (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[xcache.slots() - qk]) <
+                                       need)
+                                ++qk;
+                        }
+                        qfirst = -1;
+                        if (qk > 0) {
+                            const uint64_t tail =
+                                xcache.slot_offsets() != nullptr
+                                    ? (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[xcache.slots() - qk])
+                                    : (uint64_t) qk * (uint64_t) blob;
+                            if ((int64_t) (xcache.slots() - qk) < 256 || tail * 100 > 85 * (uint64_t) xcache.bytes())
+                                qk = 0;
+                            else
+                                qfirst = (int32_t) (xcache.slots() - qk);
+                        }
+                        if (qk > 0 || chunk <= 512) break;
+                        chunk = std::max<int64_t>(512, chunk - 256);
+                    }
+                    std::vector<std::pair<int32_t, int32_t>> qlent;
+                    if (qk > 0) {
+                        for (size_t i = 0; i < host_res.size(); ++i)
+                            if (host_res[i] >= qfirst) {
+                                qlent.emplace_back((int32_t) i, host_res[i]);
+                                host_res[i] = strata::core::kNotResident;
+                            }
+                        cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                    }
+                    auto refill_q4 = [&] {
+                        if (qlent.empty()) return;
+                        cudaStreamSynchronize((cudaStream_t) main_cs);
+                        std::string re;
+                        for (const auto& [i, slot] : qlent) {
+                            const int64_t l = i / g.n_expert, ex = i % g.n_expert;
+                            const uint8_t* b = srcp != nullptr ? srcp->blob(l, ex) : nullptr;
+                            const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l);
+                            if (b != nullptr && xcache.fill_slot_blocking(slot, b, re, nb))
+                                host_res[(size_t) i] = slot;
+                            else
+                                std::fprintf(stderr, "mntq repl: refilling a lent cache slot failed: %s\n", re.c_str());
+                        }
+                        cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                        std::fprintf(stderr, "mntq repl: prompt path refilled %zu lent cache slots\n", qlent.size());
+                        qlent.clear();
+                    };
+                    if (!q4pf && (qk > 0 || !can_borrow)) {
+                        auto m = std::make_unique<strata::prefill::Prefill>();
+                        std::string ie;
+                        const uint64_t bbytes =
+                            qk <= 0 ? 0
+                                    : xcache.slot_offsets() != nullptr
+                                          ? (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[qfirst])
+                                          : (uint64_t) qk * (uint64_t) strata::kernels::cpu::expert_layout().max_blob;
+                        if (m->init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
+                                    host_res.empty() ? nullptr : host_res.data(), chunk, main_cs, ie,
+                                    qk > 0 ? xcache.device_slot(qfirst) : nullptr, bbytes)) {
+                            std::fprintf(stderr, "mntq repl: qwen4 prompt path: %lld-token chunks%s\n",
+                                         (long long) m->chunk(),
+                                         qk > 0 ? " (borrowed from the expert cache)" : " (own buffers)");
+                            q4pf = std::move(m);
+                            q4pf_borrowed = qk > 0;
+                        } else {
+                            std::fprintf(stderr, "mntq repl: %s; reading prompts through verify windows\n", ie.c_str());
+                        }
+                    }
+                    const bool q4_run = q4pf && (qk > 0 || !q4pf_borrowed);
+                    if (q4_run) {
+                        const int64_t base0 = p;
+                        q4pf->on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& ee) -> bool {
+                            strata::core::progress_beat();
+                            if (!dump_prompt_rows(R_rows, T, p0, ee)) return false;
+                            if (o.serve) {
+                                const int64_t done = std::min(pp_total, p0 + T + 1);
+                                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
+                                std::printf("PP %lld %lld %.0f %.1f %lld\n", (long long) done,
+                                            (long long) pp_total, ms,
+                                            ms > 0.0 ? 1000.0 * (double) (done - pp_from) / ms : 0.0,
+                                            (long long) pp_from);
+                                strata::core::progress_at("reading the prompt (native qwen), done up to token", done);
+                                std::fflush(stdout);
+                            }
+                            return true;
+                        };
+                        q4pf->should_stop = [&] { return stop_req.load(); };
+                        const bool ran = q4pf->run(t.data(), (int64_t) t.size() - 1, base0, e);
+                        if (ran) {
+                            const strata::prefill::PrefillStats& qs = q4pf->stats();
+                            std::fprintf(stderr, "mntq repl: qwen4 chunk read %lld tokens in %.1f ms (%.1f tok/s), "
+                                                 "PLE %.1f ms, streamed %lld\n",
+                                         (long long) qs.tokens, qs.ms_total,
+                                         qs.ms_total > 0 ? 1000.0 * (double) qs.tokens / qs.ms_total : 0.0,
+                                         qs.ms_ple, (long long) qs.experts_streamed);
+                        }
+                        refill_q4();
+                        if (ran) {
+                            if (native_serve)
+                                for (size_t q = 0; q + 1 < t.size(); ++q) hist.push_back(t[q]);
+                            p = base0 + (int64_t) t.size() - 1;
+                            x = (int32_t) t.back();
+                            return true;
+                        }
+                        if (stop_req.load()) { e = "cancelled"; return false; }
+                        std::fprintf(stderr, "mntq repl: the chunk prompt read failed (%s); reading the prompt "
+                                             "through verify windows\n", e.c_str());
+                        e.clear();
+                    }
+                    refill_q4();
                 }
                 // The prompt read's window: `--prompt-window` when set, the decode window (`o.spec`) otherwise.
                 // The verifier was `init`ed with `max(o.spec, o.prompt_window)`, so a `--prompt-window`-sized
@@ -10787,6 +10975,20 @@ int main(int argc, char** argv) {
                     cut_at.erase(std::unique(cut_at.begin(), cut_at.end()), cut_at.end());
                 }
                 bool read_ok = true;
+                read_fresh = (p == 0);   // (a fresh conversation builds its state from zero)
+                // Every read may use the chunked path, a delta included: q4_whole_prompt keeps each read to one run
+                // and the module is rebuilt for it, so a delta continues the restored state instead of a rebuilt one.
+                chunk_ok = true;
+                // The chunked read runs the WHOLE prompt in one call: the module borrows the cache tail, and each
+                // refill after a segment writes expert blobs over the module's own buffers - a later, shorter chunk
+                // then read NaN padding rows (`N N N`).  One run means one borrow and one refill, no reuse after it,
+                // and no slow verify windows for the prompt.  The checkpoint chain keeps the generation snapshot.
+                static const bool q4_whole_prompt = [] {
+                    const char* v = std::getenv("MNTQ_SERVE_PREFILL");
+                    return v != nullptr && std::atoi(v) != 0;
+                }();
+                if (q4_whole_prompt && chunk_ok && o.prefill_chunk > 0 && (int64_t) turn.size() > 512)
+                    cut_at.clear();
                 if (cut_at.empty()) {
                     if (!turn.empty() && !read_turn(turn, e)) read_ok = false;
                 } else {
@@ -10841,6 +11043,7 @@ int main(int argc, char** argv) {
                 const double turn_cpu0 = drive.cpu_ms;
                 const int64_t turn_miss0 = drive.d.multi_misses, turn_hit0 = drive.d.cache_hits,
                               turn_pcie0 = drive.d.pcie_experts;
+                const int64_t turn_tail0 = drive.d.tail_dropped, turn_picks0 = drive.d.tail_picks;
                 while (n_out < cap) {
                     if (stop_req.load()) { finish = "cancel"; break; }   // the server's Esc (or a client that went away)
                     const Clock::time_point t0 = Clock::now();
@@ -10955,6 +11158,10 @@ int main(int argc, char** argv) {
                 if (use_mtp)
                     std::printf("MTP %lld %lld %lld %.3f\n", (long long) turn_rounds, (long long) turn_accepted,
                                 (long long) turn_drafted, mtp.ms_draft - mtp_ms0);
+                if (drive.d.tail_picks > turn_picks0)
+                    std::fprintf(stderr, "mntq repl: tail skip dropped %lld of %lld CPU expert picks this turn (rank >= %d)\n",
+                                 (long long) (drive.d.tail_dropped - turn_tail0),
+                                 (long long) (drive.d.tail_picks - turn_picks0), drive.d.tail_skip);
                 if (native_serve)
                     // `--serve`'s own DONE, the one serve/server.py parses (`_parse_done` needs six fields; the
                     // seventh and eighth are the drafting report, the ninth what the resident state already held).

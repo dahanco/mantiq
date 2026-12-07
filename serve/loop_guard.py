@@ -54,7 +54,9 @@ P_MAX = 2048            # the longest: a loop of whole paragraphs or a plan writ
 SHORT_BELOW = 32        # blocks under this many tokens must repeat REPS_SHORT times, longer ones REPS_LONG times
 REPS_SHORT = 4
 REPS_LONG = 3
-MIN_SPAN = 96           # ... and the copies together cover this many tokens at least
+MIN_SPAN = 96           # ... and the copies together cover this many tokens at least (long blocks)
+MIN_SPAN_SHORT = 40     # an 8-token block needs only ~5 copies: catch it inside HOLD_MAX, before the repeats stream
+MIN_SPAN_SHORT_THINK = 48
 REPS_SHORT_THINK = 5    # in the thinking: more copies (a model re-drafting its plan is not looping)
 REPS_LONG_THINK = 4
 MIN_SPAN_THINK = 192
@@ -62,10 +64,11 @@ HOLD_MAX = 64           # the most the stream holds back (~1-3 s): a copied bloc
                         # loop's repeats are already on screen and only the ones not sent yet are dropped
 THINK_PENALTIES = 2     # loops in the thinking broken by the penalty before the guard closes the thinking
 STOP_AFTER = 4          # loops in all after which the answer ends (in the answer; the thinking is closed first)
-LOOP_PENALTY = 1.15     # the temporary repetition penalty after the first loop
-PENALTY_MIN_N = 128     # its window (penalty_last_n): 2 x the period, at least this
-PENALTY_EXTRA = 128     # it applies to the next 2 x period + this many tokens, then the request's own sampling again
+LOOP_PENALTY = 1.6      # the temporary repetition penalty after the first loop (1.15 let the Qwen4 agent re-enter)
+PENALTY_MIN_N = 256     # its window (penalty_last_n): 2 x the period, at least this
+PENALTY_EXTRA = 512     # it applies to the next 2 x period + this many tokens, then the request's own sampling again
 PENALTY_N_MAX = 4096    # (the engines count at most this many: server.PENALTY_WINDOW_MAX)
+DEGENERATE_ANSWER_RUN = 6  # the same answer token this many times in a row is a husk ("N N N ..."), held then stopped
 
 PENALTY, CLOSE_THINKING, STOP = "penalty", "close_thinking", "stop"
 
@@ -105,15 +108,18 @@ class LoopDetector:
     def __init__(self, p_min: int = P_MIN, p_max: int = P_MAX, min_span: int = MIN_SPAN,
                  reps_short: int = REPS_SHORT, reps_long: int = REPS_LONG, short_below: int = SHORT_BELOW,
                  reps_short_think: int = REPS_SHORT_THINK, reps_long_think: int = REPS_LONG_THINK,
-                 min_span_think: int = MIN_SPAN_THINK):
+                 min_span_think: int = MIN_SPAN_THINK, min_span_short: int = MIN_SPAN_SHORT,
+                 min_span_short_think: int = MIN_SPAN_SHORT_THINK):
         self.p_min, self.p_max = p_min, p_max
         self.need = [0] * (p_max + 1)           # the run a period needs in the answer ...
         self.need_think = [0] * (p_max + 1)     # ... and in the thinking (more copies)
         for p in range(p_min, p_max + 1):
-            reps = reps_short if p < short_below else reps_long
-            self.need[p] = max((reps - 1) * p, min_span - p)
-            reps = reps_short_think if p < short_below else reps_long_think
-            self.need_think[p] = max((reps - 1) * p, min_span_think - p)
+            short = p < short_below
+            reps = reps_short if short else reps_long
+            self.need[p] = max((reps - 1) * p, (min_span_short if short else min_span) - p)
+            reps = reps_short_think if short else reps_long_think
+            self.need_think[p] = max((reps - 1) * p,
+                                     (min_span_short_think if short else min_span_think) - p)
         self.reset()
 
     def reset(self, tokens=()) -> None:
@@ -173,18 +179,33 @@ class LoopGuard:
         self.events: list[Action] = []
         self.until = 0                          # the tokens written up to which the temporary penalty applies
         self.window = 0                         # ... and its penalty_last_n
+        self._ans_tok = None                     # the answer's current run of one token (a husk of "N N N ...")
+        self._ans_run = 0
 
     @property
     def hold(self) -> int:
         """The tail held back now: what could still be a loop's repeats, never more than HOLD_MAX tokens (a whole
         copied block held until it ends was a long silence, then a burst)."""
-        return min(self.det.hold, HOLD_MAX)
+        return max(min(self.det.hold, HOLD_MAX), min(self._ans_run, DEGENERATE_ANSWER_RUN))
 
     def push(self, t: int, written: int | None = None) -> Action | None:
+        was_think = self.in_think
         if self.in_think and t == self.think_end:
             self.in_think = False
+        if self.in_think or t == self.think_end:
+            self._ans_tok, self._ans_run = None, 0
+        elif t == self._ans_tok:
+            self._ans_run += 1
+        else:
+            self._ans_tok, self._ans_run = t, 1
         loop = self.det.push(t, self.in_think)
         if loop is None:
+            if not self.in_think and t != self.think_end and self._ans_run >= DEGENERATE_ANSWER_RUN:
+                act = Action(STOP, 1, float(self._ans_run), self._ans_run, "answer",
+                             written if written is not None else 0)
+                self.hits["answer"] += 1
+                self.events.append(act)
+                return act
             return None
         where = "thinking" if self.in_think else "answer"
         self.hits[where] += 1
@@ -201,6 +222,7 @@ class LoopGuard:
         penalty for the next 2 x period + PENALTY_EXTRA tokens."""
         if act.kind == CLOSE_THINKING:
             self.in_think = False
+        self._ans_tok, self._ans_run = None, 0
         self.det.reset(kept)
         if act.kind != STOP:
             self.window = penalty_window(act.period)
@@ -210,6 +232,7 @@ class LoopGuard:
         """The server closed the thinking itself (its budget, at a sentence's end: `kept` ends with think_end): check on
         from what is kept, with no penalty - nothing looped."""
         self.in_think = False
+        self._ans_tok, self._ans_run = None, 0
         self.det.reset(kept)
 
     def sampling(self, base: dict | None, written: int, left: int) -> tuple[dict | None, int]:
@@ -515,6 +538,57 @@ def _units(text, field: str) -> list[tuple[str, str]]:
 
 def _key(paragraph: str) -> str:
     return " ".join(paragraph.split())
+
+
+DEGENERATE_MIN_WORDS = 8       # a field at least this long whose words are almost all one word is a loop's husk
+DEGENERATE_WORD_RATIO = 0.8
+
+
+def _degenerate(text) -> bool:
+    """Whether a reasoning/text field is just one short token written again and again ("N N N ..."): its words are
+    almost all the same word.  Legitimate repetition (code, a table, a chant in prose) mixes its words."""
+    if not isinstance(text, str):
+        return False
+    words = text.split()
+    if len(words) < DEGENERATE_MIN_WORDS:
+        return False
+    _, n = Counter(words).most_common(1)[0]
+    return n / len(words) >= DEGENERATE_WORD_RATIO
+
+
+def _self_repeated(text) -> bool:
+    """Whether a reasoning field repeats one of its own sentences at least three times (a rumination loop: "Let me
+    read the file." again and again): the detector catches exact periodic token blocks, not a paraphrased loop."""
+    if not isinstance(text, str):
+        return False
+    counts = Counter(_key(p) for p, _ in _units(text, "reasoning_content") if len(_key(p)) >= 6)
+    return any(n >= 3 for n in counts.values())
+
+
+def scrub_degenerate(messages: list[dict]) -> tuple[list[dict], int]:
+    """The prompt without degenerate assistant husks: a reasoning or answer field that is one token repeated
+    ("N N N ..."), or a reasoning field that repeats one of its own sentences again and again, is cleared, and an
+    assistant turn left with nothing (and no calls) is dropped.  Such turns poison
+    the next prompt through the template's preserved reasoning: the model sees its own "N N N" and writes more.
+    Only the prompt changes (like collapse()); the client's conversation is untouched.  Returns (messages, fields
+    cleared)."""
+    out, cleared = [], 0
+    for m in messages:
+        if m.get("role") != "assistant":
+            out.append(m)
+            continue
+        m = dict(m)
+        bad = False
+        for f in ("reasoning_content", "content"):
+            if _degenerate(m.get(f)) or (f == "reasoning_content" and _self_repeated(m.get(f))):
+                m[f] = ""
+                cleared += 1
+                bad = True
+        if bad and not m.get("tool_calls") and not _text(m.get("content")).strip() \
+                and not str(m.get("reasoning_content") or "").strip():
+            continue
+        out.append(m)
+    return out, cleared
 
 
 def _round_keys(messages: list[dict], i: int) -> tuple[list[tuple], int]:

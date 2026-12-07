@@ -3487,7 +3487,7 @@ class Service:
             if blocked and len(noted) == len(messages) and messages and messages[-1].get("role") == "user" \
                     and loop_guard.go_on(messages[-1]):     # "continue": which calls stay blocked, said at once
                 noted = messages + [{"role": "user", "content": loop_guard.blocked_note(blocked)}]
-            messages = self._collapse(messages) + noted[len(messages):]
+            messages = self._scrub_degenerate(self._collapse(messages) + noted[len(messages):])
         given, force = kwargs, kwargs.get("_force_tool")
         kwargs = {k: v for k, v in kwargs.items() if k != "_force_tool"}
         if force is not None and tools:
@@ -3903,6 +3903,17 @@ class Service:
         with self.status_lock:
             self.loop_guard_counts["collapsed"] += 1
         return c.messages
+
+    def _scrub_degenerate(self, messages):
+        """A prompt without degenerate assistant husks (loop_guard.scrub_degenerate): reasoning or answer text that
+        is one token repeated - only that prompt changes, the client's conversation stays as it sent it."""
+        out, cleared = loop_guard.scrub_degenerate(messages)
+        if cleared:
+            print(f"[mntq] loop guard: left out of the prompt: {cleared} degenerate repeated-token field(s) "
+                  f"the model wrote before (e.g. \"N N N ...\")", flush=True)
+            with self.status_lock:
+                self.loop_guard_counts["collapsed"] += 1
+        return out
 
     def _kept_going(self, kept, text):
         print(f"[mntq] loop guard: the model would end its turn with nothing ({' '.join(text.split())[:80]!r}): "
