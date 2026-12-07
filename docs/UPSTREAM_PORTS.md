@@ -251,15 +251,45 @@ Greedy, one run an arm; the `output :` line was **identical** in every pair.
 
 Warm: 10.7 GiB in 5.5-5.6 s with the prefetch pass (9.4-10.2 s when the pages were faulted one at a time).
 
+## Prefill dispatch - RustingStrata's method everywhere
+
+Every prompt reader now dispatches the way RustingStrata's `GpuModel::prefill_with` does: below a short threshold
+the decode-shaped read (verify windows / token steps), at or above it the chunked batched prefill - and the chunked
+read primes the MTP drafter from each chunk's residuals (`draft_kv`, the E-9 hook), as both engines' windows and
+the command line already did.
+
+* **Native `--serve`, qwen4exp**: the chunked `Prefill` is the default read (was opt-in `MNTQ_SERVE_PREFILL=1`, see
+  the next section); `MNTQ_SERVE_PREFILL=0` restores the verify windows for every segment (the A/B arm). The
+  branch runs a segment of 256 read tokens or more (the module's chunk floor; `q4_fits` still keeps a shorter
+  segment off a module carved for a longer chunk), whole-prompt in one run. Its `on_chunk` now also primes the
+  MTP drafter (`draft_kv` with the `mtp.prefill` fallback, the command line's pattern) - before, this branch fed
+  the drafter nothing, unlike the windows it replaced.
+* **Native `--serve`, qwen35moe**: reads under 32 tokens go through the verify windows (RustingStrata's `--short`
+  is 32) instead of borrowing the cache tail and refilling it for a chat header; at or above, the chunked
+  `Qwen35MoePrefill` as before.
+* **Artifact `--serve`**: `--short-read` defaults to 32 (was 64), RustingStrata's `--short`; segments at or above
+  it take the batched path, below it the windows.
+* **DS4 (`mntq-ds4`)**: a prompt the chunked layout covers takes the chunked pass, always - no per-prompt timing
+  choice, so the same prompt rounds the same way in every run (RustingStrata's DeepSeek prefill chunks every
+  prompt). The learned timing pick is still there behind `DS4_PROMPT_PICK=auto` (and `=length[:N]`, `=windows`);
+  the load no longer times the paths unless `=auto` asks for it.
+* Unchanged, deliberately: the CLI's `--prefill-until` tail and `--prefill 0` read (the dump-logits rows come from
+  the verifier's head; with no batched path RustingStrata also falls back to its decode step), the concurrent-rows
+  serve (`QwenRows` per-row verifiers are the correctness baseline its batched step will replace), and the Metal
+  lane (ggml has no RustingStrata counterpart; its Qwen4 ubatch stays 1 until the RAM-pool limit behind it is
+  lifted). The chunked engines themselves (`Prefill`, `Qwen35MoePrefill`, GLM, DS4 flow, MM3) already were
+  RustingStrata's method - chunked, layer-major, experts grouped and read once per chunk, misses staged beside
+  compute - and keep their measured staging.
+
 ## Chunked prompt reads in `--serve` (native qwen4) - `MNTQ_SERVE_PREFILL`
 
 The serve path for a native pack reads a prompt through **teacher-forced verify windows** (`read_turn`), not the
 chunked `Prefill` the command line uses: a 4K prompt measured **38.5 s** (98 tok/s). The chunked path on the same
-file measures **1362 tok/s**. The new branch in `read_turn` runs the generic `Prefill` for a prompt segment above
-512 tokens, borrowing the expert cache's tail exactly as qwen35moe's module does and refilling it after; the verify
-windows stay for short segments (their first-call setup is ~1.4 s) and as the fallback when the module cannot be
-set up. It is **opt-in** (`MNTQ_SERVE_PREFILL=1`): the verify windows are the proven path and the default. When
-enabled, it is used only for the first long fresh prompt of the process (below).
+file measures **1362 tok/s**. The branch in `read_turn` runs the generic `Prefill` for a prompt segment of 256
+read tokens or more, borrowing the expert cache's tail exactly as qwen35moe's module does and refilling it after;
+the verify windows stay for short segments (their first-call setup is ~1.4 s) and as the fallback when the module
+cannot be set up. It is the **default** (`MNTQ_SERVE_PREFILL=0` restores the windows), for every read - a fresh
+conversation and a delta alike (below).
 
 * The chunked branch runs for **every read** - a fresh conversation and a delta (a `checkpoint restore` at `p > 0`
   plus new tokens) - as one run for that read (`q4_whole_prompt`). The module is rebuilt for each read (`q4pf`

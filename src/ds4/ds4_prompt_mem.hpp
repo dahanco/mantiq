@@ -14,14 +14,17 @@ namespace strata::ds4 {
 inline int tri_of(const char* v) { return v == nullptr || *v == 0 ? -1 : std::atoi(v) != 0; }
 
 // ---- which way a prompt goes
-// The timing pick (pick_path) predicts each path's time from this run's measured speeds, earlier prompts' times and
-// the page cache's state, so the same prompt can take the chunked pass in one run and windows of 16 in the next - and
-// the two round differently, so its logits differ.  The length rule: the chunked pass from kPromptFlowMin tokens,
-// windows below - the same prompt always the same path.
+// The default is the chunked pass (the flow) for every prompt the chunked layout covers - the method
+// RustingStrata's DeepSeek prefill uses (its forward chunks every prompt; `STRATA_DS_CHUNK`, no per-prompt
+// choice), so the same prompt takes the same path and rounds the same way in every run.  The alternatives stay
+// behind DS4_PROMPT_PICK: "length" (the chunked pass from kPromptFlowMin tokens, windows below), "auto" (the
+// timing pick: pick_path predicts each path's time from this run's measured speeds, earlier prompts' times and
+// the page cache's state - the same prompt could take the chunked pass in one run and windows of 16 in the
+// next, and the two round differently, so its logits differ) and "windows" (windows of 16 always, the A/B arm).
 constexpr int kPromptFlowMin = 96;
 
 // DS4_PROMPT_PICK: "length" (from kPromptFlowMin tokens) or "length:N" (from N, at least 1) -> the length from which
-// the chunked pass is taken; anything else, or unset: 0 (the timing pick)
+// the chunked pass is taken; anything else: 0 (no length rule)
 inline int prompt_pick_length(const char* v) {
     if (v == nullptr || std::strncmp(v, "length", 6) != 0) return 0;
     if (v[6] == 0) return kPromptFlowMin;
@@ -29,6 +32,7 @@ inline int prompt_pick_length(const char* v) {
     return std::max(1, std::atoi(v + 7));
 }
 inline bool prompt_by_length(int tokens, int flow_min) { return tokens >= flow_min; }
+inline bool prompt_pick_is(const char* v, const char* word) { return v != nullptr && std::strcmp(v, word) == 0; }
 
 // ---- the chunk buffers that do not fit: the next chunk to try - half (whole 16s), and 0 (windows of 16) below 256
 constexpr int kChunkFloor = 256;

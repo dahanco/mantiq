@@ -1181,12 +1181,14 @@ struct Model::Impl {
         int last = -1;                                                 // the last pick: 1 the flow, 0 windows
         double last_pred = 0;                                          // its prediction (s, before its k)
     } pm;
-    // DS4_PROMPT_PICK=length (opt-in until measured; =length:N from N tokens): the path by the prompt's length alone -
-    // the chunked pass from kPromptFlowMin (96) tokens, windows of 16 below (ds4_prompt_mem.hpp).  The timing pick
-    // goes by this run's measured speeds, earlier prompts' times and the page cache's state, so the same prompt could
-    // take the other path in the next run - and the two round differently, its logits with them; by length it always
-    // takes the same one, and the load does not time the paths (calibrate_paths).  0: the timing pick
+    // Which way a prompt goes (ds4_prompt_mem.hpp): by default the chunked pass, always - RustingStrata's DeepSeek
+    // prefill method, and the only choice under which the same prompt rounds the same way in every run.
+    // DS4_PROMPT_PICK: =length[:N] takes the chunked pass from N tokens (kPromptFlowMin by default) and windows
+    // below; =auto restores the timing pick (this run's measured speeds, earlier prompts' times, the page cache's
+    // state - the same prompt could take the other path in the next run, and the two round differently, its
+    // logits with them; the load then times the paths, calibrate_paths); =windows takes windows of 16 always.
     int pick_len = 0;
+    bool pick_auto = false, pick_windows = false;
     static constexpr int kWarmRows = 32;     // (warm_after: the run's last rows whose picks it reads ahead)
     static constexpr int kPickMax = 2048;   // (from here on the flow: windows' work grows with every 16 tokens)
     static constexpr double kPickRes = 0.9;  // (this share of the CPU-lane experts in RAM: windows if predicted faster)
@@ -4866,12 +4868,17 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: CPU row checks prepared at load for %zu CPU weight types (DS4_CPU_PREPARE_ROWS)\n", types.size());
         }
         tune_lane();   // (before calibrate_paths: its CPU-lane speed is the chosen pools')
-        pick_len = chunk > 0 ? prompt_pick_length(ds4_env("DS4_PROMPT_PICK")) : 0;
+        const char* pick_env = ds4_env("DS4_PROMPT_PICK");
+        pick_len = chunk > 0 ? prompt_pick_length(pick_env) : 0;
+        pick_auto = chunk > 0 && prompt_pick_is(pick_env, "auto");
+        pick_windows = chunk > 0 && prompt_pick_is(pick_env, "windows");
         if (pick_len > 0)
             std::fprintf(stderr, "ds4: a prompt's path by its length (DS4_PROMPT_PICK): the chunked pass from %d tokens, "
                                  "windows of %d below\n", std::max(pick_len, chunk_min), kWin);
-        else
-            calibrate_paths();
+        else if (pick_windows)
+            std::fprintf(stderr, "ds4: every prompt through windows of %d (DS4_PROMPT_PICK=windows)\n", kWin);
+        else if (pick_auto)
+            calibrate_paths();   // (the timing pick's speeds; the default chunked pass needs none)
         lane_setup();
         one_gpu_plan();   // (#496: the one-GPU path kept only where something streams)
         if (o.verbose) std::fprintf(stderr, "ds4: loaded in %.1f s\n%s", (now_ms() - t0) / 1000.0, describe().c_str());
@@ -18350,8 +18357,10 @@ struct Model::Impl {
         pm.m = std::exp(pm.n_m == 0 ? obs : 0.7 * std::log(m0) + 0.3 * obs);
         ++pm.n_m;
     }
-    // a prompt of n tokens that the flow could take (n >= chunk_min): true the flow, false windows of 16 - each path's
-    // time predicted from the bytes of CPU-lane experts it would move (the flow: each picked one once, n_cold (1 -
+    // a prompt of n tokens that the flow could take (n >= chunk_min): true the flow, false windows of 16.  The
+    // default and DS4_PROMPT_PICK=length/unset take the flow (see pick_len); only =auto reaches the prediction
+    // below - each path's time predicted from the bytes of CPU-lane experts it would move (the flow: each picked
+    // one once, n_cold (1 -
     // e^(-rate n)) a layer, pm_rate) or compute (windows: each window's own picks), those in RAM (each layer's share:
     // sampled pages of up to 32 of its CPU-lane experts, mincore / QueryWorkingSetEx; the RAM tier's) and those not at
     // this PC's speeds - the flow's times what it really took against its predictions so far for prompts of that size
@@ -18363,6 +18372,8 @@ struct Model::Impl {
     bool pick_path(int n) {
         pm.last = -1;
         if (pick_len > 0) return prompt_by_length(n, pick_len);   // (DS4_PROMPT_PICK=length)
+        if (pick_windows) { pm.last = 0; return false; }          // (DS4_PROMPT_PICK=windows)
+        if (!pick_auto) return true;   // the chunked pass, always: the default prompt method (see pick_len)
         if (!pm.on || n >= kPickMax || !o.expert_cache) return true;
         double f_res = 0, f_cold = 0, w = 0;
         const int nw = n / kWin, rem = n % kWin;

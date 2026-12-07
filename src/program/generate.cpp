@@ -360,8 +360,9 @@ struct Options {
     int64_t turn_token = 248045;
     /// --serve: a text part of the prompt of at most N tokens (a chat message, the assistant header, a short tool
     /// result) goes through the verify windows, S tokens at a time, instead of the batched prompt path (0 = always
-    /// the batched path)
-    int64_t short_read = 64;
+    /// the batched path).  32 is RustingStrata's `--short`: below it a prompt goes through the decode step there
+    /// too (`GpuModel::prefill_with`), and at or above it through the chunked prefill.
+    int64_t short_read = 32;
     /// The suffix drafter (prompt lookup): when the text being written repeats an earlier stretch of the context (code
     /// edits, quoted input, tool-call JSON) by at least this many tokens, the window may be filled with what followed
     /// it there instead of the MTP's drafts, where the MTP's own first guess agrees and the draft policy expects it to
@@ -10036,7 +10037,10 @@ int main(int argc, char** argv) {
                 // ---- qwen35moe reads its prompts through its own chunk path.  A serve turn IS a prompt, so
                 // this is the path a real request takes; the verify windows below stay for every other native
                 // architecture and as the fallback when the module cannot be set up (no `--prefill`, no room).
-                if (qm_prompt && o.prefill_chunk > 0 && (int64_t) t.size() > 1) {
+                // Below 32 read tokens the windows take it instead - RustingStrata's prefill sends a prompt under
+                // its `--short` (32) through the decode step, and a 1-31 token delta (a chat header, the turn after
+                // a checkpoint) should not pay this module's borrow + refill (~180 ms) for a handful of tokens.
+                if (qm_prompt && o.prefill_chunk > 0 && (int64_t) t.size() > 32) {
                     // qwen35moe's chunk path can BORROW the expert cache's tail, the GLM path's lend/refill: the
                     // arena is laid out over the cache's last slots, whose experts are un-admitted here, streamed
                     // during the prompt (they were misses anyway) and refilled from the RAM arena when it ends.
@@ -10180,12 +10184,16 @@ int main(int argc, char** argv) {
                     refill_lent();   // the module could not be set up: give the slots back before the windows
                 }
                 // ---- qwen4exp: the generic chunked Prefill, the same read the command line uses (the verify
-                // windows cost ~10 ms a token at 4K; the chunked path measured 0.7 ms).  Above 512 tokens: a
-                // short segment is faster through the windows (the chunk path's first-call setup is ~1.4 s).
-                // MNTQ_SERVE_PREFILL=0 restores the windows.  It borrows the cache tail like qwen35moe's module.
+                // windows cost ~10 ms a token at 4K; the chunked path measured 0.7 ms).  This is the default
+                // prompt method, as in RustingStrata's prefill (chunked batched prefill; the decode-window read
+                // only below the short threshold or when the module cannot be set up): at 4K the windows measured
+                // 38.5 s against the chunked path's 5.75 s.  The read must still start with a full chunk (the
+                // padding rows past its picks, below), and the module's chunk floor is 256 tokens, so a segment
+                // under that stays on the windows.  MNTQ_SERVE_PREFILL=0 restores the windows for every segment
+                // (the A/B arm).  It borrows the cache tail like qwen35moe's module.
                 static const bool q4_prefill_on = [] {
                     const char* v = std::getenv("MNTQ_SERVE_PREFILL");
-                    return v != nullptr && std::atoi(v) != 0;   // opt-in: the windows are the proven path
+                    return v == nullptr || std::atoi(v) != 0;   // on unless MNTQ_SERVE_PREFILL=0
                 }();
                 // A module carved for a longer chunk must not read a shorter segment: the MoE's padding rows past
                 // this chunk's picks then hold whatever the borrowed slots held when the module was built - pristine
@@ -10198,7 +10206,7 @@ int main(int argc, char** argv) {
                 if (q4pf != nullptr && !read_fresh) { q4pf.reset(); q4pf_borrowed = false; }
                 const bool q4_fits = q4pf == nullptr || (int64_t) t.size() - 1 >= q4pf->chunk();
                 if (!qm_prompt && q4_prefill_on && chunk_ok && q4_fits && o.prefill_chunk > 0 &&
-                    (int64_t) t.size() > 512) {
+                    (int64_t) t.size() - 1 >= 256) {
                     int64_t chunk = std::max<int64_t>(
                         256, std::min<int64_t>(o.prefill_auto ? 1024 : o.prefill_chunk, (int64_t) t.size() - 1));
                     int64_t qk = 0;
@@ -10284,6 +10292,18 @@ int main(int argc, char** argv) {
                         const int64_t base0 = p;
                         q4pf->on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& ee) -> bool {
                             strata::core::progress_beat();
+                            // Prime the MTP drafter from the chunk, as the windows below and the command line's
+                            // batched read do (cell i pairs R_i with the token at i + 1, in `t`): RustingStrata
+                            // fills its draft layer during the prefill chunk for the same reason.  Without this
+                            // the drafter's KV held none of the prompt this read covered.
+                            if (use_mtp) {
+                                std::vector<int32_t> nxt((size_t) T);
+                                for (int64_t qq = 0; qq < T; ++qq)
+                                    nxt[(size_t) qq] = (int32_t) t[(size_t) (p0 - base0 + qq + 1)];
+                                const bool batched = q4pf->draft_kv(mtp, R_rows, nxt.data(), T, p0, ee);
+                                if (!ee.empty() || (!batched && !mtp.prefill(R_rows, nxt.data(), T, p0, ee)))
+                                    return false;
+                            }
                             if (!dump_prompt_rows(R_rows, T, p0, ee)) return false;
                             if (o.serve) {
                                 const int64_t done = std::min(pp_total, p0 + T + 1);
@@ -10985,9 +11005,10 @@ int main(int argc, char** argv) {
                 // and no slow verify windows for the prompt.  The checkpoint chain keeps the generation snapshot.
                 static const bool q4_whole_prompt = [] {
                     const char* v = std::getenv("MNTQ_SERVE_PREFILL");
-                    return v != nullptr && std::atoi(v) != 0;
+                    return v == nullptr || std::atoi(v) != 0;   // on unless MNTQ_SERVE_PREFILL=0 (see read_turn)
                 }();
-                if (q4_whole_prompt && chunk_ok && o.prefill_chunk > 0 && (int64_t) turn.size() > 512)
+                if (!qm_prompt && q4_whole_prompt && chunk_ok && o.prefill_chunk > 0 &&
+                    (int64_t) turn.size() - 1 >= 256)
                     cut_at.clear();
                 if (cut_at.empty()) {
                     if (!turn.empty() && !read_turn(turn, e)) read_ok = false;
