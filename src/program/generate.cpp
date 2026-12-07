@@ -10037,10 +10037,7 @@ int main(int argc, char** argv) {
                 // ---- qwen35moe reads its prompts through its own chunk path.  A serve turn IS a prompt, so
                 // this is the path a real request takes; the verify windows below stay for every other native
                 // architecture and as the fallback when the module cannot be set up (no `--prefill`, no room).
-                // Below 32 read tokens the windows take it instead - RustingStrata's prefill sends a prompt under
-                // its `--short` (32) through the decode step, and a 1-31 token delta (a chat header, the turn after
-                // a checkpoint) should not pay this module's borrow + refill (~180 ms) for a handful of tokens.
-                if (qm_prompt && o.prefill_chunk > 0 && (int64_t) t.size() > 32) {
+                if (qm_prompt && o.prefill_chunk > 0 && (int64_t) t.size() > 1) {
                     // qwen35moe's chunk path can BORROW the expert cache's tail, the GLM path's lend/refill: the
                     // arena is laid out over the cache's last slots, whose experts are un-admitted here, streamed
                     // during the prompt (they were misses anyway) and refilled from the RAM arena when it ends.
@@ -10190,7 +10187,12 @@ int main(int argc, char** argv) {
                 // 38.5 s against the chunked path's 5.75 s.  The read must still start with a full chunk (the
                 // padding rows past its picks, below), and the module's chunk floor is 256 tokens, so a segment
                 // under that stays on the windows.  MNTQ_SERVE_PREFILL=0 restores the windows for every segment
-                // (the A/B arm).  It borrows the cache tail like qwen35moe's module.
+                // (the A/B arm).  The module allocates its OWN buffers here, never the cache tail: over borrowed
+                // slots the second and later reads of a process degenerate (`N N N` from token 2 after a reset,
+                // and on deltas after a dozen decode tokens) with finite, sane-scale state - every carved buffer
+                // zeroed and residency audited clean, the read's residual bit-identical to the own-buffers run,
+                // yet the reply loops.  Own buffers (the command line's fallback when nothing lends) are clean
+                // in every arm measured; until the borrowed-region interaction is found, they are the serve path.
                 static const bool q4_prefill_on = [] {
                     const char* v = std::getenv("MNTQ_SERVE_PREFILL");
                     return v == nullptr || std::atoi(v) != 0;   // on unless MNTQ_SERVE_PREFILL=0
@@ -10211,8 +10213,7 @@ int main(int argc, char** argv) {
                         256, std::min<int64_t>(o.prefill_auto ? 1024 : o.prefill_chunk, (int64_t) t.size() - 1));
                     int64_t qk = 0;
                     int32_t qfirst = -1;
-                    const bool can_borrow = !o.no_prefill_borrow && o.expert_cache > 0 && xcache.valid() &&
-                                            !host_res.empty() && d_res != nullptr;
+                    const bool can_borrow = false;   // own buffers only in serve (see the comment above)
                     // The borrow must leave 256 slots and 15% of the cache's bytes.  A chunk that does not fit is no
                     // reason to hand the prompt to the verify windows: try half of it (2048 misses the 96-slot ring
                     // and 1024 drops to the 8-slot one, which needs far less).  Without a borrow the chunk is as asked.

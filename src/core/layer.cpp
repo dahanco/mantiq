@@ -692,6 +692,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_pooled_rows = p.pooled_rows;
     st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
     st.idx_block_pos = c.take<int32_t>(1);
+    if (st.idx_block_pos != nullptr) cudaMemset(st.idx_block_pos, 0, sizeof(int32_t));   // the arena is not zeroed
     if (share_rope != nullptr) {
         st.cos_tab = share_rope->cos_tab;
         st.sin_tab = share_rope->sin_tab;
@@ -793,6 +794,10 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
+    // the completed-block counter the append kernels maintain: sequence state like the tail it counts, and
+    // selection reads it as the pooled-row bound - left over from the previous conversation it would point
+    // past this one's pooled rows (the first read in a process starts at 0 only by luck of the fresh allocation)
+    if (st.idx_block_pos != nullptr) cudaMemsetAsync(st.idx_block_pos, 0, sizeof(int32_t), cs);
 }
 
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {

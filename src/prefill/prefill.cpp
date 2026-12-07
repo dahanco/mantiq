@@ -1105,6 +1105,16 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     // the MMQ row table lives in the borrowed cache slots, which the refill after a prompt overwrites with experts:
     // write it again for every prompt (a layout is reused as long as the chunk and the slots are the same)
     if (m.ids_identity != nullptr) mmq::iota(m.ids_identity, m.T * K + (int64_t) MMQ_IDS_PAD, m.cs);
+    // The grouped MoE activations' padding rows (the tile pads past a chunk's routed rows, and past a remainder
+    // chunk's rows in a module carved for a full chunk) are never written by the gather - on a fresh cudaMalloc
+    // they read as zero pages, but over borrowed cache slots they hold expert blobs after a refill, whose bytes
+    // are NaN as floats/q8 scales: 0 * NaN in the combine poisons the block (the serve `N N N`, content-dependent,
+    // seen on the second fresh conversation).  Zero the activation rows once per run; the GEMMs then produce
+    // finite zeros on every padding row (a remainder chunk's pads keep the previous chunk's finite values, which
+    // is why the command line never showed it).
+    if (m.Xq != nullptr) cudaMemsetAsync(m.Xq, 0, mmq::q8_bytes(m.T * K, N), m.cs);
+    if (m.Hq != nullptr) cudaMemsetAsync(m.Hq, 0, mmq::q8_bytes(m.T * K, FF), m.cs);
+    if (m.Xs != nullptr) cudaMemsetAsync(m.Xs, 0, (size_t) m.T * K * N * sizeof(uint16_t), m.cs);
     // The PLE rows of a chunk are read from the model file on the host (an SSD read per missed row): the chunk
     // after this one is read on a thread while the GPU runs this one, into the other of two buffers.  The rows
     // depend only on the tokens (the two before a position name its n-grams), so this is the same data.

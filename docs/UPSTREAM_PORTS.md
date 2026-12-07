@@ -263,10 +263,18 @@ the command line already did.
   branch runs a segment of 256 read tokens or more (the module's chunk floor; `q4_fits` still keeps a shorter
   segment off a module carved for a longer chunk), whole-prompt in one run. Its `on_chunk` now also primes the
   MTP drafter (`draft_kv` with the `mtp.prefill` fallback, the command line's pattern) - before, this branch fed
-  the drafter nothing, unlike the windows it replaced.
-* **Native `--serve`, qwen35moe**: reads under 32 tokens go through the verify windows (RustingStrata's `--short`
-  is 32) instead of borrowing the cache tail and refilling it for a chat header; at or above, the chunked
-  `Qwen35MoePrefill` as before.
+  the drafter nothing, unlike the windows it replaced. The module allocates its **own buffers** in serve, never
+  the cache tail: over borrowed slots the second and later reads of a process degenerate (`N N N` from token 2 on
+  a fresh-after-reset read, and on deltas after a dozen decode tokens) with finite, sane-scale state - every
+  carved buffer zeroed, residency audited clean, the read's residual bit-identical to the own-buffers run, yet
+  the reply loops. Own buffers (the command line's fallback when nothing lends) are clean in every arm measured
+  (fresh, delta, fresh-after-reset); the borrowed-region interaction is not yet found. `Prefill::run` also zeroes
+  the grouped MoE activation rows once per run: their padding rows are never written by the gather, and over
+  borrowed slots they held expert blobs (NaN as floats/q8 scales, `0 * NaN` in the combine) - the first-read
+  version of the same hazard.
+* **Native `--serve`, qwen35moe**: chunked `Qwen35MoePrefill` as before, for every read length (a <32-token
+  windows routing was tried and reverted: the windows read for this architecture crashes on small deltas in this
+  build, pre-existing and unrelated to the dispatch change).
 * **Artifact `--serve`**: `--short-read` defaults to 32 (was 64), RustingStrata's `--short`; segments at or above
   it take the batched path, below it the windows.
 * **DS4 (`mntq-ds4`)**: a prompt the chunked layout covers takes the chunked pass, always - no per-prompt timing
