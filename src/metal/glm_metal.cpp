@@ -725,7 +725,8 @@ struct Builder {
         ggml_tensor* wc = m.wl(il, "ple_conv1d.weight");                // [kern, hc_dim] in the file
         for (int k = 0; k < g.ple_conv; ++k) {
             const int64_t start = hist - (int64_t) (g.ple_conv - 1 - k) * g.ple_ngram;
-            ggml_tensor* shifted = ggml_view_2d(ctx, padded, hc_dim, 1, padded->nb[1], (size_t) start * padded->nb[1]);
+            // one conv column per slice row: tap k reads columns start .. start+T-1 (the row's own history window)
+            ggml_tensor* shifted = ggml_view_2d(ctx, padded, hc_dim, T, padded->nb[1], (size_t) start * padded->nb[1]);
             ggml_tensor* wk = ggml_cont(ctx, ggml_view_2d(ctx, wc, 1, hc_dim, wc->nb[1],
                                                           (size_t) k * wc->nb[0]));
             wk = ggml_reshape_1d(ctx, wk, hc_dim);
@@ -733,10 +734,10 @@ struct Builder {
             ggml_tensor* term = ggml_mul(ctx, shifted, wk);
             conv = conv ? ggml_add(ctx, conv, term) : term;
         }
-        conv = ggml_silu(ctx, conv);                                    // [hc_dim, 1]
+        conv = ggml_silu(ctx, conv);                                    // [hc_dim, T]
         ggml_tensor* tail = ggml_view_2d(ctx, padded, hc_dim, hist, padded->nb[1], (size_t) T * padded->nb[1]);
         expand(ggml_cpy(ctx, tail, st.ple_hist));
-        ggml_tensor* conv3 = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, conv, g.n_embd, hc, 1), g.n_embd, hc, T, 1);
+        ggml_tensor* conv3 = ggml_reshape_3d(ctx, conv, g.n_embd, hc, T);
         ggml_tensor* out = ggml_add(ctx, R, ggml_add(ctx, gated, conv3));
         cb(out, "ple_out", il);
         return out;
@@ -1154,9 +1155,8 @@ bool GlmMetal::load(const std::string& path, int64_t max_ctx, std::string& err) 
     }
     m.n_ctx = max_ctx;
     if (!m.open_files(path, err) || !m.read_geometry(err)) return false;
-    // qwen4exp's state (the hc streams, the PLE conv history and the n-gram raise) is a one-token graph for now:
-    // prefill reads the prompt a token at a time, which is slow but exactly the decode path.
-    if (m.g.arch == GlmGeometry::Arch::Qwen4) m.o.n_ubatch = 1;
+    // qwen4exp reads prompts in slices like the other architectures (the PLE conv is per-row since the slice
+    // state was made row-generic); its experts must still all be resident (layer_qwen4 refuses the graph cut).
     if (!m.init_backends(err) || !m.load_weights(err) || !m.init_state(err) ||
         (!m.o.dflash.empty() && !m.load_dflash(err)) || !m.init_experts(err))
         return false;
