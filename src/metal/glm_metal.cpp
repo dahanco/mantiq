@@ -684,7 +684,9 @@ struct Builder {
         mixed = ggml_scale(ctx, mixed, 1.0f / (float) hc);
         cb(mixed, "hc4_mixed", il);
         if (inject_out) *inject_out = mm(m.wl(il, (p + "_inject.weight").c_str()), flat);
-        return mixed;
+        // the blocks (gdn / qwen_attn / route_qwen) read a 2-D [emb, T] stream, as the qwen35moe trunk hands them;
+        // the [emb, 1, T] sum over the hc streams coincides with that only at T = 1
+        return ggml_reshape_2d(ctx, mixed, g.n_embd, T);
     }
 
     ggml_tensor* hc4_combine(ggml_tensor* R, ggml_tensor* block, ggml_tensor* inject, int il) {
@@ -1157,6 +1159,9 @@ bool GlmMetal::load(const std::string& path, int64_t max_ctx, std::string& err) 
     if (!m.open_files(path, err) || !m.read_geometry(err)) return false;
     // qwen4exp reads prompts in slices like the other architectures (the PLE conv is per-row since the slice
     // state was made row-generic); its experts must still all be resident (layer_qwen4 refuses the graph cut).
+    // The slice is capped at 1024: at T=2000 with PLE on, this ggml-cpu build faults inside the compute (8
+    // threads; 2 threads and T<=1900 pass) - and the rate is flat from 512 up (~95 tok/s), so the cap is free.
+    if (m.g.arch == GlmGeometry::Arch::Qwen4 && m.o.n_ubatch > 1024) m.o.n_ubatch = 1024;
     if (!m.init_backends(err) || !m.load_weights(err) || !m.init_state(err) ||
         (!m.o.dflash.empty() && !m.load_dflash(err)) || !m.init_experts(err))
         return false;
