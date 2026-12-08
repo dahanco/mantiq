@@ -8515,6 +8515,21 @@ def add_model_flow(a) -> Path | None:
     name = model_file_stem(src)
     cfg_path = ROOT / "models_cfg" / f"mntq-{name}.json"
     if cfg_path.exists():
+        # a config written before Qwen4's MTP drafter was built for it: its pack has no mtp/ yet -
+        # build the drafter into the pack now (the same automatic step as a fresh add), so the folder
+        # is never something the user has to make by hand
+        _files = gguf_shards(src)
+        _pack = ROOT / "models_cfg" / "packs" / name
+        if arch == "qwen4exp" and int(meta.get("qwen4exp.embedding_length") or 0) == 2048 and \
+                gguf_has_mtp(mtp_shard(_files)) and not (_pack / "mtp" / "dense.txt").exists():
+            say("  The MTP drafter from the model's NextN block (a few minutes) ...")
+            _env = dict(os.environ, STRATA_GGUF_PY=str(ROOT / "third_party" / "llama.cpp" / "gguf-py"))
+            _r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_shard(_files)),
+                      "--out", str(_pack / "mtp")], env=_env, check=False)
+            if _r.returncode == 0 and (_pack / "mtp" / "dense.txt").exists():
+                ok(f"MTP drafter built: {_pack / 'mtp'}")
+            else:
+                warn("no MTP drafter could be built from this model file: drafting falls back to prompt lookup alone")
         ok(f"{cfg_path.name} is already in the list: nothing was added")
         return cfg_path
     files = gguf_shards(src)
@@ -8612,13 +8627,21 @@ def add_model_flow(a) -> Path | None:
             args += ["--expert-profile", str(prof)]
     else:
         if q4lite:
-            # Qwen4's MTP block (blk.40) uses nextn.hc_* and is not the Flash-Next fc_* layout the current drafter
-            # builds: the engine runs without --mtp (lookup drafting only, as upstream does for this model).
-            mtp = False
             if ple_gguf is None:
                 fail(f"{src.name} has no per_layer_token_embd.weight, and no other GGUF beside it carries one",
                      "download Qwen4-35B-A3B-PLE-Q4.gguf (or the model's official last shard) into the same folder "
                      "and add the model again")
+            # Qwen4's MTP block (blk.40, nextn.hc_*): built into <pack>/mtp automatically, exactly like every
+            # other model's NextN block (tools/mtp_from_gguf.py reads this file's own q4_lite geometry); a file
+            # whose block does not convert falls back to prompt lookup alone, and is told so.
+            mtp = gguf_has_mtp(mtp_shard(files))
+            if mtp:
+                say("  The MTP drafter from the model's NextN block (requantized for the drafts; a few minutes) ...")
+                r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_shard(files)),
+                         "--out", str(pack / "mtp")], env=env, check=False)
+                if r.returncode != 0 or not (pack / "mtp" / "dense.txt").exists():
+                    warn("no MTP drafter could be built from this model file: drafting falls back to prompt lookup alone")
+                    mtp = False
             args = ["--pack", str(pack), "--native", str(trunk),
                     "--native-dense-gguf", str(trunk),
                     # ram: warm the n-gram table into RAM after the expert arena loads. Its 16 random rows a token
@@ -8626,7 +8649,8 @@ def add_model_flow(a) -> Path | None:
                     # engine keeps the mapping when the table would not fit beside the arena.
                     "--ple-gguf", str(ple_gguf), "--ple-io", "ram",
                     "--max-context", str(ctx),
-                    "--spec", "2", "--prompt-window", "16", "--suffix-draft", "4", "--mtp-max-t", "1",
+                    "--spec", "2", "--prompt-window", "16", "--suffix-draft", "4",
+                    "--mtp-max-t", "2" if mtp else "1",
                     # a 2 GiB conversation cache: the 8 GiB default fights the PLE table's 10.7 GiB for RAM
                     "--prompt-cache-ram", "2048",
                     "--expert-cache", "auto", "--prefill", "auto", "--stop-eos", "--adapt-every", "16"]
