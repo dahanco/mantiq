@@ -166,6 +166,7 @@ bool GlmMetal::Impl::read_geometry(std::string& err) {
     }
     Meta m{c, arch};
     if (g.arch == GlmGeometry::Arch::Qwen4) {
+        const int blocks = (int) m.num("block_count", 40);
         // Qwen4-35B-A3B (qwen4exp): 4-stream hyper-connections around a hybrid GDN/QSA trunk, a 256-expert
         // top-8 MoE and the one n-gram PLE layer.  The table itself is not a dense weight: it is read on the host.
         g.n_layers = (int) m.num("block_count", 40) - (int) m.num("nextn_predict_layers", 0);
@@ -240,16 +241,19 @@ bool GlmMetal::Impl::read_geometry(std::string& err) {
             return false;
         }
         const bool has_rec = m.has("attention.recurrent_layers");
-        g.recurrent.assign((size_t) g.n_layers, 0);
-        g.compress_ratio.assign((size_t) g.n_layers, 0);
+        // the NextN block is a full-attention qwen4exp layer (QSA + its own MoE), fed by the trunk's hidden state
+        g.mtp = o.mtp && blocks > g.n_layers;
+        const int held = g.n_layers + (g.mtp ? 1 : 0);
+        g.recurrent.assign((size_t) held, 0);
+        g.compress_ratio.assign((size_t) held, 0);
         for (int l = 0; l < g.n_layers; ++l) {
             g.recurrent[(size_t) l] = has_rec ? (int) m.num("attention.recurrent_layers", 0.0, (size_t) l)
                                                : ((l + 1) % 4 != 0 ? 1 : 0);
             if (!g.recurrent[(size_t) l])
                 g.compress_ratio[(size_t) l] = (int) m.num("attention.compress_ratios", 0.0, (size_t) l);
         }
-        g.clamp_exp.assign((size_t) g.n_layers, 0.0f);
-        g.clamp_shexp.assign((size_t) g.n_layers, 0.0f);
+        g.clamp_exp.assign((size_t) held, 0.0f);
+        g.clamp_shexp.assign((size_t) held, 0.0f);
         const auto emb = loc.find("token_embd.weight");
         if (emb == loc.end() || !emb->second.meta || emb->second.meta->ne[0] != g.n_embd) {
             err = "inconsistent qwen4exp geometry (token_embd width)";
@@ -682,6 +686,24 @@ bool GlmMetal::Impl::load_weights(std::string& err) {
                     need.push_back(b + s);
             }
         }
+        if (g.mtp) {   // the NextN block: a QSA layer (hc mixers + indexer) with its own MoE, fed by the trunk
+            const std::string b = "blk." + std::to_string(g.n_layers) + ".";
+            for (const char* s : {"nextn.eh_proj.weight", "nextn.enorm.weight", "nextn.hnorm.weight",
+                                  "hc_attn_norm.weight", "hc_attn_down.weight", "hc_attn_inject.weight",
+                                  "hc_attn_up.weight", "hc_ffn_norm.weight", "hc_ffn_down.weight",
+                                  "hc_ffn_inject.weight", "hc_ffn_up.weight", "nextn.hc_head_norm.weight",
+                                  "nextn.hc_head_down.weight", "nextn.hc_head_up.weight", "attn_q.weight",
+                                  "attn_k.weight", "attn_v.weight", "attn_q_norm.weight", "attn_k_norm.weight",
+                                  "attn_output.weight", "indexer.q_proj.weight", "indexer.k_proj.weight",
+                                  "indexer.q_norm.weight", "indexer.k_norm.weight", "ffn_gate_inp.weight",
+                                  "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight",
+                                  "ffn_gate_inp_shexp.weight"})
+                need.push_back(b + s);
+            if (g.recurrent[(size_t) g.n_layers]) {
+                err = "the NextN block is not an attention layer";
+                return false;
+            }
+        }
         for (const std::string& n : need)
             if (!w(n)) {
                 err = "the GGUF has no " + n;
@@ -877,7 +899,7 @@ bool GlmMetal::Impl::init_experts(std::string& err) {
 
 bool GlmMetal::Impl::init_state(std::string& err) {
     if (g.arch == GlmGeometry::Arch::Qwen4) {
-        const int held = g.n_layers;
+        const int held = g.n_layers + (g.mtp ? 1 : 0);
         const int64_t hc_dim = (int64_t) g.hc * g.n_embd;
         const int64_t hist = (int64_t) (g.ple_conv - 1) * g.ple_ngram;
         ggml_init_params ip{ggml_tensor_overhead() * (size_t) (held * 10 + 24), nullptr, true};
@@ -890,6 +912,13 @@ bool GlmMetal::Impl::init_state(std::string& err) {
                 s.ssm = ggml_new_tensor_4d(sctx, GGML_TYPE_F32, g.gdn_head_dim, g.gdn_head_dim, g.gdn_v_heads, 1);
                 s.conv_snap = ggml_dup_tensor(sctx, s.conv);
                 s.ssm_snap = ggml_dup_tensor(sctx, s.ssm);
+                if (o.max_window > 0) {   // a verify window's per-row states (accept's rollback reads them)
+                    s.conv_win = ggml_new_tensor_3d(sctx, GGML_TYPE_F32, g.d_conv - 1 + o.max_window,
+                                                    g.gdn_conv_channels, 1);
+                    s.ssm_win = ggml_new_tensor_2d(sctx, GGML_TYPE_F32,
+                                                   (int64_t) g.gdn_head_dim * g.gdn_head_dim * g.gdn_v_heads,
+                                                   o.max_window);
+                }
             } else {
                 // dense attention until the block indexer lands: every cached cell is attended
                 s.k_cache = ggml_new_tensor_3d(sctx, GGML_TYPE_F16, g.n_embd_head, g.n_head_kv, n_ctx);
@@ -898,6 +927,8 @@ bool GlmMetal::Impl::init_state(std::string& err) {
             if (l == g.ple_layer) {
                 s.ple_hist = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, hc_dim, hist);
                 s.ple_hist_snap = ggml_dup_tensor(sctx, s.ple_hist);
+                if (o.max_window > 0)   // a verify window's per-row histories (accept's rollback reads them)
+                    s.ple_hist_win = ggml_new_tensor_3d(sctx, GGML_TYPE_F32, hc_dim, hist, o.max_window);
             }
         }
         const int64_t U = o.n_ubatch;
@@ -905,7 +936,9 @@ bool GlmMetal::Impl::init_state(std::string& err) {
         c_w = ggml_new_tensor_3d(sctx, GGML_TYPE_F32, 1, g.n_expert_used, U);
         c_shexp = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, g.n_embd, U);
         c_qadd = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, g.n_embd, U);
-        hid = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, g.n_embd, 1);
+        // with MTP the carried hidden is the flat residual (hc streams) the NextN pairing reads; else the mixed stream
+        hid = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, g.mtp ? (int64_t) g.hc * g.n_embd : g.n_embd,
+                                 std::max(o.max_window, 1));
         sbuf = ggml_backend_alloc_ctx_tensors_from_buft(sctx, ggml_backend_cpu_buffer_type());
         if (!sbuf) {
             err = "cannot allocate the Qwen4 state for " + std::to_string(n_ctx) + " tokens";

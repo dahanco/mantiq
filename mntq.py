@@ -8530,6 +8530,20 @@ def add_model_flow(a) -> Path | None:
                 ok(f"MTP drafter built: {_pack / 'mtp'}")
             else:
                 warn("no MTP drafter could be built from this model file: drafting falls back to prompt lookup alone")
+        # a CPU-lane config written while the qwen4exp MTP block was not drafted with: drop --no-mtp (and the
+        # lookup it took with it) so the engine drafts from the file's own NextN block, as it does everywhere else
+        cfg_now = read_json(cfg_path)
+        if cfg_now.get("backend") == "cpu" and "--no-mtp" in (cfg_now.get("args") or []):
+            a2 = [x for x in (cfg_now.get("args") or []) if x != "--no-mtp"]
+            if "--suffix-draft" not in a2[:-1]:
+                a2 += ["--suffix-draft", "3"]
+            else:
+                i = a2.index("--suffix-draft")
+                if a2[i + 1] == "0":
+                    a2[i + 1] = "3"
+            cfg_now["args"] = a2
+            cfg_path.write_text(json.dumps(cfg_now, indent=1), encoding="utf-8")
+            ok(f"{cfg_path.name}: drafting enabled (MTP from the file's NextN block)")
         ok(f"{cfg_path.name} is already in the list: nothing was added")
         return cfg_path
     files = gguf_shards(src)
@@ -8567,7 +8581,9 @@ def add_model_flow(a) -> Path | None:
             run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(files[0]),
                  "--out", str(pack)], env=env_trunk)
         port = 7712
-        args = ["--gguf", str(trunk), "--max-context", "32768", "--suffix-draft", "0", "--no-mtp"]
+        # MTP on: the CPU engine loads the NextN block straight from the GGUF (no converted folder), and the
+        # prompt lookup drafts alongside it where the text repeats - both exact, the window verifies every token.
+        args = ["--gguf", str(trunk), "--max-context", "32768", "--suffix-draft", "3"]
         cfg = {"exe": str(exe), "args": args, "cwd": str(ROOT), "port": port,
                "backend": "cpu", "gpu": [],
                "tokenizer": str(tok_dir),

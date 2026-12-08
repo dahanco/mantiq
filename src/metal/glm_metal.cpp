@@ -739,10 +739,40 @@ struct Builder {
         conv = ggml_silu(ctx, conv);                                    // [hc_dim, T]
         ggml_tensor* tail = ggml_view_2d(ctx, padded, hc_dim, hist, padded->nb[1], (size_t) T * padded->nb[1]);
         expand(ggml_cpy(ctx, tail, st.ple_hist));
+        if (window && st.ple_hist_win) {   // the history after each row: accept(n) restores row n - 1's
+            for (int64_t t = 0; t < T; ++t) {
+                ggml_tensor* after = ggml_view_2d(ctx, padded, hc_dim, hist, padded->nb[1],
+                                                  (size_t) (t + 1) * padded->nb[1]);
+                expand(ggml_cpy(ctx, after, ggml_view_3d(ctx, st.ple_hist_win, hc_dim, hist, 1,
+                                                          st.ple_hist_win->nb[1], st.ple_hist_win->nb[2],
+                                                          (size_t) t * st.ple_hist_win->nb[2])));
+            }
+        }
         ggml_tensor* conv3 = ggml_reshape_3d(ctx, conv, g.n_embd, hc, T);
         ggml_tensor* out = ggml_add(ctx, R, ggml_add(ctx, gated, conv3));
         cb(out, "ple_out", il);
         return out;
+    }
+
+    // the hc read's mixed stream at `rows` of R (the last `rows` tokens; R is [n_embd, hc, T]): the trunk's head
+    // and the NextN cache feed read the same mixer, over different row counts.  `il` < 0 reads the trunk's output
+    // mixer (its weights sit at the top level, not under a blk.)
+    ggml_tensor* hc4_read_rows(ggml_tensor* R, const char* pre, int64_t rows, int il) {
+        auto W = [&](const std::string& nm) { return il >= 0 ? m.wl(il, nm.c_str()) : m.w(nm); };
+        ggml_tensor* xn = ggml_mul(ctx, ggml_rms_norm(ctx, R, g.rms_eps),
+                                   ggml_reshape_3d(ctx, W(std::string(pre) + "_norm.weight"), g.n_embd, g.hc, 1));
+        const int64_t RT = R->ne[2];   // the rows this tensor actually carries (the feed's nf, not the slice's T)
+        ggml_tensor* flat = ggml_reshape_2d(ctx, xn, (int64_t) g.hc * g.n_embd, RT);
+        ggml_tensor* lo = ggml_silu(ctx, ggml_scale(ctx, mm(W(std::string(pre) + "_down.weight"), flat),
+                                                   1.0f / (float) g.hc));
+        ggml_tensor* gate = mm(W(std::string(pre) + "_up.weight"), lo);
+        ggml_tensor* gated = ggml_reshape_3d(ctx, ggml_mul(ctx, flat, ggml_sigmoid(ctx, gate)), g.n_embd, g.hc, RT);
+        ggml_tensor* h = ggml_cont(ctx, ggml_view_3d(ctx, gated, g.n_embd, 1, rows, gated->nb[1], gated->nb[2],
+                                                    (size_t) (RT - rows) * gated->nb[2]));
+        for (int s = 1; s < g.hc; ++s)
+            h = ggml_add(ctx, h, ggml_view_3d(ctx, gated, g.n_embd, 1, rows, gated->nb[1], gated->nb[2],
+                                             (size_t) (RT - rows) * gated->nb[2] + (size_t) s * gated->nb[1]));
+        return ggml_scale(ctx, h, 1.0f / (float) g.hc);
     }
 
     ggml_tensor* layer_qwen4(int il, ggml_tensor* R, ggml_tensor** sel) {
@@ -768,23 +798,55 @@ struct Builder {
     }
 
     ggml_tensor* head_qwen4(ggml_tensor* R) {
-        const int hc = g.hc;
-        const int64_t hc_dim = (int64_t) hc * g.n_embd;
-        ggml_tensor* xn = ggml_mul(ctx, ggml_rms_norm(ctx, R, g.rms_eps),
-                                   ggml_reshape_3d(ctx, m.w("output_hc_norm.weight"), g.n_embd, hc, 1));
-        ggml_tensor* flat = ggml_reshape_2d(ctx, xn, hc_dim, T);
-        ggml_tensor* lo = ggml_silu(ctx, ggml_scale(ctx, mm(m.w("output_hc_down.weight"), flat), 1.0f / (float) hc));
-        ggml_tensor* gate = mm(m.w("output_hc_up.weight"), lo);
-        ggml_tensor* gated = ggml_reshape_3d(ctx, ggml_mul(ctx, flat, ggml_sigmoid(ctx, gate)), g.n_embd, hc, T);
-        ggml_tensor* h = ggml_cont(ctx, ggml_view_3d(ctx, gated, g.n_embd, 1, 1, gated->nb[1], gated->nb[2],
-                                                    (size_t) (T - 1) * gated->nb[2]));
-        for (int s = 1; s < hc; ++s)
-            h = ggml_add(ctx, h, ggml_view_3d(ctx, gated, g.n_embd, 1, 1, gated->nb[1], gated->nb[2],
-                                             (size_t) (T - 1) * gated->nb[2] + (size_t) s * gated->nb[1]));
-        h = ggml_scale(ctx, h, 1.0f / (float) hc);
-        expand(ggml_cpy(ctx, h, ggml_view_2d(ctx, m.hid, g.n_embd, 1, m.hid->nb[1], 0)));
-        m.hid_rows = 1;
-        ggml_tensor* logits = mm(m.w("output.weight"), h);
+        const int rows = (window || g.mtp) ? T : 1;
+        // the trunk's final mixer, keeping every row a window (or the NextN pairing) needs: the same read the
+        // block's own hc_attn does, over this slice's rows
+        ggml_tensor* h3 = hc4_read_rows(R, "output_hc", rows, -1);
+        ggml_tensor* hn = ggml_reshape_2d(ctx, h3, g.n_embd, rows);
+        if (g.mtp) {
+            // hid carries the flat residual (the NextN pairing's hidden half); the mixed stream stays graph-local
+            expand(ggml_cpy(ctx, ggml_reshape_2d(ctx, R, (int64_t) g.hc * g.n_embd, rows),
+                            ggml_view_2d(ctx, m.hid, (int64_t) g.hc * g.n_embd, rows, m.hid->nb[1], 0)));
+        } else {
+            expand(ggml_cpy(ctx, hn, ggml_view_2d(ctx, m.hid, g.n_embd, rows, m.hid->nb[1], 0)));
+        }
+        m.hid_rows = rows;
+        if (g.mtp) {
+            // the NextN cache: position p pairs the trunk's final hidden at p with the embedding of the token at
+            // p + 1 (this slice's rows pair with the next row's token; the last row pairs with the next forward's
+            // first token, whose embedding arrives with it - the previous forward's last row, held in hid_host)
+            const bool prev = p0 > 0 && m.hx_pos == p0 - 1;
+            const int64_t nf = T - 1 + (prev ? 1 : 0);
+            if (nf > 0) {
+                const int il = g.n_layers;
+                const int64_t hc_dim = (int64_t) g.hc * g.n_embd;
+                ggml_tensor* e = input(GGML_TYPE_F32, g.n_embd, T, emb, sizeof(float) * (size_t) g.n_embd * T);
+                // the hidden half is the trunk's flat residual (hc streams, hc_dim wide - hnorm's width): this
+                // slice's rows 0..T-2, prefixed by the previous forward's last row when it pairs (nf rows total)
+                ggml_tensor* Rflat = ggml_reshape_2d(ctx, R, hc_dim, T);
+                ggml_tensor* hs = ggml_view_2d(ctx, Rflat, hc_dim, T - 1, Rflat->nb[1], 0);
+                ggml_tensor* hx;
+                if (prev) {
+                    // the previous forward's last flat row, held host-side in hid_host's last column
+                    ggml_tensor* hp = input(GGML_TYPE_F32, hc_dim, 1, m.hid_host.data() + (size_t) m.hx_col * hc_dim,
+                                            sizeof(float) * (size_t) hc_dim);
+                    hs = ggml_concat(ctx, hp, hs, 1);
+                    hx = mtp_in(e, hs);
+                } else {
+                    ggml_tensor* en = ggml_view_2d(ctx, e, g.n_embd, nf, e->nb[1], e->nb[1]);
+                    hx = mtp_in(en, hs);
+                }
+                const int64_t pst = prev ? p0 - 1 : p0;
+                // the block's attention is the trunk's GQA (attn_q/k/v) over its own cache: qwen_attn writes K/V
+                // at the builder's p0, so the paired rows go through qwen_kv_write at pst directly.
+                // eh_proj's output is a single stream: broadcast it over the hc streams for the block's first mixer
+                // mtp_in_q4 already returns the hc-streamed R [embd, hc, nf]
+                ggml_tensor* mixed = hc4_read_rows(hx, "hc_attn", nf, il);
+                qwen_kv_write(il, ggml_reshape_2d(ctx, mixed, g.n_embd, nf), pst, nf, rope_pos(pst, nf));
+            }
+        }
+        ggml_tensor* logits = mm(m.w("output.weight"), window ? hn : ggml_view_2d(ctx, hn, g.n_embd, 1, hn->nb[1],
+                                                                                    (size_t) (rows - 1) * hn->nb[1]));
         cb(logits, "logits", -1);
         ggml_set_output(logits);
         expand(logits);
@@ -913,8 +975,28 @@ struct Builder {
     // the NextN block's input: eh_proj . [enorm(e) | hnorm(h)] (e the next token's embedding, h a hidden state)
     ggml_tensor* mtp_in(ggml_tensor* e, ggml_tensor* h) {
         const int il = g.n_layers;
+        if (g.arch == GlmGeometry::Arch::Qwen4) return mtp_in_q4(e, h);
         return mm(m.wl(il, "nextn.eh_proj.weight"),
                   ggml_concat(ctx, rms(e, m.wl(il, "nextn.enorm.weight")), rms(h, m.wl(il, "nextn.hnorm.weight")), 0));
+    }
+
+    // qwen4exp's eh_proj [2*n_embd, n_embd]: its input half is the embedding (normed by enorm), its hidden half the
+    // trunk's flat residual (normed by hnorm over all hc streams, then projected per stream) - R = e2 + h2 over the
+    // hc streams, as one [n_embd, hc, T] tensor (the CUDA drafter's fc_embedding/fc_hidden split)
+    ggml_tensor* mtp_in_q4(ggml_tensor* e, ggml_tensor* h) {
+        const int il = g.n_layers;
+        ggml_tensor* eh = m.wl(il, "nextn.eh_proj.weight");   // [2*embd, embd]
+        ggml_tensor* e2 = mm(ggml_view_2d(ctx, eh, g.n_embd, g.n_embd, eh->nb[1], 0),
+                             rms(e, m.wl(il, "nextn.enorm.weight")));
+        ggml_tensor* hn = rms(h, m.wl(il, "nextn.hnorm.weight"));   // [hc*embd, T]
+        const int64_t nf = e->ne[1];
+        ggml_tensor* h2 = mm(ggml_view_2d(ctx, eh, g.n_embd, g.n_embd, eh->nb[1],
+                                          (size_t) g.n_embd * eh->nb[0]),
+                             ggml_reshape_2d(ctx, hn, g.n_embd, (int64_t) g.hc * nf));
+        ggml_tensor* R = ggml_add(ctx, ggml_reshape_3d(ctx, h2, g.n_embd, g.hc, nf),
+                                  ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, e2, g.n_embd, 1, nf),
+                                                 g.n_embd, g.hc, nf, 1));
+        return R;
     }
 
     // qwen35moe head: a single residual stream [n_embd, T] (no mHC); the last row (or every row of a window).
@@ -1123,11 +1205,14 @@ bool GlmMetal::Impl::run_slice(const int32_t* tok, int T, std::vector<float>& lo
             }
         }
         if (out) {
-            hid_host.resize((size_t) g.n_embd * hid_rows);
+            // Qwen4's NextN pairs the flat residual (hc_dim wide), held across forwards in hid_host's last column
+            const size_t hw = g.arch == GlmGeometry::Arch::Qwen4 && g.mtp ? (size_t) g.hc * (size_t) g.n_embd
+                                                                         : (size_t) g.n_embd;
+            hid_host.resize(hw * (size_t) hid_rows);
             ggml_backend_tensor_get(hid, hid_host.data(), 0, hid_host.size() * sizeof(float));
             hx_pos = pos + T - 1;
             hx_col = hid_rows - 1;
-            logits.resize((size_t) g.n_vocab * (window ? T : 1));
+            logits.resize((size_t) ggml_nelements(out));
             ggml_backend_tensor_get(out, logits.data(), 0, logits.size() * 4);
             ggml_free(ctx);
             // (after the reads: the drafter's graph takes the compute buffer the logits sit in)
@@ -1217,6 +1302,7 @@ bool GlmMetal::forward_window(const std::vector<int32_t>& tokens, std::vector<fl
     }
     m.win_p0 = m.pos;
     m.win_T = 0;
+    m.win_tok = tokens;
     if (!m.run_slice(tokens.data(), T, logits, err, true)) return false;
     m.win_T = T;
     m.pos += T;
@@ -1241,6 +1327,11 @@ bool GlmMetal::accept(int n, std::string& err) {
     m.pos = m.win_p0 + n;
     m.hx_pos = m.pos - 1;      // (hid_host holds every row of the window)
     m.dflash_forget(m.pos);
+    // the kept tokens join the PLE n-gram history (what forward() does per slice): the next slice's ple rows
+    // read the last two kept tokens, rejected drafts never happened
+    for (int i = 0; i < n && i < (int) m.win_tok.size(); ++i) m.hist.push_back(m.win_tok[(size_t) i]);
+    while (m.hist.size() > 2) m.hist.erase(m.hist.begin());
+    m.win_tok.clear();
     m.hx_col = n - 1;
     if (n == T) return true;   // the state is already the last row's
     // the recurrent state after row n - 1: conv history columns n .. n + dc - 1, the GDN snapshot T - n back
@@ -1250,10 +1341,18 @@ bool GlmMetal::accept(int n, std::string& err) {
     ggml_context* ctx = ggml_init(ip);
     ggml_cgraph* gf = ggml_new_graph_custom(ctx, 512, false);
     const int64_t dc = m.g.d_conv - 1;
-    // GLM's conv state is per projection (3 sub-windows of [dc, d_inner]); qwen35moe's is one fused
-    // [dc, conv_channels] window, so the rollback reads a single channel plane
-    const int64_t cplanes = m.g.arch == GlmGeometry::Arch::Qwen ? 1 : 3;
+    // GLM's conv state is per projection (3 sub-windows of [dc, d_inner]); qwen35moe's and qwen4exp's is one
+    // fused [dc, conv_channels] window, so the rollback reads a single channel plane
+    const int64_t cplanes = m.g.arch == GlmGeometry::Arch::Glm ? 3 : 1;
     for (const LayerState& s : m.ls) {
+        if (s.ple_hist_win) {   // qwen4exp's PLE conv history after row n - 1 (its rows are the slice's own);
+                                // the layer's own GDN state below rolls back too - it is a recurrent layer as well
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_view_3d(ctx, s.ple_hist_win, s.ple_hist->ne[0],
+                                                                    s.ple_hist->ne[1], 1, s.ple_hist_win->nb[1],
+                                                                    s.ple_hist_win->nb[2],
+                                                                    (size_t) (n - 1) * s.ple_hist_win->nb[2]),
+                                                   s.ple_hist));
+        }
         if (!s.conv) continue;
         ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_view_3d(ctx, s.conv_win, dc, s.conv->ne[1], cplanes,
                                                                 s.conv_win->nb[1], s.conv_win->nb[2],
@@ -1290,8 +1389,9 @@ bool GlmMetal::mtp_step(int32_t token, int64_t pos, bool from_trunk, int32_t& dr
     }
     std::vector<float> e;
     if (!m.embed_raw(&token, 1, e, err)) return false;
-    const std::vector<float> h = from_trunk ? std::vector<float>(m.hid_host.begin() + (long) m.hx_col * g.n_embd,
-                                                                 m.hid_host.begin() + (long) (m.hx_col + 1) * g.n_embd)
+    const size_t hw = g.arch == GlmGeometry::Arch::Qwen4 ? (size_t) g.hc * (size_t) g.n_embd : (size_t) g.n_embd;
+    const std::vector<float> h = from_trunk ? std::vector<float>(m.hid_host.begin() + (long) m.hx_col * (long) hw,
+                                                                 m.hid_host.begin() + (long) (m.hx_col + 1) * (long) hw)
                                             : m.mtp_hx;
     const size_t mem = ggml_tensor_overhead() * kGraphNodes + ggml_graph_overhead_custom(kGraphNodes, false);
     if (m.arena.size() < mem) m.arena.resize(mem);
@@ -1301,36 +1401,65 @@ bool GlmMetal::mtp_step(int32_t token, int64_t pos, bool from_trunk, int32_t& dr
         ggml_context* ctx = ggml_init(ip);
         Builder b{m, g, ctx, ggml_new_graph_custom(ctx, kGraphNodes, false), 1, pos, false, e.data(), {}, {}};
         const bool qwen = g.arch == GlmGeometry::Arch::Qwen;
+        const bool q4 = g.arch == GlmGeometry::Arch::Qwen4;
         ggml_tensor *x, *out = nullptr, *top = nullptr;
         if (part == 0) {   // the attention half, the router
             x = b.mtp_in(b.input(GGML_TYPE_F32, g.n_embd, 1, e.data(), e.size() * 4),
-                         b.input(GGML_TYPE_F32, g.n_embd, 1, h.data(), h.size() * 4));
-            ggml_tensor* hn = b.rms(x, m.wl(il, "attn_norm.weight"));
-            // GLM's NextN block is a DSA layer; qwen35moe's is a full GQA layer (qwen_attn), and the FFN norm is
-            // post_attention_norm on a single residual stream (no mHC)
-            x = ggml_add(ctx, x, qwen ? b.qwen_attn(il, hn) : b.dsa(il, hn));
-            ggml_tensor* f = b.rms(x, m.wl(il, qwen ? "post_attention_norm.weight" : "ffn_norm.weight"));
+                         b.input(GGML_TYPE_F32, (int64_t) h.size(), 1, h.data(), h.size() * 4));
             ggml_tensor *wts, *sh;
-            if (qwen) b.route_qwen(il, f, &top, &wts, &sh);
-            else      b.route(il, f, &top, &wts, &sh);
-            if (m.pool.all_resident()) {
-                out = ggml_add(ctx, x, b.experts_out(il, b.slot_ids(il, top), f, wts, sh));
+            ggml_tensor* f = nullptr;
+            if (q4) {
+                // qwen4exp's NextN block is a whole trunk layer: the hc mixers around its QSA attention and MoE,
+                // exactly layer_qwen4's shape (its residual streams start from eh_proj's row broadcast over hc)
+                if (!m.pool.all_resident()) {   // as layer_qwen4: no cut path (no carries for the 4 streams)
+                    err = "the NextN block's experts are not all resident - raise the RAM allowed to the pool";
+                    ggml_free(ctx);
+                    return false;
+                }
+                ggml_tensor* R = x;   // mtp_in_q4's [embd, hc, 1] streams
+                ggml_tensor* inject = nullptr;
+                ggml_tensor* mixed = b.hc4_mix(R, "hc_attn", &inject, il);
+                R = b.hc4_combine(R, b.qwen_attn(il, mixed), inject, il);
+                f = b.hc4_mix(R, "hc_ffn", &inject, il);
+                b.route_qwen(il, f, &top, &wts, &sh);
+                out = b.hc4_combine(R, b.experts_out(il, b.slot_ids(il, top), f, wts, sh), inject, il);
             } else {
-                b.expand(ggml_cpy(ctx, f, b.cols(m.c_x, 1)));
-                b.expand(ggml_cpy(ctx, wts, b.cols3(m.c_w, 1)));
-                b.expand(ggml_cpy(ctx, sh, b.cols(m.c_shexp, 1)));
-                b.expand(ggml_cpy(ctx, x, ggml_view_1d(ctx, m.c_mres, g.n_embd, 0)));
-                ggml_set_output(top);
-                b.expand(top);
+                ggml_tensor* hn = b.rms(x, m.wl(il, "attn_norm.weight"));
+                // GLM's NextN block is a DSA layer; qwen35moe's is a full GQA layer (qwen_attn), and the FFN norm is
+                // post_attention_norm on a single residual stream (no mHC)
+                x = ggml_add(ctx, x, qwen ? b.qwen_attn(il, hn) : b.dsa(il, hn));
+                f = b.rms(x, m.wl(il, qwen ? "post_attention_norm.weight" : "ffn_norm.weight"));
+                if (qwen) b.route_qwen(il, f, &top, &wts, &sh);
+                else      b.route(il, f, &top, &wts, &sh);
+                if (m.pool.all_resident()) {
+                    out = ggml_add(ctx, x, b.experts_out(il, b.slot_ids(il, top), f, wts, sh));
+                } else {
+                    b.expand(ggml_cpy(ctx, f, b.cols(m.c_x, 1)));
+                    b.expand(ggml_cpy(ctx, wts, b.cols3(m.c_w, 1)));
+                    b.expand(ggml_cpy(ctx, sh, b.cols(m.c_shexp, 1)));
+                    b.expand(ggml_cpy(ctx, x, ggml_view_1d(ctx, m.c_mres, g.n_embd, 0)));
+                    ggml_set_output(top);
+                    b.expand(top);
+                }
             }
-        } else {           // the experts the host made resident
+        } else {           // the experts the host made resident (the GLM / qwen35moe cut path; qwen4 never cuts)
             ggml_tensor* ids = b.input(GGML_TYPE_I32, g.n_expert_used, 1, slots.data(), slots.size() * 4);
             out = b.experts_out(il, ids, b.cols(m.c_x, 1), b.cols3(m.c_w, 1), b.cols(m.c_shexp, 1));
             out = ggml_add(ctx, ggml_reshape_2d(ctx, m.c_mres, g.n_embd, 1), out);
         }
         ggml_tensor *hx = nullptr, *arg = nullptr;
         if (out) {
-            hx = b.rms(out, m.wl(il, "nextn.shared_head_norm.weight"));
+            if (q4) {
+                // the block's own final mixer (nextn.hc_head_*), then the shared head - the same read the trunk's
+                // head makes, at the block's weights, for the draft token.  The chained step's hidden is the flat
+                // residual `out` itself (hc_dim wide - what hnorm norms), carried in mtp_hx below.
+                ggml_tensor* mixed = b.hc4_read_rows(out, "nextn.hc_head", 1, il);
+                hx = ggml_reshape_2d(ctx, mixed, g.n_embd, 1);
+                ggml_set_output(out);
+                b.expand(out);
+            } else {
+                hx = b.rms(out, m.wl(il, "nextn.shared_head_norm.weight"));
+            }
             arg = ggml_argmax(ctx, b.mm(m.w("output.weight"), hx));
             ggml_set_output(hx);
             ggml_set_output(arg);
@@ -1344,8 +1473,10 @@ bool GlmMetal::mtp_step(int32_t token, int64_t pos, bool from_trunk, int32_t& dr
             return false;
         }
         if (out) {
-            m.mtp_hx.resize((size_t) g.n_embd);
-            ggml_backend_tensor_get(hx, m.mtp_hx.data(), 0, m.mtp_hx.size() * sizeof(float));
+            // the chained step's hidden: qwen4exp's flat residual (hc_dim), the head-normed stream elsewhere
+            const size_t hw2 = q4 ? (size_t) g.hc * (size_t) g.n_embd : (size_t) g.n_embd;
+            m.mtp_hx.resize(hw2);
+            ggml_backend_tensor_get(out, m.mtp_hx.data(), 0, hw2 * sizeof(float));
             ggml_backend_tensor_get(arg, &draft, 0, sizeof(int32_t));
             ggml_free(ctx);
             return true;
@@ -1415,9 +1546,12 @@ void GlmMetal::snapshot_save() {
     }
     m.snap_pos = m.pos;
     m.hx_snap = m.hx_pos;
-    if (m.hx_pos >= 0)
-        m.hid_snap.assign(m.hid_host.begin() + (long) m.hx_col * m.g.n_embd,
-                          m.hid_host.begin() + (long) (m.hx_col + 1) * m.g.n_embd);
+    if (m.hx_pos >= 0) {
+        const size_t hw = m.g.arch == GlmGeometry::Arch::Qwen4 && m.g.mtp ? (size_t) m.g.hc * (size_t) m.g.n_embd
+                                                                          : (size_t) m.g.n_embd;
+        m.hid_snap.assign(m.hid_host.begin() + (long) m.hx_col * (long) hw,
+                          m.hid_host.begin() + (long) (m.hx_col + 1) * (long) hw);
+    }
 }
 
 bool GlmMetal::snapshot_restore() {

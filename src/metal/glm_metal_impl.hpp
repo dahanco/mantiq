@@ -76,6 +76,7 @@ struct LayerState {             // what a layer keeps between tokens
     ggml_tensor* ssm_win = nullptr;     // KDA, verify window: [S*S*H, W] the state after each row, newest first
     ggml_tensor* ple_hist = nullptr;    // qwen4exp PLE: [(kern-1)*ngram, hc_dim] causal-conv history, oldest first
     ggml_tensor* ple_hist_snap = nullptr;   // its snapshot (the serve loop's prompt reuse)
+    ggml_tensor* ple_hist_win = nullptr;    // qwen4exp PLE, verify window: [hist, hc_dim, W] the history after each row
 };
 
 struct GlmMetal::Impl {
@@ -124,6 +125,7 @@ struct GlmMetal::Impl {
     std::vector<float> mtp_hx;          // the last MTP step's own hidden state (the next chained step's input)
     ggml_tensor* c_mres = nullptr;      // [n_embd] the MTP step's residual across its expert cut
     int win_T = 0;                      // the open window's rows (0: none)
+    std::vector<int32_t> win_tok;       // the open window's tokens (accept keeps the first n in hist)
     int64_t win_p0 = 0;
 
     std::vector<uint8_t> arena;         // the graphs' ggml context (metadata only), kept between forwards
