@@ -12,6 +12,7 @@
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/cvec.hpp"
@@ -581,9 +582,13 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     if (!m.stager) {
         m.stager = std::make_unique<Stager>();
         m.stager->from = src;
-        const int hw = (int) std::thread::hardware_concurrency();
+        // the host copies are memory-bound and run beside the GPU's prefill: size them from the physical cores
+        // (leaving the host loop and the OS a core) - the old min(4, hw/4) cap left most of a many-core box
+        // idle while blob staging fed the prompt path
+        const int phys = (int) strata::kernels::cpu::physical_cores(false, nullptr).size();
+        const int def_stagers = std::clamp(phys > 2 ? phys - 2 : phys, 2, 16);
         const char* stv = std::getenv("STRATA_STAGER_THREADS");   // D-5: the host copy threads of unpinned blobs
-        if (!m.stager->init((size_t) MAXBLOB(), stv ? std::clamp(std::atoi(stv), 1, 32) : std::max(2, std::min(4, hw / 4))))
+        if (!m.stager->init((size_t) MAXBLOB(), stv ? std::clamp(std::atoi(stv), 1, 32) : def_stagers))
             ok = false;
     }
     m.steps_host.resize(T * strata::kernels::kStepCount);

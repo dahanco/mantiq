@@ -8681,14 +8681,14 @@ def add_model_flow(a) -> Path | None:
         if small_vram >= 6:
             tier = (("--max-context", "4096"), ("--prefill", "auto"),
                     ("--expert-cache", "auto"), ("--spec", "2"),
-                    ("--prompt-window", "8"), ("--vram-reserve-mib", "700"),
-                    ("--pool-workers", "6"))
+                    ("--prompt-window", "8"), ("--vram-reserve-mib", "700"))
+            # (no --pool-workers: the engine defaults to the performance cores - the tier's old fixed 6/4
+            # caps undersized the CPU expert pool on many-core boxes; a hand-tuned value is still kept below)
             note = "small GPU detected: expert cache sized from free VRAM (auto, ~2400 slots on 8 GB); MTP kept"
         else:
             tier = (("--max-context", "2048"), ("--prefill", "auto"),
                     ("--expert-cache", "150"), ("--spec", "2"),
-                    ("--prompt-window", "8"), ("--vram-reserve-mib", "250"),
-                    ("--pool-workers", "4"))
+                    ("--prompt-window", "8"), ("--vram-reserve-mib", "250"))
             note = "small GPU detected: wrote conservative 4 GB settings automatically"
         for flag, value in tier:
             set_arg(args, flag, value)

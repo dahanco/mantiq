@@ -2,6 +2,7 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/cpu/pool.hpp"
 
 #include "strata/core/pinned.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -1860,9 +1861,11 @@ bool GgufExpertSource::open(const std::string& shard1, int64_t n_layers, int64_t
     ring_of_.assign((size_t) (n_layers * n_expert), -1);
     res_off_.assign((size_t) (n_layers * n_expert), kNone);
     pf_stamp_.assign((size_t) (n_layers * n_expert), -1);
-    // the stagers: a quarter of the hardware threads, 2 to 8 (MNTQ_EXPERT_STAGERS sets it; 0: blob() assembles alone) -
-    // or, where the misses are read unbuffered (Linux), the reads at once the drive serves fastest (measured once a drive)
-    int stagers = std::clamp((int) std::thread::hardware_concurrency() / 4, 2, 8);
+    // the stagers: the physical cores minus a small reserve for the host loop (MNTQ_EXPERT_STAGERS sets it;
+    // 0: blob() assembles alone) - or, where the misses are read unbuffered (Linux), the reads at once the
+    // drive serves fastest (measured once a drive)
+    const int phys = (int) strata::kernels::cpu::physical_cores(false, nullptr).size();
+    int stagers = std::clamp(phys > 2 ? phys - 2 : phys, 2, 12);
     std::string drive_said;
     if (const char* v = std::getenv("MNTQ_EXPERT_STAGERS")) {
         stagers = std::clamp(std::atoi(v), 0, 64);
