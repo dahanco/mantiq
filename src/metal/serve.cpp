@@ -560,9 +560,9 @@ struct Server {
 
 }  // namespace
 
-int mtp_draft_cap() {   // MNTQ_GLM_MTP_DRAFT (default 3), at most 8 drafts a round
+int mtp_draft_cap() {   // MNTQ_GLM_MTP_DRAFT (default 1), at most 8 drafts a round
     const char* v = std::getenv("MNTQ_GLM_MTP_DRAFT");
-    return std::min(8, std::max(0, v && *v ? std::atoi(v) : 3));
+    return std::min(8, std::max(0, v && *v ? std::atoi(v) : 1));
 }
 
 int serve(GlmMetal& model, const std::vector<std::string>& args) {

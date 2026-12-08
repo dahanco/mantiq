@@ -8613,8 +8613,14 @@ def add_model_flow(a) -> Path | None:
         need = list(PACK_FILES) + ["expert-profile.bin"]
         if a.repack or read_json(pack / PACK_SOURCES).get("tools") != tools or \
                 not all((pack / f).exists() for f in need) or pack_stale(pack, files) is not None:
+            try:
+                pack.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                fail(f"{pack.parent} cannot be made: the pack is written beside the other models' packs "
+                     f"(models_cfg/packs)", str(e))
             if not os.access(pack.parent, os.W_OK):
-                fail(f"{pack.parent} is not writable: the pack is written beside the GGUF file")
+                fail(f"{pack.parent} is not writable: the pack is written beside the other models' packs "
+                     f"(models_cfg/packs)", f"make {ROOT / 'models_cfg'} writable, or run Mantiq from a folder you can write")
             say(f"  Building the pack of {src.name} in {pack} (a few minutes) ...")
             run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(pack_src), "--out", str(pack),
                  "--compat-bf16"], env=env_trunk)

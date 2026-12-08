@@ -373,7 +373,7 @@ def settings_of(cfg: dict) -> dict:
             dec = mntq_names.lookup(env, "MNTQ_GLM_MTP_DECODE")
             off = str(mntq_names.lookup(env, "MNTQ_GLM_NO_MTP", "") or "").strip() not in ("", "0")
             out.update(draft="mtp" if ggml_mtp(cfg) and not off and _int(dec, 1) != 0 else "none",
-                       mtp_drafts=max(1, min(8, _int(mntq_names.lookup(env, "MNTQ_GLM_MTP_DRAFT"), 3) or 3)),
+                       mtp_drafts=max(1, min(8, _int(mntq_names.lookup(env, "MNTQ_GLM_MTP_DRAFT"), 1) or 1)),
                        prompt_lookup=_int(flag(args, "--suffix-draft"), 3) != 0)
             return out
         # (--mtp-max-t: the MTP's window, the pending token plus the drafts it offers, so one draft is 2 - the engine's
