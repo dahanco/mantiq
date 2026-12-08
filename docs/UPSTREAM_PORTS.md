@@ -288,6 +288,15 @@ the command line already did.
   lifted). The chunked engines themselves (`Prefill`, `Qwen35MoePrefill`, GLM, DS4 flow, MM3) already were
   RustingStrata's method - chunked, layer-major, experts grouped and read once per chunk, misses staged beside
   compute - and keep their measured staging.
+* **Decode thread defaults are the measured-fastest sizing** (i7-12700K, 8P+4E/20 logical, Qwen4 IQ1_S,
+  2000-token prompt, 128 greedy decode, 2026-12-08): expert pool on the performance cores only (7 workers +
+  host, the engine default) **70.8 tok/s**; all physical cores (11) 54.1; `--pool-workers 12/20` 54.4/43.6;
+  `--pool-workers 4` 67.3. The barrier-synchronised pool waits on its slowest worker, so efficiency cores and
+  SMT siblings only subtract. The CPU lane (`mntq-cpu`, ggml) shows the same shape: 8 threads (P-cores)
+  17.3 tok/s, 12 threads 14.8, 20 threads 9.5 - its default already sizes to the performance cores. The
+  prefill/arena stager counts do not move decode (70.5 vs 69.8 tok/s for phys-2 vs the old cap of 4, within
+  noise); they are sized from the physical cores for cold-cache streaming headroom. `STRATA_POOL_ALL_CORES=1`
+  and `--pool-workers N` remain as overrides.
 * **Qwen4exp original GGUFs run as published** (no trunk copy): the published file is llama.cpp's layout (41
   blocks incl. the MTP block, four fused dense tensors). `iq_pack` expands the fused tensors into split index
   rows over the original shards, `NativeDense` registers the attn_qkv/gate split views for its MMVQ override,
