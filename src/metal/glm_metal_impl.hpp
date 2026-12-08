@@ -22,6 +22,9 @@ struct TensorLoc {
     uint64_t offset = 0;      // file offset of the tensor data
     ggml_tensor* meta = nullptr;
     uint64_t size = 0;        // the file's size, so a truncated shard is caught at load
+    int64_t rows0 = 0, rows1 = -1;   // row slice [rows0, rows1) of meta's rows (a fused tensor's part:
+                                     // llama.cpp-layout qwen4exp fuses qkv+gate etc. - the split views are
+                                     // these rows; -1 = the whole tensor)
 };
 
 size_t free_memory();   // glm_metal_load.cpp: what this Mac could give the process now

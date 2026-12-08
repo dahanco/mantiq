@@ -29,6 +29,7 @@ weights. Experts, native attention projections, token embeddings and the disk-ba
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import pathlib
@@ -249,8 +250,71 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False, arch: st
     served = 0
     converted = []
     dense_f16 = []
+    # llama.cpp-layout qwen4exp GGUFs fuse four dense tensors (attn_qkv_gate, ssm_beta_alpha,
+    # hc_*_down_inject); the engine reads them split. Expand each fused tensor into row views - byte-exact
+    # slices of the same rows, the cuts tools/qwen4_split_gguf.py makes as a file, here as index entries
+    # over the original shards, so no trunk copy has to be written.
+    items = model.where
+    if arch == "qwen4exp":
+        meta = next(iter(model.where.values()))[0].metadata
+        def _dim(key):
+            v = meta.get("qwen4exp." + key)
+            if v is None:
+                raise ValueError(f"merged qwen4exp tensors need qwen4exp.{key}")
+            return int(v)
+        try:
+            dims = {k: _dim(k) for k in
+                    ("ssm.state_size", "ssm.group_count", "ssm.inner_size",
+                     "hyper_connection.count", "hyper_connection.low_rank")}
+        except ValueError as e:
+            print(e)
+            return 1
+        def merged_parts(nm, tt):
+            if len(tt.shape) != 2:
+                return None
+            R = int(tt.shape[1])
+            st, inner = dims["ssm.state_size"], dims["ssm.inner_size"]
+            if nm.endswith(".attn_qkv_gate.weight"):
+                qkv_w = 2 * st * dims["ssm.group_count"] + inner
+                if R != qkv_w + inner:
+                    raise ValueError(f"{nm}: {R} rows is not qkv {qkv_w} + gate {inner}")
+                pre = nm[: -len("attn_qkv_gate.weight")]
+                return [(pre + "attn_qkv.weight", 0, qkv_w), (pre + "attn_gate.weight", qkv_w, R)]
+            if nm.endswith(".ssm_beta_alpha.weight"):
+                if R % 2:
+                    raise ValueError(f"{nm}: odd row count {R} cannot split beta/alpha")
+                pre = nm[: -len("ssm_beta_alpha.weight")]
+                return [(pre + "ssm_beta.weight", 0, R // 2), (pre + "ssm_alpha.weight", R // 2, R)]
+            for fused, parts in (("hc_attn_down_inject.weight", ("hc_attn_down.weight", "hc_attn_inject.weight")),
+                                 ("hc_ffn_down_inject.weight", ("hc_ffn_down.weight", "hc_ffn_inject.weight"))):
+                if nm.endswith(fused):
+                    lr, hc = dims["hyper_connection.low_rank"], dims["hyper_connection.count"]
+                    if R != lr + hc:
+                        raise ValueError(f"{nm}: {R} rows is not down {lr} + inject {hc}")
+                    pre = nm[: -len(fused)]
+                    return [(pre + parts[0], 0, lr), (pre + parts[1], lr, R)]
+            return None
+        try:
+            expanded = {}
+            for nm, ent in model.where.items():
+                parts = merged_parts(nm, ent[1])
+                if not parts:
+                    expanded[nm] = ent
+                    continue
+                tt0 = ent[1]
+                row_bytes = tt0.expected_bytes() // int(tt0.shape[1])
+                for pname, r0, r1 in parts:
+                    tt = copy.copy(tt0)
+                    tt.name = pname
+                    tt.shape = (tt0.shape[0], r1 - r0) + tuple(tt0.shape[2:])
+                    tt.offset += r0 * row_bytes
+                    expanded[pname] = (ent[0], tt, ent[2], ent[3])
+        except ValueError as e:
+            print(e)
+            return 1
+        items = expanded
     with open(out / "dense.bin", "wb") as fo:
-        for name, (g, t, mm, _) in model.where.items():
+        for name, (g, t, mm, _) in items.items():
             if is_expert(t.name) or t.name in NOT_IN_PACK:
                 continue
             if block_count is not None and name.startswith("blk."):

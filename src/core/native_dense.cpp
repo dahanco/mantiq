@@ -58,11 +58,19 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
             const int trunk = trunk_layers(gguf);
-            for (const auto& tensor : gguf.tensors())
-                if (eligible(tensor, include_ple_key) && !in_mtp_block(tensor, trunk) &&
-                    strata::kernels::native_mmvq_supported(tensor.type) &&
-                    tensor.shape.size() == 2)
-                    out.insert(tensor.name);
+            for (const auto& tensor : gguf.tensors()) {
+                if (in_mtp_block(tensor, trunk) || tensor.shape.size() != 2 ||
+                    !strata::kernels::native_mmvq_supported(tensor.type))
+                    continue;
+                // llama.cpp-layout files fuse qkv+gate into one tensor: both split names are served from it
+                if (tensor.name.ends_with(".attn_qkv_gate.weight")) {
+                    const std::string pre = tensor.name.substr(0, tensor.name.size() - std::string("attn_qkv_gate.weight").size());
+                    out.insert(pre + "attn_qkv.weight");
+                    out.insert(pre + "attn_gate.weight");
+                    continue;
+                }
+                if (eligible(tensor, include_ple_key)) out.insert(tensor.name);
+            }
         }
         return true;
     } catch (const std::exception& error) {
@@ -146,36 +154,86 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
             }
             const int trunk = trunk_layers(gguf);
-            for (const auto& tensor : gguf.tensors()) {
-                if (!eligible(tensor, include_ple_key) || in_mtp_block(tensor, trunk)) continue;
-                if (!seen.insert(tensor.name).second) {
-                    err = "native dense: duplicate tensor " + tensor.name; return false;
+            // one split name over a row range of a (possibly fused) tensor: the canonical ref fixes the shape,
+            // the upload copies that range's rows - byte-exact for quantized rows, which are self-contained
+            auto attach = [&](const std::string& part_name, const uint8_t* src_data, int64_t rows,
+                              uint32_t type) -> bool {
+                if (!seen.insert(part_name).second) {
+                    err = "native dense: duplicate tensor " + part_name; return false;
                 }
-                auto found = table.table_.find(tensor.name);
+                auto found = table.table_.find(part_name);
                 if (found == table.table_.end()) {
-                    err = "native dense: tensor absent from canonical table: " + tensor.name; return false;
+                    err = "native dense: tensor absent from canonical table: " + part_name; return false;
                 }
                 auto& ref = found->second;
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
-                if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
-                if (!ref.quantized() || tensor.shape.size() != 2 ||
-                    ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
-                    tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
-                    err = "native dense: incompatible matrix " + tensor.name; return false;
+                if (!strata::kernels::native_mmvq_supported(type)) return true;   // canonical copy serves it
+                if (!ref.quantized() || ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
+                    rows != ref.ne1) {
+                    err = "native dense: incompatible matrix " + part_name; return false;
                 }
-                const auto bytes = strata::kernels::native_mmvq_weight_bytes(
-                    tensor.type, (int) ref.ne0, (int) ref.ne1);
+                const auto bytes = strata::kernels::native_mmvq_weight_bytes(type, (int) ref.ne0, (int) ref.ne1);
                 void* allocation = nullptr;
                 auto status = cudaMalloc(&allocation, bytes);
                 DevicePtr data(allocation);
                 if (status == cudaSuccess)
-                    status = cudaMemcpy(data.get(), gguf.tensor_data(tensor), bytes, cudaMemcpyHostToDevice);
+                    status = cudaMemcpy(data.get(), src_data, bytes, cudaMemcpyHostToDevice);
                 if (status != cudaSuccess) {
-                    err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
+                    err = "native dense upload " + part_name + ": " + cudaGetErrorString(status); return false;
                 }
                 max_in = (std::max)(max_in, (int) ref.ne0);
                 total += bytes;
-                pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data)});
+                pending.push_back(Pending{&ref, (int) type, bytes, std::move(data)});
+                return true;
+            };
+            for (const auto& tensor : gguf.tensors()) {
+                if (in_mtp_block(tensor, trunk)) continue;
+                // llama.cpp-layout files fuse the GDN projections: attn_qkv (rows [0, qkv)) + attn_gate (rows
+                // [qkv, total)) in one tensor - register both split views over its rows (the trunk-view file
+                // tools/qwen4_split_gguf.py writes carries them apart; since the reader accepts both layouts
+                // no converted copy is needed)
+                if (tensor.name.ends_with(".attn_qkv_gate.weight")) {
+                    if (!seen.insert(tensor.name).second) {
+                        err = "native dense: duplicate tensor " + tensor.name; return false;
+                    }
+                    if (tensor.shape.size() != 2) {
+                        err = "native dense: incompatible matrix " + tensor.name; return false;
+                    }
+                    const std::string pre = tensor.name.substr(0, tensor.name.size() -
+                        std::string("attn_qkv_gate.weight").size());
+                    auto rq = table.table_.find(pre + "attn_qkv.weight");
+                    auto rg = table.table_.find(pre + "attn_gate.weight");
+                    if (rq == table.table_.end() || rg == table.table_.end()) {
+                        err = "native dense: tensor absent from canonical table: " + tensor.name; return false;
+                    }
+                    const int64_t qkv_rows = rq->second.ne1, gate_rows = rg->second.ne1;
+                    if (tensor.shape[0] != (uint64_t) rq->second.ne0 || rq->second.ne0 != rg->second.ne0 ||
+                        tensor.shape[1] != (uint64_t) (qkv_rows + gate_rows)) {
+                        err = "native dense: incompatible fused matrix " + tensor.name; return false;
+                    }
+                    int be = 0, bb = 0;
+                    if (!strata::block_geometry(tensor.type, be, bb)) {
+                        err = "native dense: invalid block geometry " + tensor.name; return false;
+                    }
+                    const uint64_t row_bytes = tensor.shape[0] / (uint64_t) be * (uint64_t) bb;
+                    if (!attach(pre + "attn_qkv.weight", gguf.tensor_data(tensor), qkv_rows, tensor.type) ||
+                        !attach(pre + "attn_gate.weight",
+                                gguf.tensor_data(tensor) + (size_t) qkv_rows * row_bytes, gate_rows, tensor.type))
+                        return false;
+                    continue;
+                }
+                if (!eligible(tensor, include_ple_key)) continue;
+                if (tensor.shape.size() != 2) {
+                    err = "native dense: incompatible matrix " + tensor.name; return false;
+                }
+                {
+                    auto found = table.table_.find(tensor.name);
+                    if (found != table.table_.end() && tensor.shape[0] != (uint64_t) found->second.ne0) {
+                        err = "native dense: incompatible matrix " + tensor.name; return false;
+                    }
+                }
+                if (!attach(tensor.name, gguf.tensor_data(tensor), (int64_t) tensor.shape[1], tensor.type))
+                    return false;
             }
         }
         // No matrix of a supported quant type in these shards.  That is not an error: an unsloth "UD" quant

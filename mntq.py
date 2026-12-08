@@ -8525,33 +8525,21 @@ def add_model_flow(a) -> Path | None:
     ggml_lane = is_ggml_engine(a.backend) or is_ggml_engine(built_backend())
     q4lite = (arch == "qwen4exp" and int(meta.get("qwen4exp.embedding_length") or 0) == 2048)
     ple_gguf = qwen4_ple_gguf(src, files) if q4lite else None
-    trunk = None
-    if q4lite:
-        stem = SHARD_RE.sub("", src.name)
-        # CUDA reads the PLE table separately (--ple-gguf); the CPU/ggml lane reads one GGUF, so its trunk carries it.
-        trunk = src.with_name(f"{stem}-trunk40{'-ple' if ggml_lane else ''}.gguf")
-        env_trunk = dict(os.environ, STRATA_GGUF_PY=str(ROOT / "third_party" / "llama.cpp" / "gguf-py"))
-        if trunk.exists() and not qwen4_trunk_complete(trunk):
-            warn(f"{trunk.name} is truncated (the last tensor runs past the file): writing it again")
-            trunk.unlink(missing_ok=True)
-        if not trunk.exists():
-            say(f"  Writing the 40-block trunk view of {src.name} in {trunk} (a few minutes) ...")
-            cmd = [sys.executable, str(ROOT / "tools" / "qwen4_split_gguf.py"), "--gguf", str(files[0]),
-                   "--out", str(trunk)]
-            if ggml_lane:
-                if ple_gguf is None:
-                    fail(f"{src.name} has no per_layer_token_embd.weight, and no other GGUF beside it carries one",
-                         "download Qwen4-35B-A3B-PLE-Q4.gguf (or the model's official last shard) into the same "
-                         "folder and add the model again")
-                cmd += ["--with-ple", str(ple_gguf)]
-            run(cmd, env=env_trunk)
-        else:
-            ok(f"trunk view: {trunk}")
+    # The engine reads the published file as it is: iq_pack and both loaders make the trunk cuts (split the
+    # fused tensors, drop the MTP block) as views over the original shards, so no trunk copy is written any
+    # more (tools/qwen4_split_gguf.py still makes one for other tools).  `trunk` below is shard 1 itself.
+    env_trunk = dict(os.environ, STRATA_GGUF_PY=str(ROOT / "third_party" / "llama.cpp" / "gguf-py"))
+    if q4lite and ggml_lane and ple_gguf is None:
+        fail(f"{src.name} has no per_layer_token_embd.weight, and no other GGUF beside it carries one",
+             "download Qwen4-35B-A3B-PLE-Q4.gguf (or the model's official last shard) into the same "
+             "folder and add the model again")
+    trunk = files[0] if q4lite else None
     pack_src = trunk if q4lite else files[0]
     if q4lite and ggml_lane:
         # The native Mantiq CPU engine now implements qwen4exp itself (hyper-connections, GDN, QSA, PLE, MoE): the
-        # combined trunk (the PLE table inside it) runs in mntq-cpu through the same serve protocol the dashboard
-        # drives every Mantiq engine with.  No llama-server lane.
+        # published shards run in mntq-cpu as they are (its loader splits the fused tensors and reads the PLE
+        # table from the shard that carries it) through the same serve protocol the dashboard drives every
+        # Mantiq engine with.  No llama-server lane.
         exe = ROOT / BUILD_DIRS["cpu"] / engine_name("cpu")
         if not exe.is_file():
             fail(f"the native CPU engine is not built ({exe})",

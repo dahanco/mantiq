@@ -288,6 +288,13 @@ the command line already did.
   lifted). The chunked engines themselves (`Prefill`, `Qwen35MoePrefill`, GLM, DS4 flow, MM3) already were
   RustingStrata's method - chunked, layer-major, experts grouped and read once per chunk, misses staged beside
   compute - and keep their measured staging.
+* **Qwen4exp original GGUFs run as published** (no trunk copy): the published file is llama.cpp's layout (41
+  blocks incl. the MTP block, four fused dense tensors). `iq_pack` expands the fused tensors into split index
+  rows over the original shards, `NativeDense` registers the attn_qkv/gate split views for its MMVQ override,
+  the CPU lane registers all four splits as row slices and trims `block_count` by `nextn_predict_layers`, and
+  the add-model flow no longer writes `-trunk40`/`-trunk40-ple` files (existing configs pointing at them keep
+  working - both layouts load). Verified token-identical against the trunk view on IQ1_S (CUDA CLI and
+  `mntq-cpu`, same prompt/flags).
 
 ## Chunked prompt reads in `--serve` (native qwen4) - `MNTQ_SERVE_PREFILL`
 

@@ -168,7 +168,7 @@ bool GlmMetal::Impl::read_geometry(std::string& err) {
     if (g.arch == GlmGeometry::Arch::Qwen4) {
         // Qwen4-35B-A3B (qwen4exp): 4-stream hyper-connections around a hybrid GDN/QSA trunk, a 256-expert
         // top-8 MoE and the one n-gram PLE layer.  The table itself is not a dense weight: it is read on the host.
-        g.n_layers = (int) m.num("block_count", 40);
+        g.n_layers = (int) m.num("block_count", 40) - (int) m.num("nextn_predict_layers", 0);
         g.n_embd = (int) m.num("embedding_length", 2048);
         g.n_head = (int) m.num("attention.head_count", 16);
         g.n_head_kv = (int) m.num("attention.head_count_kv", 2);
@@ -562,16 +562,22 @@ bool Weights::load(const std::vector<std::pair<std::string, TensorLoc>>& tensors
             const auto& [name, l] = tensors[i];
             ggml_tensor* t = ggml_dup_tensor(ctx, l.meta);
             ggml_set_name(t, name.c_str());
+            uint64_t rowoff = l.offset;
+            if (l.rows1 > l.rows0) {   // a row slice of a fused tensor (see TensorLoc): narrow the copy
+                const uint64_t rb = ggml_nbytes(l.meta) / (uint64_t) l.meta->ne[1];
+                rowoff += (uint64_t) l.rows0 * rb;
+                t->ne[1] = l.rows1 - l.rows0;
+            }
             if (ggml_backend_tensor_alloc(buf, t, base + at) != GGML_STATUS_SUCCESS) {
                 err = "cannot place " + name;
                 return false;
             }
             if (host_ptr || !dev) {
-                jobs.push_back({l.fd, l.offset, base + at, ggml_nbytes(t)});
+                jobs.push_back({l.fd, rowoff, base + at, ggml_nbytes(t)});
             } else {
                 const size_t n = ggml_nbytes(t);
                 if (stage.size() < n) stage.resize(n);
-                std::vector<ReadJob> one{{l.fd, l.offset, stage.data(), n}};
+                std::vector<ReadJob> one{{l.fd, rowoff, stage.data(), n}};
                 if (!reader.read(one, err)) return false;
                 ggml_backend_tensor_set(t, stage.data(), 0, n);
             }
@@ -587,12 +593,59 @@ bool Weights::load(const std::vector<std::pair<std::string, TensorLoc>>& tensors
 bool GlmMetal::Impl::load_weights(std::string& err) {
     // every trunk tensor except the token embedding (CPU rows) and the routed experts (the pool)
     std::vector<std::pair<std::string, TensorLoc>> dense;
+    // llama.cpp-layout qwen4exp fuses four dense tensors; the graph reads them split. Register each fused
+    // tensor as its two row slices (the cuts tools/qwen4_split_gguf.py makes as a file, here as views, so the
+    // published shards load as they are)
+    struct FusedPart { const char* fused; const char* first; const char* second; int64_t cut; };
+    const int64_t qkv_w = 2 * (int64_t) g.gdn_head_dim * g.gdn_k_heads + g.gdn_value_dim;
+    const FusedPart fused_parts[] = {
+        {"attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight", qkv_w},
+        {"hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight", g.hc_lr},
+        {"hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight", g.hc_lr},
+    };
     for (const auto& [name, l] : loc) {
         if (name == "token_embd.weight" || name == "per_layer_token_embd.weight" ||
             name.find("_exps.") != std::string::npos) continue;
         if (name.rfind("blk.", 0) == 0 && std::strtol(name.c_str() + 4, nullptr, 10) >= g.n_layers + (g.mtp ? 1 : 0))
             continue;
-        dense.push_back({name, l});
+        bool expanded = false;
+        if (g.arch == GlmGeometry::Arch::Qwen4 && l.meta != nullptr) {
+            const int64_t R = l.meta->ne[1];
+            auto push_slice = [&](const std::string& pname, int64_t r0, int64_t r1) {
+                TensorLoc s = l;
+                s.rows0 = r0;
+                s.rows1 = r1;
+                dense.push_back({pname, s});
+            };
+            for (const auto& fp : fused_parts) {
+                const std::string suf = std::string(".") + fp.fused;
+                if (!name.ends_with(suf)) continue;
+                const int64_t want = (std::string(fp.fused) == "attn_qkv_gate.weight")
+                                         ? fp.cut + g.gdn_value_dim
+                                         : fp.cut + g.hc;
+                if (R != want || fp.cut <= 0 || fp.cut >= R) {
+                    err = name + ": " + std::to_string(R) + " fused rows do not match the geometry (" +
+                          std::to_string(fp.cut) + " + " + std::to_string(want - fp.cut) + ")";
+                    return false;
+                }
+                const std::string pre = name.substr(0, name.size() - std::string(fp.fused).size());
+                push_slice(pre + fp.first, 0, fp.cut);
+                push_slice(pre + fp.second, fp.cut, R);
+                expanded = true;
+                break;
+            }
+            if (!expanded && name.ends_with(".ssm_beta_alpha.weight")) {
+                if (R % 2 != 0) {
+                    err = name + ": odd fused row count " + std::to_string(R) + " cannot split beta/alpha";
+                    return false;
+                }
+                const std::string pre = name.substr(0, name.size() - std::string("ssm_beta_alpha.weight").size());
+                push_slice(pre + "ssm_beta.weight", 0, R / 2);
+                push_slice(pre + "ssm_alpha.weight", R / 2, R);
+                expanded = true;
+            }
+        }
+        if (!expanded) dense.push_back({name, l});
     }
     std::sort(dense.begin(), dense.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
     if (!wts.load(dense, gpu_dev, o.io_threads, err)) return false;
