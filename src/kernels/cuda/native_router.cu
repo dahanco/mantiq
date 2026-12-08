@@ -96,6 +96,62 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < 10) weights[lane] = selected * inverse_selected_sum;
 }
+// The same contract for other (experts, top-k) shapes - Qwen4-35B-A3B's 256 / 8 - one warp per token, n_tok tokens
+// (8 per block).  Top-k is taken directly on the logits (exp is monotonic; the 1/sum_all of the full softmax
+// cancels identically in the top-k renormalisation), and the softmax is evaluated only over the selected k
+// logits.  Ties still break by ascending expert index.  The 512 / 10 path keeps its own kernels above.
+template <int NE, int K>
+__launch_bounds__(256, 1)
+__global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
+                           int n_tok) {
+    static_assert(NE % 32 == 0 && K <= 32, "experts in whole warps, at most 32 picks");
+    constexpr int V = NE / 32;
+    const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
+    if (tk >= n_tok) return;
+    logits += (size_t) tk * NE; ids += (size_t) tk * K; weights += (size_t) tk * K;
+    const int lane = threadIdx.x;
+    float values[V];
+#pragma unroll
+    for (int i = 0; i < V; ++i) values[i] = logits[lane + i * 32];
+    // Unrolled register mask avoids a dynamic values[expert/32] local-memory spill.
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        if (__isnanf(values[i])) values[i] = -FLT_MAX;
+    }
+    float sel_logit = -FLT_MAX;
+    float top0_logit = -FLT_MAX;
+#pragma unroll
+    for (int rank = 0; rank < K; ++rank) {
+        float best = values[0];
+        int expert = lane;
+#pragma unroll
+        for (int i = 1; i < V; ++i) {
+            if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+        }
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+        }
+        if (rank == 0) top0_logit = best;
+        if ((expert & 31) == lane) {
+#pragma unroll
+            for (int i = 0; i < V; ++i) {
+                if (lane + i * 32 == expert) values[i] = -INFINITY;
+            }
+            ids[rank] = expert;
+        }
+        if (rank == lane) sel_logit = best;
+    }
+    // Softmax only over the K selected logits (8 expf instead of 256).
+    const float w_raw = (lane < K) ? expf(sel_logit - top0_logit) : 0.0f;
+    float selected_sum = w_raw;
+#pragma unroll
+    for (int mask = 16; mask; mask >>= 1) selected_sum += __shfl_xor_sync(0xffffffffu, selected_sum, mask, 32);
+    selected_sum = max(selected_sum, 6.103515625e-5f);
+    if (lane < K) weights[lane] = w_raw / selected_sum;
+}
 bool valid(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % 4 == 0 && bytes <= UINTPTR_MAX - address;
@@ -121,6 +177,25 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
         !valid(weights, (size_t) n_tok * 10 * 4))
         throw std::invalid_argument("native router (multi) requires a stream and aligned [n,512]/[n,10] buffers");
     route<<<(unsigned) n_tok, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+bool native_router_topk_supported(int n_expert, int k) {
+    return (n_expert == 512 && k == 10) || (n_expert == 256 && k == 8);
+}
+void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok,
+                        void* stream) {
+    if (n_expert == 512 && k == 10) {   // the pinned kernels above, unchanged
+        if (n_tok == 1) native_router_top10(logits, ids, weights, stream);
+        else native_router_top10_multi(logits, ids, weights, n_tok, stream);
+        return;
+    }
+    if (!stream || n_tok < 1 || !native_router_topk_supported(n_expert, k) ||
+        !valid(logits, (size_t) n_tok * n_expert * 4) || !valid(ids, (size_t) n_tok * k * 4) ||
+        !valid(weights, (size_t) n_tok * k * 4))
+        throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k) and aligned buffers");
+    route_topk<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, n_tok < 8 ? n_tok : 8), 0,
+                         static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

@@ -558,7 +558,8 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         // ---- MoE: router, the 512 resident experts, the shared expert, the combine, the write
         for (int t = 0; t < T; ++t) {
             bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
-            if (native_router_enabled()) native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);
+            if (native_router_enabled() && native_router_topk_supported((int) g.n_expert, (int) K))
+                native_router_topk(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, (int) g.n_expert, (int) K, 1, cs);
             else router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
         }
         moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
@@ -708,8 +709,11 @@ bool MtpDrafter::record_forward_plain(int T, int step_row0, cudaStream_t cs, std
         // ---- MoE: router over 256 experts top-8, every expert resident, the shared expert, `R += y`
         for (int t = 0; t < T; ++t)
             bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
-        // the native fused router is canonical-512x10 only: this geometry takes the generic top-k kernel
-        router_top10(logits_, (int) T, (int) g.n_expert, (int) K, ids_, w_, cs);
+        // the native fused router covers canonical-512x10 and 256x8; anything else takes the generic top-k kernel
+        if (native_router_enabled() && native_router_topk_supported((int) g.n_expert, (int) K))
+            native_router_topk(logits_, ids_, w_, (int) g.n_expert, (int) K, (int) T, cs);
+        else
+            router_top10(logits_, (int) T, (int) g.n_expert, (int) K, ids_, w_, cs);
         moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_blob_, grp_ptr_, grp_start_,
                            grp_counts_, hit_dst_, hit_slot_, cs);
         quantize_q8_1_rows(mixed_, (int64_t) T, N, nat_xq_, cs);
