@@ -2,9 +2,6 @@
 #include "strata/core/mtp.hpp"
 #include "strata/core/on_device.hpp"
 
-#include "strata/artifact/gguf_reader.hpp"
-#include "strata/kernels/dequant_bf16.hpp"
-
 #include "strata/core/native_head.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cpu/expert.hpp"
@@ -56,49 +53,6 @@ struct Bump {
         return p;
     }
 };
-
-// FP16 -> FP32 by bit math (this file is host-compiled; the device dequantizers cover the quantized types, the
-// plain F32/F16/BF16 sources of the small tensors are converted here).
-float half_to_f32(uint16_t h) {
-    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
-    const int exp = (h >> 10) & 0x1f;
-    uint32_t frac = h & 0x3ffu;
-    uint32_t bits;
-    if (exp == 0) {
-        if (frac == 0) {
-            bits = sign;
-        } else {   // subnormal: normalize
-            int e = -1;
-            do { frac <<= 1; ++e; } while ((frac & 0x400u) == 0);
-            frac &= 0x3ffu;
-            bits = sign | ((uint32_t) (127 - 15 - e) << 23) | (frac << 13);
-        }
-    } else if (exp == 31) {
-        bits = sign | (0xffu << 23) | (frac << 13);
-    } else {
-        bits = sign | ((uint32_t) (exp + 112) << 23) | (frac << 13);
-    }
-    float out;
-    std::memcpy(&out, &bits, sizeof(out));
-    return out;
-}
-uint16_t f32_to_bf16_bits(float f) {
-    uint32_t u;
-    std::memcpy(&u, &f, sizeof(u));
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (uint16_t) (u >> 16);
-}
-bool ends_with_ci(const std::string& s, const char* suf) {
-    const size_t n = std::strlen(suf);
-    if (s.size() < n) return false;
-    for (size_t i = 0; i < n; ++i) {
-        char a = s[s.size() - n + i], b = suf[i];
-        if (a >= 'A' && a <= 'Z') a = (char) (a - 'A' + 'a');
-        if (b >= 'A' && b <= 'Z') b = (char) (b - 'A' + 'a');
-        if (a != b) return false;
-    }
-    return true;
-}
 
 bool mapped(size_t bytes, void** h, void** d) {
     if (cudaHostAlloc(h, bytes, cudaHostAllocMapped) != cudaSuccess) return false;
@@ -157,7 +111,6 @@ MtpDrafter::~MtpDrafter() {
     for (auto& e : round_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : step_exec_) if (e) cudaGraphExecDestroy(e);
     if (cs_) cudaStreamDestroy(cs_);
-    for (auto& t : tensors_) if (t.dev) cudaFree(t.dev);
     if (dense_) cudaFree(dense_);
     if (experts_ && !experts_arena_.ok()) cudaFree(experts_);
     experts_arena_.close();
@@ -171,23 +124,16 @@ MtpDrafter::~MtpDrafter() {
 }
 
 const float* MtpDrafter::f32(const char* name) const {
-    for (const auto& t : tensors_)
-        if (t.name == name && t.kind == "f32") return t.dev ? (const float*) t.dev : (const float*) (dense_ + t.off);
+    for (const auto& t : tensors_) if (t.name == name && t.kind == "f32") return (const float*) (dense_ + t.off);
     return nullptr;
 }
 const uint16_t* MtpDrafter::bf16(const char* name) const {
-    for (const auto& t : tensors_)
-        if (t.name == name && t.kind == "bf16") return t.dev ? (const uint16_t*) t.dev : (const uint16_t*) (dense_ + t.off);
+    for (const auto& t : tensors_) if (t.name == name && t.kind == "bf16") return (const uint16_t*) (dense_ + t.off);
     return nullptr;
 }
 const void* MtpDrafter::q8(const char* name) const {
-    for (const auto& t : tensors_)
-        if (t.name == name && t.kind == "q8_0") return t.dev ? (const void*) t.dev : (const void*) (dense_ + t.off);
+    for (const auto& t : tensors_) if (t.name == name && t.kind == "q8_0") return dense_ + t.off;
     return nullptr;
-}
-int MtpDrafter::ttype(const char* name) const {
-    for (const auto& t : tensors_) if (t.name == name) return t.ggml_type;
-    return GGML_Q8_0;
 }
 
 bool MtpDrafter::lend_experts(uint64_t bytes, uint64_t& given, std::string& err) {
@@ -229,226 +175,6 @@ bool MtpDrafter::reclaim_experts(std::string& err) {
     return true;
 }
 
-// ---- the direct-GGUF load: blk.<last> read as it shipped, no converted pack on disk --------------------------
-// The routed experts keep the block's own GGUF blocks (the layout `native_expert_layout` describes, gathered
-// expert by expert into one VRAM arena); the large projections keep their shipped type and go through the typed
-// MMVQ; only the small BF16/F32 tensors are converted at load (the device dequantizers for quantized sources,
-// host conversion for F32/F16/BF16 ones).  `eh_proj` arrives as one (H, 2H) tensor: its two halves are row
-// slices of the raw blocks.  The hyper-connection down/inject pair arrives either split (canonical files) or
-// combined in one (low_rank + hc) rows tensor (q4_lite files) - split here.  Drafts are verified by the model
-// itself, so a direct-load mistake costs acceptance, never correctness of the emitted tokens.
-bool MtpDrafter::load_gguf_direct(const std::string& path, const ModelGeometry& g, std::string& err) {
-    using namespace strata::kernels;
-    try {
-        const GgufFile f(path);
-        const MetaValue* arch_m = f.get("general.architecture");
-        if (!arch_m) { err = "mtp: " + path + " has no general.architecture"; return false; }
-        const std::string arch = arch_m->s;
-        auto meta_i = [&](const std::string& key) -> int64_t {
-            const MetaValue* m = f.get(key);
-            return m ? (int64_t) m->num() : -1;
-        };
-        const int64_t blocks = meta_i(arch + ".block_count"), nextn = meta_i(arch + ".nextn_predict_layers");
-        if (blocks < 1 || nextn < 1) { err = "mtp: " + path + " carries no NextN block (no drafter to load)"; return false; }
-        const std::string b = std::to_string(blocks - nextn);
-        const int64_t H = meta_i(arch + ".embedding_length") > 0 ? meta_i(arch + ".embedding_length") : g.n_embd;
-        const int64_t FF = meta_i(arch + ".expert_feed_forward_length") > 0 ? meta_i(arch + ".expert_feed_forward_length")
-                     : (meta_i(arch + ".feed_forward_length") > 0 ? meta_i(arch + ".feed_forward_length") : g.n_ff);
-        const int64_t NE = meta_i(arch + ".expert_count") > 0 ? meta_i(arch + ".expert_count") : g.n_expert;
-        auto T = [&](const std::string& suffix) -> const TensorInfo* { return f.find("blk." + b + "." + suffix); };
-        auto need = [&](const std::string& suffix) -> const TensorInfo* {
-            const TensorInfo* t = T(suffix);
-            if (!t) throw std::runtime_error("blk." + b + "." + suffix + " is missing");
-            return t;
-        };
-        uint64_t dense_off = 0;
-        auto upload = [&](const void* src, size_t bytes) -> uint8_t* {
-            uint8_t* p = nullptr;
-            if (cudaMalloc(&p, bytes) != cudaSuccess || cudaMemcpy(p, src, bytes, cudaMemcpyHostToDevice) != cudaSuccess)
-                throw std::runtime_error("mtp: a drafter allocation failed");
-            vram_ += bytes;
-            return p;
-        };
-        auto reg = [&](const char* name, const char* kind, int type, uint8_t* dev, uint64_t bytes, int64_t rows, int64_t cols) {
-            Tensor t;
-            t.name = name; t.kind = kind; t.rows = rows; t.cols = cols; t.off = dense_off; t.bytes = bytes;
-            t.ggml_type = type; t.dev = dev;
-            dense_off += (bytes + 255) & ~255ull;
-            tensors_.push_back(std::move(t));
-        };
-        auto row_bytes = [&](const TensorInfo& t) -> uint64_t {
-            int be = 0, bb = 0;
-            if (!block_geometry(t.type, be, bb) || be == 0) throw std::runtime_error(t.name + ": unknown block type " + std::to_string(t.type));
-            return (t.shape[0] / (uint64_t) be) * (uint64_t) bb;
-        };
-        // raw bytes of rows [row0, row0+rows), columns [col0, col0+cols) elems (whole blocks only), as shipped
-        auto raw_slice = [&](const TensorInfo& t, int64_t row0, int64_t rows, int64_t col0, int64_t cols) {
-            int be = 0, bb = 0;
-            if (!block_geometry(t.type, be, bb)) throw std::runtime_error(t.name + ": unknown block type");
-            const uint64_t rb = row_bytes(t), sb = (uint64_t) (cols / be) * (uint64_t) bb, co = (uint64_t) (col0 / be) * (uint64_t) bb;
-            std::vector<uint8_t> out((size_t) rows * (size_t) sb);
-            for (int64_t r = 0; r < rows; ++r)
-                std::memcpy(out.data() + (size_t) r * (size_t) sb, f.tensor_data(t) + (size_t) (row0 + r) * (size_t) rb + (size_t) co, (size_t) sb);
-            return out;
-        };
-        auto whole_rows = [&](const TensorInfo& t) { return t.shape.size() > 1 ? (int64_t) t.shape[1] : 1; };
-        auto whole_cols = [&](const TensorInfo& t) { return (int64_t) t.shape[0]; };
-        // the small tensors, converted: F32/F16/BF16 on the host, everything else through the device dequantizer
-        auto to_bf16 = [&](const TensorInfo& t, int64_t row0, int64_t rows) {
-            const int64_t cols = whole_cols(t), n = rows * cols;
-            std::vector<uint16_t> out((size_t) n);
-            if (t.type == 0 || t.type == 1 || t.type == 30) {
-                const size_t step = t.type == 0 ? 4 : 2;
-                const uint8_t* d = f.tensor_data(t) + (size_t) row0 * (size_t) cols * step;
-                for (int64_t i = 0; i < n; ++i) {
-                    const uint8_t* p = d + (size_t) i * step;
-                    const float v = t.type == 0 ? *(const float*) p
-                        : t.type == 1 ? half_to_f32((uint16_t) (p[0] | (p[1] << 8)))
-                                      : [&] { uint32_t u = (uint32_t) (p[0] | (p[1] << 8)) << 16; float fv; std::memcpy(&fv, &u, 4); return fv; }();
-                    out[(size_t) i] = t.type == 30 ? (uint16_t) (p[0] | (p[1] << 8)) : f32_to_bf16_bits(v);
-                }
-                return out;
-            }
-            if (!dequant_bf16_supported((int) t.type)) throw std::runtime_error(t.name + ": type " + std::to_string(t.type) + " cannot be converted here (build the pack with tools/mtp_from_gguf.py and pass its directory)");
-            uint8_t* raw = upload(f.tensor_data(t), (size_t) row_bytes(t) * (size_t) whole_rows(t));
-            uint16_t* staged = nullptr;
-            if (cudaMalloc((void**) &staged, (size_t) n * 2) != cudaSuccess) { cudaFree(raw); throw std::runtime_error("mtp: staging allocation failed"); }
-            dequant_bf16((int) t.type, raw, row0, rows, cols, staged, nullptr);
-            const cudaError_t e = cudaDeviceSynchronize();
-            cudaMemcpy(out.data(), staged, (size_t) n * 2, cudaMemcpyDeviceToHost);
-            cudaFree(staged);
-            cudaFree(raw);
-            vram_ -= row_bytes(t) * (size_t) whole_rows(t);   // the staging copies were never resident weight
-            if (e != cudaSuccess) throw std::runtime_error(t.name + ": dequantize failed");
-            return out;
-        };
-        auto to_f32 = [&](const TensorInfo& t) {
-            const int64_t n = (int64_t) t.elements();
-            std::vector<float> out((size_t) n);
-            if (t.type == 0) {
-                std::memcpy(out.data(), f.tensor_data(t), (size_t) n * 4);
-                return out;
-            }
-            if (t.type == 1 || t.type == 30) {
-                const uint8_t* d = f.tensor_data(t);
-                for (int64_t i = 0; i < n; ++i) {
-                    const uint8_t* p = d + (size_t) i * 2;
-                    if (t.type == 1) out[(size_t) i] = half_to_f32((uint16_t) (p[0] | (p[1] << 8)));
-                    else { uint32_t u = (uint32_t) (p[0] | (p[1] << 8)) << 16; std::memcpy(&out[(size_t) i], &u, 4); }
-                }
-                return out;
-            }
-            if (!dequant_bf16_supported((int) t.type)) throw std::runtime_error(t.name + ": type " + std::to_string(t.type) + " cannot be converted here (build the pack with tools/mtp_from_gguf.py and pass its directory)");
-            uint8_t* raw = upload(f.tensor_data(t), (size_t) row_bytes(t) * (size_t) whole_rows(t));
-            float* staged = nullptr;
-            if (cudaMalloc((void**) &staged, (size_t) n * 4) != cudaSuccess) { cudaFree(raw); throw std::runtime_error("mtp: staging allocation failed"); }
-            dequant_f32((int) t.type, raw, 0, whole_rows(t), whole_cols(t), staged, nullptr);
-            const cudaError_t e = cudaDeviceSynchronize();
-            cudaMemcpy(out.data(), staged, (size_t) n * 4, cudaMemcpyDeviceToHost);
-            cudaFree(staged);
-            cudaFree(raw);
-            vram_ -= row_bytes(t) * (size_t) whole_rows(t);   // the staging copies were never resident weight
-            if (e != cudaSuccess) throw std::runtime_error(t.name + ": dequantize failed");
-            return out;
-        };
-        auto reg_mmvq = [&](const char* name, const TensorInfo& t) {
-            if (!native_mmvq_supported((int) t.type))
-                throw std::runtime_error(t.name + ": type " + std::to_string(t.type) + " has no MMVQ here (build the pack with tools/mtp_from_gguf.py and pass its directory)");
-            auto bytes = raw_slice(t, 0, whole_rows(t), 0, whole_cols(t));
-            reg(name, "q8_0", (int) t.type, upload(bytes.data(), bytes.size()), bytes.size(), whole_rows(t), whole_cols(t));
-        };
-        auto reg_bf16 = [&](const char* name, const TensorInfo& t, int64_t row0, int64_t rows) {
-            auto v = to_bf16(t, row0, rows);
-            reg(name, "bf16", (int) t.type, upload(v.data(), v.size() * 2), v.size() * 2, rows, whole_cols(t));
-        };
-        auto reg_f32 = [&](const char* name, const TensorInfo& t) {
-            auto v = to_f32(t);
-            reg(name, "f32", 0, upload(v.data(), v.size() * 4), v.size() * 4, whole_rows(t), whole_cols(t));
-        };
-        // ---- the row-sliced eh_proj halves and the shipped-type projections (MMVQ)
-        {
-            const TensorInfo& eh = *need("nextn.eh_proj.weight");
-            const int64_t rows = whole_rows(eh), cols = whole_cols(eh);
-            if (cols != 2 * H) throw std::runtime_error(eh.name + ": " + std::to_string(cols) + " inputs, expected 2 x " + std::to_string(H));
-            if (!native_mmvq_supported((int) eh.type)) throw std::runtime_error(eh.name + ": type " + std::to_string(eh.type) + " has no MMVQ here (build the pack instead)");
-            auto emb = raw_slice(eh, 0, rows, 0, H);
-            auto hid = raw_slice(eh, 0, rows, H, H);
-            reg("fc_embedding.weight", "q8_0", (int) eh.type, upload(emb.data(), emb.size()), emb.size(), rows, H);
-            reg("fc_hidden.weight", "q8_0", (int) eh.type, upload(hid.data(), hid.size()), hid.size(), rows, H);
-        }
-        reg_mmvq("self_attn.q_proj.weight", *need("attn_q.weight"));
-        reg_mmvq("self_attn.k_proj.weight", *need("attn_k.weight"));
-        reg_mmvq("self_attn.v_proj.weight", *need("attn_v.weight"));
-        reg_mmvq("self_attn.o_proj.weight", *need("attn_output.weight"));
-        reg_mmvq("mlp.shared_expert.gate_proj.weight", *need("ffn_gate_shexp.weight"));
-        reg_mmvq("mlp.shared_expert.up_proj.weight", *need("ffn_up_shexp.weight"));
-        reg_mmvq("mlp.shared_expert.down_proj.weight", *need("ffn_down_shexp.weight"));
-        // ---- the hyper-connection mixes (BF16) and the norms (F32)
-        auto hc_mixes = [&](const char* which) {
-            const std::string w = which;
-            const std::string pre = std::string(w == "attn" ? "attn_hyper_connection" : "mlp_hyper_connection");
-            if (const TensorInfo* dinj = T("hc_" + w + "_down_inject.weight")) {
-                const int64_t rows_all = whole_rows(*dinj);
-                const int64_t hc = meta_i(arch + ".hyper_connection.count") > 0 ? meta_i(arch + ".hyper_connection.count") : 4;
-                const int64_t lr = meta_i(arch + ".hyper_connection.low_rank") > 0 ? meta_i(arch + ".hyper_connection.low_rank") : rows_all - hc;
-                reg_bf16((pre + ".input_mix_weight_down.weight").c_str(), *dinj, 0, lr);
-                reg_bf16((pre + ".block_inject_weight.weight").c_str(), *dinj, lr, hc);
-            } else {
-                reg_bf16((pre + ".input_mix_weight_down.weight").c_str(), *need("hc_" + w + "_down.weight"), 0, whole_rows(*need("hc_" + w + "_down.weight")));
-                reg_bf16((pre + ".block_inject_weight.weight").c_str(), *need("hc_" + w + "_inject.weight"), 0, whole_rows(*need("hc_" + w + "_inject.weight")));
-            }
-            reg_bf16((pre + ".input_mix_weight_up.weight").c_str(), *need("hc_" + w + "_up.weight"), 0, whole_rows(*need("hc_" + w + "_up.weight")));
-        };
-        reg_f32("pre_fc_norm_embedding.weight", *need("nextn.enorm.weight"));
-        reg_f32("pre_fc_norm_hidden.weight", *need("nextn.hnorm.weight"));
-        reg_f32("self_attn.q_norm.weight", *need("attn_q_norm.weight"));
-        reg_f32("self_attn.k_norm.weight", *need("attn_k_norm.weight"));
-        if (T("hc_attn_norm.weight")) { hc_mixes("attn"); hc_mixes("ffn");
-            reg_f32("attn_hyper_connection.hc_norm.weight", *need("hc_attn_norm.weight"));
-            reg_f32("mlp_hyper_connection.hc_norm.weight", *need("hc_ffn_norm.weight"));
-            reg_f32("hyper_connection_mixer.hc_norm.weight", *need("nextn.hc_head_norm.weight"));
-            reg_bf16("hyper_connection_mixer.input_mix_weight_down.weight", *need("nextn.hc_head_down.weight"), 0, whole_rows(*need("nextn.hc_head_down.weight")));
-            reg_bf16("hyper_connection_mixer.input_mix_weight_up.weight", *need("nextn.hc_head_up.weight"), 0, whole_rows(*need("nextn.hc_head_up.weight")));
-        }
-        if (T("attn_norm.weight")) {   // the plain-residual architecture's own norms (same names its pack carries)
-            reg_f32("attn_norm.weight", *need("attn_norm.weight"));
-            reg_f32("post_attention_norm.weight", *need("post_attention_norm.weight"));
-            reg_f32("output_norm.weight", *need("nextn.shared_head_norm.weight"));
-        }
-        reg_bf16("mlp.gate.weight", *need("ffn_gate_inp.weight"), 0, whole_rows(*need("ffn_gate_inp.weight")));
-        reg_bf16("mlp.shared_expert_gate.weight", *need("ffn_gate_inp_shexp.weight"), 0, 1);
-        // ---- the routed experts: their own blocks, gathered expert by expert (native layout, no relayout)
-        {
-            const TensorInfo& gt = *need("ffn_gate_exps.weight");
-            const TensorInfo& ut = *need("ffn_up_exps.weight");
-            const TensorInfo& dt = *need("ffn_down_exps.weight");
-            expert_gu_type_ = (int) gt.type;
-            expert_up_type_ = (int) ut.type;
-            expert_d_type_ = (int) dt.type;
-            const NativeExpertLayout L = native_expert_layout(expert_gu_type_, expert_up_type_, expert_d_type_, H, FF);
-            const uint64_t gu_row = row_bytes(gt), d_row = row_bytes(dt);
-            if (L.bytes != 2 * (uint64_t) FF * gu_row + (uint64_t) H * d_row || L.gu_row != gu_row || L.d_row != d_row)
-                throw std::runtime_error("the NextN experts' geometry does not match this build's kernels");
-            const int64_t ne = gt.shape.size() > 2 ? (int64_t) gt.shape[2] : NE;
-            std::vector<uint8_t> blob((size_t) ne * (size_t) L.bytes);
-            for (int64_t e = 0; e < ne; ++e) {
-                uint8_t* dst = blob.data() + (size_t) e * (size_t) L.bytes;
-                std::memcpy(dst, f.tensor_data(gt) + (size_t) e * (size_t) FF * (size_t) gu_row, (size_t) FF * (size_t) gu_row);
-                std::memcpy(dst + (size_t) FF * (size_t) gu_row, f.tensor_data(ut) + (size_t) e * (size_t) FF * (size_t) gu_row, (size_t) FF * (size_t) gu_row);
-                std::memcpy(dst + 2 * (size_t) FF * (size_t) gu_row, f.tensor_data(dt) + (size_t) e * (size_t) H * (size_t) d_row, (size_t) H * (size_t) d_row);
-            }
-            experts_ = upload(blob.data(), blob.size());
-            experts_bytes_ = blob.size();
-            expert_blob_ = L.bytes;
-            native_experts_ = true;
-        }
-        return true;
-    } catch (const std::exception& e) {
-        err = std::string("mtp: ") + e.what();
-        return false;
-    }
-}
-
 bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
                       int64_t window) {
     cudaGetDevice(&device_);   // a layer split's last stage on another GPU: the drafter lives there
@@ -463,10 +189,6 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // Loader fix (0.1.15+loaderfix.2): the two reads below are the whole “drafter files” cost; reporting
     // them apart from the rest of the stage is what makes the next regression visible.
     const auto t_files = std::chrono::steady_clock::now();
-    direct_gguf_ = ends_with_ci(rt_dir, ".gguf");
-    if (direct_gguf_) {
-        if (!load_gguf_direct(rt_dir, g, err)) return false;
-    } else {
     // ---- the index and the dense weights
     {
         std::ifstream idx(rt_dir + "/dense.txt");
@@ -550,7 +272,6 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         }
         vram_ += bytes;
     }
-    }   // pack-dir load; the direct path filled the same tables from the GGUF above
     const char* required[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
                               "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
                               "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"};
@@ -638,10 +359,10 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         grp_ptr_ = b.take<unsigned long long>(T * K); grp_start_ = b.take<int32_t>(T * K + 1);
         grp_counts_ = b.take<int32_t>(4);
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
-        if (plain || native_experts_) nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);   // `quantize_q8_1_rows`, the native grouped input
-        // the native grouped kernel (plain, or a direct-GGUF drafter) can need the wider scratch of the two
+        if (plain) nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);   // `quantize_q8_1_rows`, the native grouped input
+        // the plain path runs the native grouped kernel: its scratch can be the wider of the two
         const uint64_t hit_bytes = strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff);
-        hit_scratch_ = b.take<uint8_t>((plain || native_experts_) ? std::max<uint64_t>(
+        hit_scratch_ = b.take<uint8_t>(plain ? std::max<uint64_t>(
                                                   hit_bytes, strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff))
                                               : hit_bytes);
         sh_scratch_ = (float*) b.take<uint8_t>(strata::kernels::shared_expert_scratch_bytes(g.n_ff));
@@ -754,12 +475,12 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         }
         native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
         native_quantize_q8_1(en_, xq_, (int) N, T, cs);
-        native_mmvq(ttype("fc_embedding.weight"), q8("fc_embedding.weight"), xq_, e2_, (int) N, (int) N, T, cs);
+        native_mmvq(GGML_Q8_0, q8("fc_embedding.weight"), xq_, e2_, (int) N, (int) N, T, cs);
         native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
         for (int c0 = 0; c0 < T * HC; c0 += 8) {
             const int nc = (int) std::min<int64_t>(8, T * HC - c0);
             native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
-            native_mmvq(ttype("fc_hidden.weight"), q8("fc_hidden.weight"), xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
+            native_mmvq(GGML_Q8_0, q8("fc_hidden.weight"), xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
         }
         add_streams_broadcast(h2_, e2_, R_, N, (int) HC, T, cs);
         // ---- the attention hyper-connection
@@ -783,8 +504,8 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st_.cos_tab, st_.sin_tab, p, cs);
         };
         native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
-        native_mmvq(ttype("self_attn.k_proj.weight"), q8("self_attn.k_proj.weight"), xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
-        native_mmvq(ttype("self_attn.v_proj.weight"), q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
+        native_mmvq(GGML_Q8_0, q8("self_attn.k_proj.weight"), xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
+        native_mmvq(GGML_Q8_0, q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
         for (int t = 0; t < T; ++t) {
             norm_rope(kcur_ + t * NKV * HD, f32("self_attn.k_norm.weight"), (int) NKV, (int) HD, pos + t * NH);
             if (st_.kv_q4) {   // Q4_0 KV (kv_q4.hpp): rotated K and V
@@ -800,7 +521,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                                vcur_ + t * NKV * HD, s, cs, &st_.host);
         }
         if (!full) return true;
-        native_mmvq(ttype("self_attn.q_proj.weight"), q8("self_attn.q_proj.weight"), xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
+        native_mmvq(GGML_Q8_0, q8("self_attn.q_proj.weight"), xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
         for (int t = 0; t < T; ++t) {
             float* qc = qcur_ + t * NH * HD;
             if (cudaMemcpy2DAsync(qc, (size_t) HD * 4, qfull_ + t * NH * 2 * HD, (size_t) HD * 2 * 4, (size_t) HD * 4,
@@ -818,7 +539,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         for (int t = 0; t < T; ++t)
             native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD, (int) NH, (int) HD, cs);
         native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
-        native_mmvq(ttype("self_attn.o_proj.weight"), q8("self_attn.o_proj.weight"), xq_, bo_, (int) (NH * HD), (int) N, T, cs);
+        native_mmvq(GGML_Q8_0, q8("self_attn.o_proj.weight"), xq_, bo_, (int) (NH * HD), (int) N, T, cs);
         // ---- the MLP hyper-connection (the attention write folded in)
         {
             FusedGrArgs fa[kFusedGrMaxT];
@@ -841,23 +562,15 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                 native_router_topk(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, (int) g.n_expert, (int) K, 1, cs);
             else router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
         }
-        moe_group_resident(ids_, (int) (T * K), (int) K, experts_,
-                           (int64_t) (native_experts_ ? expert_blob_ : (uint64_t) strata::kernels::cpu::BLOB), grp_ptr_,
+        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
                            grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
-        if (native_experts_) {   // direct-GGUF drafter: the block's own blocks through the grouped native kernel
-            quantize_q8_1_rows(mixed_, (int64_t) T, N, nat_xq_, cs);
-            const NativeExpertLayout L = native_expert_layout(expert_gu_type_, expert_up_type_, expert_d_type_, g.n_embd, g.n_ff);
-            native_expert_grouped(L, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) (T * K),
-                                  (int64_t) (T * K), nat_xq_, hit_scratch_, parts_, cs);
-        } else {
-            quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
-            moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) (T * K), (int64_t) (T * K), hit_xq_,
-                           hit_xs_, hit_scratch_, parts_, cs);
-        }
+        quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
+        moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
+                       hit_xs_, hit_scratch_, parts_, cs);
         NativeSharedWeights nsw;
-        nsw.gate_type = ttype("mlp.shared_expert.gate_proj.weight"); nsw.gate_data = q8("mlp.shared_expert.gate_proj.weight");
-        nsw.up_type = ttype("mlp.shared_expert.up_proj.weight"); nsw.up_data = q8("mlp.shared_expert.up_proj.weight");
-        nsw.down_type = ttype("mlp.shared_expert.down_proj.weight"); nsw.down_data = q8("mlp.shared_expert.down_proj.weight");
+        nsw.gate_type = GGML_Q8_0; nsw.gate_data = q8("mlp.shared_expert.gate_proj.weight");
+        nsw.up_type = GGML_Q8_0; nsw.up_data = q8("mlp.shared_expert.up_proj.weight");
+        nsw.down_type = GGML_Q8_0; nsw.down_data = q8("mlp.shared_expert.down_proj.weight");
         nsw.q8_1 = xq_;
         const SForm none{};
         for (int t = 0; t < T; ++t) {
@@ -923,10 +636,10 @@ bool MtpDrafter::record_forward_plain(int T, int step_row0, cudaStream_t cs, std
         }
         native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), emb_, (int) N, T, EPS, cs);
         native_quantize_q8_1(emb_, xq_, (int) N, T, cs);
-        native_mmvq(ttype("fc_embedding.weight"), q8("fc_embedding.weight"), xq_, e2_, (int) N, (int) N, T, cs);
+        native_mmvq(GGML_Q8_0, q8("fc_embedding.weight"), xq_, e2_, (int) N, (int) N, T, cs);
         native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, T, EPS, cs);
         native_quantize_q8_1(hn_, xq_, (int) N, T, cs);
-        native_mmvq(ttype("fc_hidden.weight"), q8("fc_hidden.weight"), xq_, h2_, (int) N, (int) N, T, cs);
+        native_mmvq(GGML_Q8_0, q8("fc_hidden.weight"), xq_, h2_, (int) N, (int) N, T, cs);
         if (cudaMemcpyAsync(R_, e2_, (size_t) T * N * sizeof(float), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
             err = "mtp: staging the first residual failed";
             return false;
@@ -940,8 +653,8 @@ bool MtpDrafter::record_forward_plain(int T, int step_row0, cudaStream_t cs, std
             else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st_.cos_tab, st_.sin_tab, p, cs);
         };
         native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
-        native_mmvq(ttype("self_attn.k_proj.weight"), q8("self_attn.k_proj.weight"), xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
-        native_mmvq(ttype("self_attn.v_proj.weight"), q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
+        native_mmvq(GGML_Q8_0, q8("self_attn.k_proj.weight"), xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
+        native_mmvq(GGML_Q8_0, q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
         for (int t = 0; t < T; ++t) {
             norm_rope(kcur_ + t * NKV * HD, f32("self_attn.k_norm.weight"), (int) NKV, (int) HD, pos + t * NH);
             if (st_.kv_q4) {   // Q4_0 KV (kv_q4.hpp): rotated K and V
@@ -957,7 +670,7 @@ bool MtpDrafter::record_forward_plain(int T, int step_row0, cudaStream_t cs, std
                                vcur_ + t * NKV * HD, s, cs, &st_.host);
         }
         if (!full) return true;
-        native_mmvq(ttype("self_attn.q_proj.weight"), q8("self_attn.q_proj.weight"), xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
+        native_mmvq(GGML_Q8_0, q8("self_attn.q_proj.weight"), xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
         for (int t = 0; t < T; ++t) {
             float* qc = qcur_ + t * NH * HD;
             if (cudaMemcpy2DAsync(qc, (size_t) HD * 4, qfull_ + t * NH * 2 * HD, (size_t) HD * 2 * 4, (size_t) HD * 4,
@@ -989,7 +702,7 @@ bool MtpDrafter::record_forward_plain(int T, int step_row0, cudaStream_t cs, std
         for (int t = 0; t < T; ++t)
             native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD, (int) NH, (int) HD, cs);
         native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
-        native_mmvq(ttype("self_attn.o_proj.weight"), q8("self_attn.o_proj.weight"), xq_, bo_, (int) (NH * HD), (int) N, T, cs);
+        native_mmvq(GGML_Q8_0, q8("self_attn.o_proj.weight"), xq_, bo_, (int) (NH * HD), (int) N, T, cs);
         // ---- R += o_proj(attn), then the second norm read
         add_inplace(R_, bo_, (int64_t) T * N, cs);
         if (!residual_norm_read(mixed_, R_, f32("post_attention_norm.weight"), N, (int) T, cs, err)) return false;
@@ -1008,9 +721,9 @@ bool MtpDrafter::record_forward_plain(int T, int step_row0, cudaStream_t cs, std
         native_expert_grouped(L, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) (T * K), (int64_t) (T * K),
                               nat_xq_, hit_scratch_, parts_, cs);
         NativeSharedWeights nsw;
-        nsw.gate_type = ttype("mlp.shared_expert.gate_proj.weight"); nsw.gate_data = q8("mlp.shared_expert.gate_proj.weight");
-        nsw.up_type = ttype("mlp.shared_expert.up_proj.weight"); nsw.up_data = q8("mlp.shared_expert.up_proj.weight");
-        nsw.down_type = ttype("mlp.shared_expert.down_proj.weight"); nsw.down_data = q8("mlp.shared_expert.down_proj.weight");
+        nsw.gate_type = GGML_Q8_0; nsw.gate_data = q8("mlp.shared_expert.gate_proj.weight");
+        nsw.up_type = GGML_Q8_0; nsw.up_data = q8("mlp.shared_expert.up_proj.weight");
+        nsw.down_type = GGML_Q8_0; nsw.down_data = q8("mlp.shared_expert.down_proj.weight");
         nsw.q8_1 = xq_;
         const SForm none{};
         for (int t = 0; t < T; ++t) {

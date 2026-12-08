@@ -296,8 +296,7 @@ struct Options {
     std::string spec_oracle;
     std::string spec_follow, spec_follow_save;   // --glm-pack: STRATA_GLM_SPEC_FOLLOW / _SAVE (glm_pack_generate)
     int spec_corrupt = 0;
-    /// Plan v0.3 P6: the MTP draft layer's runtime directory (tools/mtp_rt.py), or a GGUF file holding the NextN
-/// block (read directly, no converted pack); drafts come from it.
+    /// Plan v0.3 P6: the MTP draft layer's runtime directory (tools/mtp_rt.py); drafts come from it.
     std::string mtp;
     int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
     /// Plan v0.3 P6: the share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
