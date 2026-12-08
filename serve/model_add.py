@@ -5,6 +5,7 @@ output is read.  One add at a time."""
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -12,6 +13,9 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# the MTP drafter's progress line (tools/mtp_from_gguf.py prints every 128 experts: "experts 128/256 (28 s)")
+_EXPERTS = re.compile(r"experts (\d+)/(\d+)")
 
 
 # The dialog run as the main thread of a child process: on macOS Tk must be built on the process's main thread, and
@@ -126,6 +130,7 @@ class Add:
         self.setup = setup_needed()                    # this PC is not set up: the add runs the setup's own steps
         self.state = "starting"                        # starting, working, success, error, cancelled
         self.error = None
+        self.done = self.total = 0                     # the MTP experts converted so far, of all of them (0: unknown)
         self.log: list = []
         self._lock = threading.Lock()
         self.proc = subprocess.Popen(command, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -140,6 +145,11 @@ class Add:
             self.log = (self.log + [text])[-60:]
             if self.state == "starting":
                 self.state = "working"
+            # the one step with a known total: the MTP drafter's experts ("experts 128/256 (28 s)") - the same
+            # count the setup screen's bar would read, so the page's popup can show a real share instead of a pulse
+            m = _EXPERTS.search(text)
+            if m:
+                self.done, self.total = int(m.group(1)), int(m.group(2))
 
     def _read(self):
         buf = b""
@@ -174,7 +184,7 @@ class Add:
         with self._lock:
             return {"file": self.name, "path": self.path, "state": self.state, "setup": self.setup, "error": self.error,
                     "started": self.started, "message": self.log[-1] if self.log else "",
-                    "log": list(self.log[-12:])}
+                    "done": self.done, "total": self.total, "log": list(self.log[-12:])}
 
     def active(self) -> bool:
         return self.state in ("starting", "working")

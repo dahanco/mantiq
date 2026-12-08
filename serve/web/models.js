@@ -768,6 +768,17 @@ function watchAddLocal() {
   }, 2000);
 }
 
+// The MTP drafter's share, when the converter has named it (done / total of its experts; 0: not known yet, so
+// no bar - the pulse on the pill is the progress).  The label says what the bar is, so it never reads as the
+// whole add's share.
+function AddBar(a, label) {
+  if (!a.total) return null;
+  const pct = Math.min(100, Math.round(100 * a.done / a.total));
+  return html`<div class="bar mdl-add__bar" role="progressbar" aria-valuenow=${pct} aria-valuemin="0" aria-valuemax="100"
+    aria-label=${label}><span style=${`width:${pct}%`}></span></div>
+    <span class="mdl-dl__txt">${label}: ${a.done} of ${a.total} experts (${pct}%)</span>`;
+}
+
 function AddLocal() {
   const a = MS.addLocal, busy = adding(a);
   if (!a || addWindow(a) || (!busy && a.state !== "error")) return null;
@@ -778,9 +789,11 @@ function AddLocal() {
         ${busy ? html`<span class="pill pill--info" role="status"><i class="status__dot is-pulse"></i>Working…</span>`
           : html`<span class="pill pill--warn">Stopped</span>`}</span></div>
     ${setupAdd(a) ? html`<span>This machine is not set up yet: Mantiq runs its own setup first (10–30 minutes, once),
-      then the model's pack.</span>` : null}
-    <span>Mantiq builds the model's pack and its MTP drafter (a few minutes), then writes its config and start script.
-      This goes on if the page closes.</span>
+      then the model's pack.</span>`
+      : html`<span><b>This happens once.</b> Mantiq builds the model's pack and its MTP drafter (a few minutes) and
+        writes its config and start script; adding the model again later skips all of it. This goes on if the page
+        closes.</span>`}
+    ${busy ? AddBar(a, "MTP drafter") : null}
     <span class="mdl-dl__txt" role=${busy ? "status" : "alert"}>${a.state === "error" ? `It stopped: ${a.error}`
       : a.message || "The setup is starting…"}</span>
   </section>`;
@@ -810,6 +823,7 @@ function AddSetup() {
           depending on the download and this PC's speed. A model added later skips all of it.</span></div>
         <span class="mdl-setup__now" role=${busy ? "status" : "alert"}>${a.state === "error" ? `It stopped: ${a.error}`
           : a.message || "The setup is starting…"}</span>
+        ${busy ? AddBar(a, "MTP drafter") : null}
         <pre class="mdl-setup__log">${lines.join("\n") || "…"}</pre>
         <span class="mdl-setup__note">It goes on if this page is closed - open Mantiq's page again to follow it.</span>
       </div>
