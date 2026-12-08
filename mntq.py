@@ -8530,6 +8530,24 @@ def add_model_flow(a) -> Path | None:
                 ok(f"MTP drafter built: {_pack / 'mtp'}")
             else:
                 warn("no MTP drafter could be built from this model file: drafting falls back to prompt lookup alone")
+        # a CPU-lane config whose pack has no index/dense/experts yet: build the full pack now (the same
+        # automatic step as a fresh add), so the pack is complete on every lane without a manual step
+        if read_json(cfg_path).get("backend") == "cpu" and \
+                not all((_pack / f).exists() for f in PACK_FILES):
+            say(f"  Building the pack of {src.name} in {_pack} (a few minutes) ...")
+            _envq = dict(os.environ, STRATA_GGUF_PY=str(ROOT / "third_party" / "llama.cpp" / "gguf-py"))
+            _tools = S.source_hash(QWEN_PACK_TOOLS)
+            run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(_files[0]), "--out", str(_pack),
+                 "--compat-bf16"], env=_envq)
+            if all((_pack / f).exists() for f in PACK_FILES):
+                qwen_expert_profile(_pack)
+                stamp_pack(_pack, _files)
+                _rec = read_json(_pack / PACK_SOURCES)
+                _rec["tools"] = _tools
+                (_pack / PACK_SOURCES).write_text(json.dumps(_rec, indent=1), encoding="utf-8")
+                ok(f"pack: {_pack}")
+            else:
+                warn("the pack builder did not finish: the CPU engine still runs from the GGUF itself")
         # a CPU-lane config whose pack has no mtp/ yet: build the drafter folder now (the same automatic step
         # as a fresh add), so the folder is never something the user has to make by hand
         if read_json(cfg_path).get("backend") == "cpu" and gguf_has_mtp(mtp_shard(_files)) and \
@@ -8586,13 +8604,32 @@ def add_model_flow(a) -> Path | None:
         if not exe.is_file():
             fail(f"the native CPU engine is not built ({exe})",
                  "run build-cpu.bat, or use a portable package that carries build-cpu")
+        # The full pack, built exactly as the CUDA lane builds it (index, dense.bin, native_experts.txt,
+        # compat-bf16.json, the tokenizer, the expert profile, the stamp): the CPU engine reads the GGUF itself
+        # and needs only the tokenizer from it, but the pack is the model's one index on every lane - complete,
+        # identical, and ready if the model is later served by the CUDA engine.  Built again when its tools or
+        # the model file changed (the same freshness gate as the other pack steps).
+        tools = S.source_hash(QWEN_PACK_TOOLS)
+        need = list(PACK_FILES) + ["expert-profile.bin"]
+        if a.repack or read_json(pack / PACK_SOURCES).get("tools") != tools or \
+                not all((pack / f).exists() for f in need) or pack_stale(pack, files) is not None:
+            if not os.access(pack.parent, os.W_OK):
+                fail(f"{pack.parent} is not writable: the pack is written beside the GGUF file")
+            say(f"  Building the pack of {src.name} in {pack} (a few minutes) ...")
+            run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(pack_src), "--out", str(pack),
+                 "--compat-bf16"], env=env_trunk)
+            missing = [f for f in PACK_FILES if not (pack / f).exists()]
+            if missing:
+                fail(f"the pack builder did not write {pack / missing[0]}", "the reason is in the messages above")
+            qwen_expert_profile(pack)                  # (this model's own ranking, inside the pack)
+            stamp_pack(pack, files)
+            rec = read_json(pack / PACK_SOURCES)
+            rec["tools"] = tools
+            (pack / PACK_SOURCES).write_text(json.dumps(rec, indent=1), encoding="utf-8")
+            ok(f"pack: {pack}")
         # Mantiq's dashboard tokenizes the prompt itself and drives the engine with token ids: export the GGUF's
         # tokenizer and chat template for it (the same export a CUDA pack gets).
         tok_dir = pack / "tokenizer"
-        if not (tok_dir / "vocab.json").exists():
-            say("  Exporting the model's tokenizer ...")
-            run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(files[0]),
-                 "--out", str(pack)], env=env_trunk)
         # The MTP drafter, built into <pack>/mtp exactly as the CUDA pack's is (the same automatic step, so the
         # folder exists on every lane): the CPU engine drafts from the file's own NextN block as it runs - it
         # never reads this folder - but the pack is complete and identical either way, and a later switch to the
