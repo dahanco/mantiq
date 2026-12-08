@@ -56,6 +56,9 @@ public:
     MtpDrafter& operator=(const MtpDrafter&) = delete;
 
     /// Loads `rt_dir` (from tools/mtp_from_gguf.py) and allocates the layer's K/V and buffers for up to `max_t` rows.
+    /// `rt_dir` may instead be a GGUF file holding the NextN block: the drafter then reads blk.<last> straight
+    /// from the file (experts as their own GGUF blocks through the grouped native kernel, projections through
+    /// the typed MMVQ) and no converted pack needs to exist.
     /// Call before the VRAM expert tier is sized: this takes ~0.9 GB (498 MiB of it the plain path's experts).
     bool load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
               int64_t window = 32768);
@@ -132,6 +135,11 @@ private:
     const float* f32(const char* name) const;
     const uint16_t* bf16(const char* name) const;
     const void* q8(const char* name) const;
+    /// The GGML type a projection tensor actually is: GGML_Q8_0 for a converted pack, the GGUF tensor's own
+    /// type for the direct path (the MMVQ dispatch takes either).
+    int ttype(const char* name) const;
+    /// The direct-GGUF load (`load_gguf_direct`): fills tensors_/experts_ from blk.<last> of the file.
+    bool load_gguf_direct(const std::string& path, const ModelGeometry& g, std::string& err);
 
     const ModelGeometry* g_ = nullptr;
     SessionState* ss_ = nullptr;
@@ -150,9 +158,17 @@ private:
     int64_t pf_cap_ = 0;          ///< its capacity in ints
     cudaGraphExec_t round_exec_[9] = {};
 
-    struct Tensor { std::string name, kind; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
+    struct Tensor {
+        std::string name, kind;
+        int64_t rows = 0, cols = 0;
+        uint64_t off = 0, bytes = 0;
+        int ggml_type = 8;              ///< GGML_Q8_0 in a converted pack; the file's own type when direct
+        uint8_t* dev = nullptr;         ///< direct-GGUF tensors own their allocation (dense_ stays unused then)
+    };
     std::vector<Tensor> tensors_;
     uint8_t* dense_ = nullptr;
+    bool direct_gguf_ = false;          ///< loaded straight from a GGUF file (no dense.txt/experts.bin)
+    bool native_experts_ = false;       ///< experts_ holds raw GGUF blocks: native_expert_grouped, not moe_grouped_s2
     uint8_t* experts_ = nullptr;
     uint64_t experts_bytes_ = 0;
     // plain path (qwen35moe): the experts keep the block's OWN GGUF blocks, so the grouped native kernel needs the
