@@ -8530,6 +8530,19 @@ def add_model_flow(a) -> Path | None:
                 ok(f"MTP drafter built: {_pack / 'mtp'}")
             else:
                 warn("no MTP drafter could be built from this model file: drafting falls back to prompt lookup alone")
+        # a CPU-lane config whose pack has no mtp/ yet: build the drafter folder now (the same automatic step
+        # as a fresh add), so the folder is never something the user has to make by hand
+        if read_json(cfg_path).get("backend") == "cpu" and gguf_has_mtp(mtp_shard(_files)) and \
+                not (_pack / "mtp" / "dense.txt").exists():
+            say("  The MTP drafter from the model's NextN block (requantized for the drafts; about a minute) ...")
+            _env = dict(os.environ, STRATA_GGUF_PY=str(ROOT / "third_party" / "llama.cpp" / "gguf-py"))
+            _r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_shard(_files)),
+                      "--out", str(_pack / "mtp")], env=_env, check=False)
+            if _r.returncode == 0 and (_pack / "mtp" / "dense.txt").exists():
+                ok(f"MTP drafter built: {_pack / 'mtp'}")
+            else:
+                warn("no MTP drafter folder could be built from this model file (the CPU engine drafts from the "
+                     "file's NextN block directly, so nothing is lost)")
         # a CPU-lane config written while the qwen4exp MTP block was not drafted with: drop --no-mtp (and the
         # lookup it took with it) so the engine drafts from the file's own NextN block, as it does everywhere else
         cfg_now = read_json(cfg_path)
@@ -8580,9 +8593,22 @@ def add_model_flow(a) -> Path | None:
             say("  Exporting the model's tokenizer ...")
             run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(files[0]),
                  "--out", str(pack)], env=env_trunk)
+        # The MTP drafter, built into <pack>/mtp exactly as the CUDA pack's is (the same automatic step, so the
+        # folder exists on every lane): the CPU engine drafts from the file's own NextN block as it runs - it
+        # never reads this folder - but the pack is complete and identical either way, and a later switch to the
+        # CUDA engine finds its drafter already built.
+        if gguf_has_mtp(mtp_shard(files)) and not (pack / "mtp" / "dense.txt").exists():
+            say("  The MTP drafter from the model's NextN block (requantized for the drafts; about a minute) ...")
+            r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_shard(files)),
+                     "--out", str(pack / "mtp")], env=env_trunk, check=False)
+            if r.returncode == 0 and (pack / "mtp" / "dense.txt").exists():
+                ok(f"MTP drafter built: {pack / 'mtp'}")
+            else:
+                warn("no MTP drafter folder could be built from this model file (the CPU engine drafts from the "
+                     "file's NextN block directly, so nothing is lost)")
         port = 7712
-        # MTP on: the CPU engine loads the NextN block straight from the GGUF (no converted folder), and the
-        # prompt lookup drafts alongside it where the text repeats - both exact, the window verifies every token.
+        # MTP on: the CPU engine loads the NextN block straight from the GGUF, and the prompt lookup drafts
+        # alongside it where the text repeats - both exact, the window verifies every token.
         args = ["--gguf", str(trunk), "--max-context", "32768", "--suffix-draft", "3"]
         cfg = {"exe": str(exe), "args": args, "cwd": str(ROOT), "port": port,
                "backend": "cpu", "gpu": [],

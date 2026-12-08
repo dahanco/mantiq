@@ -798,14 +798,19 @@ struct Builder {
     }
 
     ggml_tensor* head_qwen4(ggml_tensor* R) {
-        const int rows = (window || g.mtp) ? T : 1;
+        // hid's rows exist only inside a verify window (accept reads every kept row back); a prompt slice carries
+        // just its last row - the one the NextN pairing and the next mtp_step read (hid has max_window rows, a
+        // slice can be 1024 tokens: copying T rows into it overruns its buffer)
+        const int rows = window ? T : (g.mtp ? 1 : 1);
         // the trunk's final mixer, keeping every row a window (or the NextN pairing) needs: the same read the
         // block's own hc_attn does, over this slice's rows
         ggml_tensor* h3 = hc4_read_rows(R, "output_hc", rows, -1);
         ggml_tensor* hn = ggml_reshape_2d(ctx, h3, g.n_embd, rows);
         if (g.mtp) {
             // hid carries the flat residual (the NextN pairing's hidden half); the mixed stream stays graph-local
-            expand(ggml_cpy(ctx, ggml_reshape_2d(ctx, R, (int64_t) g.hc * g.n_embd, rows),
+            expand(ggml_cpy(ctx, ggml_view_2d(ctx, ggml_reshape_2d(ctx, R, (int64_t) g.hc * g.n_embd, T),
+                                        (int64_t) g.hc * g.n_embd, rows, (int64_t) g.hc * g.n_embd * sizeof(float),
+                                        (size_t) (T - rows) * (int64_t) g.hc * g.n_embd * sizeof(float)),
                             ggml_view_2d(ctx, m.hid, (int64_t) g.hc * g.n_embd, rows, m.hid->nb[1], 0)));
         } else {
             expand(ggml_cpy(ctx, hn, ggml_view_2d(ctx, m.hid, g.n_embd, rows, m.hid->nb[1], 0)));
