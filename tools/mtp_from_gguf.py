@@ -48,29 +48,45 @@ H4, FF4, NE4 = 2560, 640, 512
 
 def q2_0(w: np.ndarray) -> np.ndarray:
     """tools/mtp_pack.py's Q2_0 (64-value blocks, grid {-1,0,1,2} x d, the scale chosen per block for the least squared
-    error) - kept here so this tool needs no BF16 checkpoint."""
-    x = w.reshape(-1, 64).astype(np.float32)
-    amax = np.abs(x).max(axis=1, keepdims=True)
-    best_err = np.full((x.shape[0], 1), np.inf, dtype=np.float32)
-    best_d = np.zeros_like(amax)
-    for f in np.linspace(0.5, 1.0, 17, dtype=np.float32):
-        d = amax * f
-        inv = np.where(d > 0, 1.0 / np.where(d > 0, d, 1.0), 0.0)
-        q = np.clip(np.rint(x * inv), -1, 2)
-        err = ((q * d - x) ** 2).sum(axis=1, keepdims=True)
-        better = err < best_err
-        best_err = np.where(better, err, best_err)
-        best_d = np.where(better, d, best_d)
-    d16 = best_d.astype(np.float16)
-    d = d16.astype(np.float32)
-    inv = np.where(d > 0, 1.0 / np.where(d > 0, d, 1.0), 0.0)
-    codes = (np.clip(np.rint(x * inv), -1, 2) + 1).astype(np.uint8)
-    c = codes.reshape(-1, 16, 4)
-    packed = (c[:, :, 0] | (c[:, :, 1] << 2) | (c[:, :, 2] << 4) | (c[:, :, 3] << 6)).astype(np.uint8)
-    out = np.empty((x.shape[0], 18), dtype=np.uint8)
-    out[:, :2] = d16.view(np.uint8).reshape(-1, 2)
-    out[:, 2:] = packed
-    return out.reshape(-1)
+    error) - kept here so this tool needs no BF16 checkpoint.  The search runs in 2048-block chunks (the chunk stays
+    in cache across the 17 candidates) and expands the error as d^2*sum(q^2) - 2d*sum(qx) + sum(x^2), which is the
+    same comparison up to float rounding at the last bit - a handful of blocks in a whole layer pick the neighbouring
+    scale, invisible to a drafter whose tokens the model verifies anyway."""
+    x = np.ascontiguousarray(w, dtype=np.float32).reshape(-1, 64)
+    out = np.empty(x.shape[0] * 18, dtype=np.uint8)
+    scales = np.linspace(0.5, 1.0, 17, dtype=np.float32)
+    for s0 in range(0, x.shape[0], 2048):
+        xb = x[s0:s0 + 2048]
+        amax = np.abs(xb).max(axis=1, keepdims=True)
+        sxx = np.einsum("ij,ij->i", xb, xb)[:, None]
+        best_err = np.full((xb.shape[0], 1), np.inf, dtype=np.float32)
+        best_d = np.zeros_like(amax)
+        q = np.empty_like(xb)
+        for f in scales:
+            d = amax * f
+            inv = np.zeros_like(d)
+            np.divide(1.0, d, out=inv, where=d > 0)
+            np.multiply(xb, inv, out=q)
+            np.rint(q, out=q)
+            np.clip(q, -1, 2, out=q)
+            sqq = np.einsum("ij,ij->i", q, q)[:, None]
+            sqx = np.einsum("ij,ij->i", q, xb)[:, None]
+            err = d * d * sqq - 2.0 * d * sqx + sxx
+            better = err < best_err
+            best_err = np.where(better, err, best_err)
+            best_d = np.where(better, d, best_d)
+        d16 = best_d.astype(np.float16)
+        d = d16.astype(np.float32)
+        inv = np.zeros_like(d)
+        np.divide(1.0, d, out=inv, where=d > 0)
+        codes = (np.clip(np.rint(xb * inv), -1, 2) + 1).astype(np.uint8)
+        c = codes.reshape(-1, 16, 4)
+        packed = (c[:, :, 0] | (c[:, :, 1] << 2) | (c[:, :, 2] << 4) | (c[:, :, 3] << 6)).astype(np.uint8)
+        blk = np.empty((xb.shape[0], 18), dtype=np.uint8)
+        blk[:, :2] = d16.view(np.uint8).reshape(-1, 2)
+        blk[:, 2:] = packed
+        out[s0 * 18:(s0 + xb.shape[0]) * 18] = blk.reshape(-1)
+    return out
 
 
 def bf16(x: np.ndarray) -> bytes:

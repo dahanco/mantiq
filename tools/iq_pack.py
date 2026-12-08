@@ -171,8 +171,11 @@ def bf16_bytes(raw: np.ndarray, type_name: str) -> bytes:
     values = quants.dequantize(raw, Q[type_name])
     if not np.isfinite(values).all():
         raise ValueError("cannot convert non-finite weights to BF16")
-    # ggml's round-to-nearest-even conversion, including correct halfway rounding.
-    return quants.quantize(values, Q.BF16).tobytes()
+    # ggml's round-to-nearest-even FP32 -> BF16 (ggml_compute_fp32_to_bf16): the same integer add gguf-py's
+    # quantizer makes, in one numpy pass instead of its multi-pass uint64 form (identical for finite values,
+    # which the check above has just established - the uint64 form only differs on overflow and NaN payloads).
+    u = np.ascontiguousarray(values, dtype=np.float32).view(np.uint32)
+    return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16).tobytes()
 
 
 class Model:

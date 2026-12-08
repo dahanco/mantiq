@@ -8522,7 +8522,7 @@ def add_model_flow(a) -> Path | None:
         _pack = ROOT / "models_cfg" / "packs" / name
         if arch == "qwen4exp" and int(meta.get("qwen4exp.embedding_length") or 0) == 2048 and \
                 gguf_has_mtp(mtp_shard(_files)) and not (_pack / "mtp" / "dense.txt").exists():
-            say("  The MTP drafter from the model's NextN block (a few minutes) ...")
+            say("  The MTP drafter from the model's NextN block (requantized for the drafts; about a minute) ...")
             _env = dict(os.environ, STRATA_GGUF_PY=str(ROOT / "third_party" / "llama.cpp" / "gguf-py"))
             _r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_shard(_files)),
                       "--out", str(_pack / "mtp")], env=_env, check=False)
@@ -8636,7 +8636,7 @@ def add_model_flow(a) -> Path | None:
             # whose block does not convert falls back to prompt lookup alone, and is told so.
             mtp = gguf_has_mtp(mtp_shard(files))
             if mtp:
-                say("  The MTP drafter from the model's NextN block (requantized for the drafts; a few minutes) ...")
+                say("  The MTP drafter from the model's NextN block (requantized for the drafts; about a minute) ...")
                 r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_shard(files)),
                          "--out", str(pack / "mtp")], env=env, check=False)
                 if r.returncode != 0 or not (pack / "mtp" / "dense.txt").exists():
