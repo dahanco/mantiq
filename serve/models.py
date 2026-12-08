@@ -333,7 +333,9 @@ def choices(cfg: dict) -> dict:
         return {"draft": ["mtp", "none"] if can else ["none"],
                 "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
     f = dflash_file(cfg)
-    return {"draft": ["mtp", "dflash2"] if f is not None else ["mtp"],
+    # ("none" is always offered: the page's Drafting select lists it, and apply() accepts it - a choices list
+    # without it rejects every save that re-sends the current drafting value)
+    return {"draft": ["mtp", "none"] + (["dflash2"] if f is not None else []),
             "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
 
 
@@ -494,8 +496,11 @@ def apply(cfg: dict, settings: dict) -> dict:
     args = set_flag(args, "--max-context", _num(s, "context", 1024, 1048576, "Context size", none_ok=False))
 
     gpus = s.get("gpus")
-    if not isinstance(gpus, list) or not gpus or not all(isinstance(g, int) and not isinstance(g, bool) and 0 <= g < 64
-                                                        for g in gpus):
+    if ggml(cfg) and cfg.get("backend") == "cpu":
+        gpus = []   # the CPU engine has no GPUs to pick: an empty list is its config, and the page's (empty)
+                    # GPU checkboxes must not reject every other setting of this config (draft included)
+    elif not isinstance(gpus, list) or not gpus or not all(isinstance(g, int) and not isinstance(g, bool) and 0 <= g < 64
+                                                           for g in gpus):
         raise ValueError("GPUs: pick at least one")
     if gpus != gpus_of(cfg):
         out["gpu"] = sorted(set(gpus))

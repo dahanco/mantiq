@@ -118,6 +118,7 @@ struct GlmMetal::Impl {
     ggml_tensor* hid = nullptr;         // [n_embd, max(W, 1)] the trunk's final hidden state of the last forward
     int hid_rows = 0;
     std::vector<float> hid_host;        // the same on the host, read after every forward
+    // (no debug tensor slots)
     int64_t hx_pos = -1;                // the position whose trunk hidden state is hid_host column hx_col (-1: none)
     int hx_col = 0;
     std::vector<float> hid_snap;        // hx's row at snapshot_save()

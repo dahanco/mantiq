@@ -991,17 +991,20 @@ struct Builder {
     ggml_tensor* mtp_in_q4(ggml_tensor* e, ggml_tensor* h) {
         const int il = g.n_layers;
         ggml_tensor* eh = m.wl(il, "nextn.eh_proj.weight");   // [2*embd, embd]
-        ggml_tensor* e2 = mm(ggml_view_2d(ctx, eh, g.n_embd, g.n_embd, eh->nb[1], 0),
-                             rms(e, m.wl(il, "nextn.enorm.weight")));
-        ggml_tensor* hn = rms(h, m.wl(il, "nextn.hnorm.weight"));   // [hc*embd, T]
         const int64_t nf = e->ne[1];
-        ggml_tensor* h2 = mm(ggml_view_2d(ctx, eh, g.n_embd, g.n_embd, eh->nb[1],
-                                          (size_t) g.n_embd * eh->nb[0]),
-                             ggml_reshape_2d(ctx, hn, g.n_embd, (int64_t) g.hc * nf));
-        ggml_tensor* R = ggml_add(ctx, ggml_reshape_3d(ctx, h2, g.n_embd, g.hc, nf),
-                                  ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, e2, g.n_embd, 1, nf),
-                                                 g.n_embd, g.hc, nf, 1));
-        return R;
+        // One whole-tensor mm: eh_proj times [enorm(e) repeated per stream | hnorm(h) reshaped per stream] as
+        // [2*embd, hc*nf] columns (stream-major: column s*nf+t holds stream s of token t).  Strided half-views of
+        // this quantized tensor read garbage through ggml-cpu mul_mat; the whole tensor does not.  The result
+        // [embd, hc*nf] is then summed over the two halves per stream - the CUDA drafter's fc_embedding + fc_hidden.
+        ggml_tensor* hn = rms(h, m.wl(il, "nextn.hnorm.weight"));                    // [hc*embd, nf]
+        ggml_tensor* en = rms(e, m.wl(il, "nextn.enorm.weight"));                    // [embd, nf]
+        ggml_tensor* en_rep = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, en, g.n_embd, 1, nf),
+                                            g.n_embd, g.hc, nf, 1);
+        ggml_tensor* inp = ggml_concat(ctx, ggml_reshape_2d(ctx, en_rep, g.n_embd, (int64_t) g.hc * nf),
+                                       ggml_reshape_2d(ctx, hn, g.n_embd, (int64_t) g.hc * nf), 0);
+        // (W_emb | W_hid) . [a ; b] = W_emb.a + W_hid.b: one mm gives the per-stream sum directly
+        ggml_tensor* y = mm(eh, inp);
+        return ggml_reshape_3d(ctx, y, g.n_embd, g.hc, nf);
     }
 
     // qwen35moe head: a single residual stream [n_embd, T] (no mHC); the last row (or every row of a window).
