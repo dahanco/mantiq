@@ -5751,10 +5751,10 @@ int main(int argc, char** argv) {
         }
         if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
         // the draft layer is the canonical model's MTP head even when the target is pruned, so it always sees
-        // the canonical geometry: `g0` (`qwen35moe_geometry()` for that arch, the qwen4exp default otherwise),
-        // resolved from the arch read above.  `g0` outlives the drafter, which keeps a reference to it.
-        static const strata::core::ModelGeometry draft_geometry_default{};
-        const strata::core::ModelGeometry& draft_geometry = model_is_qwen35moe ? g0 : draft_geometry_default;
+        // the canonical geometry: `g0` is exactly that per build (`qwen35moe_geometry()` for that arch,
+        // `q4_lite_geometry()` for a Q4_LITE build, the qwen4exp default otherwise), resolved from the arch
+        // read above.  `g0` outlives the drafter, which keeps a reference to it.
+        const strata::core::ModelGeometry& draft_geometry = g0;
 #if !defined(STRATA_USE_HIP)
         // an on-demand vision encoder (it runs on the first GPU): a drafter there can lend its experts' VRAM too,
         // when the expert cache alone cannot hold the encoder (nothing drafts while a picture is read)

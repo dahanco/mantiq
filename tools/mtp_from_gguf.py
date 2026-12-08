@@ -79,6 +79,19 @@ def bf16(x: np.ndarray) -> bytes:
     return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16).tobytes()
 
 
+def blob_of_g(gu: np.ndarray, dn: np.ndarray, H: int, FF: int) -> bytes:
+    """mtp_rt.blob_of at an arbitrary (H, FF): gate/up rows interleaved, codes plane then scales plane."""
+    gub = gu.reshape(2 * FF, H // 64, 18)
+    inter = np.empty_like(gub)
+    inter[0::2] = gub[:FF]
+    inter[1::2] = gub[FF:]
+    dnb = dn.reshape(H, FF // 64, 18)
+    parts = [inter[:, :, 2:].tobytes(), dnb[:, :, 2:].tobytes(), inter[:, :, :2].tobytes(), dnb[:, :, :2].tobytes()]
+    out = b"".join(parts)
+    assert len(out) == 3 * (H * FF * 18 // 64), len(out)
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gguf", required=True, help="the model's GGUF (the shard holding the NextN block)")
@@ -152,7 +165,11 @@ def main() -> int:
             ("mlp.shared_expert_gate.weight", "bf16", f32("ffn_gate_inp_shexp.weight").reshape(1, -1)),
         ]
     else:
-        H, FF, NE = H4, FF4, NE4
+        # qwen4exp ships at two shapes: the canonical Flash-Next (H4, FF4, NE4) and the q4_lite
+        # Qwen4-35B-A3B (2048 / 512 / 256); the metadata names which one this file is.
+        H = kv("embedding_length") or H4
+        FF = kv("expert_feed_forward_length") or kv("feed_forward_length") or FF4
+        NE = kv("expert_count") or NE4
         # ---- the experts: per expert, so the whole block never sits in RAM as float32
         gate_t, up_t, down_t = (tens[f"blk.{b}.ffn_{k}_exps.weight"] for k in ("gate", "up", "down"))
         raw3 = [np.asarray(t.data) for t in (gate_t, up_t, down_t)]
@@ -163,12 +180,24 @@ def main() -> int:
                 d = dequantize(raw3[2][e], down_t.tensor_type).reshape(H, FF)
                 gu = q2_0(np.concatenate([g, u], axis=0)).reshape(2 * FF, H // 64 * 18)
                 dn = q2_0(d).reshape(H, FF // 64 * 18)
-                f.write(blob_of(gu, dn))
+                f.write(blob_of_g(gu, dn, H, FF))
                 if (e + 1) % 128 == 0:
                     print(f"  experts {e + 1}/{NE} ({time.time() - t0:.0f} s)", flush=True)
         (out / "experts.bin.tmp").replace(out / "experts.bin")
         eh = f32("nextn.eh_proj.weight")                     # (H, 2H): rows out, columns in
         emb, hid = (eh[:, :H], eh[:, H:]) if a.eh_order == "emb-first" else (eh[:, H:], eh[:, :H])
+
+        def hc_pair(which: str):
+            # canonical files ship hc_<which>_down / _inject separately; q4_lite ships one
+            # hc_<which>_down_inject (low_rank + hc rows along the output axis) - split it back.
+            if f"blk.{b}.hc_{which}_down.weight" in tens:
+                return f32(f"hc_{which}_down.weight"), f32(f"hc_{which}_inject.weight")
+            di = f32(f"hc_{which}_down_inject.weight")
+            lr = kv("hyper_connection.low_rank") or (di.shape[0] - (kv("hyper_connection.count") or 4))
+            return di[:lr], di[lr:]
+
+        attn_down, attn_inject = hc_pair("attn")
+        ffn_down, ffn_inject = hc_pair("ffn")
         dense = [
             ("fc_embedding.weight", "q8_0", emb), ("fc_hidden.weight", "q8_0", hid),
             ("pre_fc_norm_embedding.weight", "f32", f32("nextn.enorm.weight") + plus),
@@ -180,13 +209,13 @@ def main() -> int:
             ("self_attn.q_norm.weight", "f32", f32("attn_q_norm.weight")),
             ("self_attn.k_norm.weight", "f32", f32("attn_k_norm.weight")),
             ("attn_hyper_connection.hc_norm.weight", "f32", f32("hc_attn_norm.weight")),
-            ("attn_hyper_connection.input_mix_weight_down.weight", "bf16", f32("hc_attn_down.weight")),
+            ("attn_hyper_connection.input_mix_weight_down.weight", "bf16", attn_down),
             ("attn_hyper_connection.input_mix_weight_up.weight", "bf16", f32("hc_attn_up.weight")),
-            ("attn_hyper_connection.block_inject_weight.weight", "bf16", f32("hc_attn_inject.weight")),
+            ("attn_hyper_connection.block_inject_weight.weight", "bf16", attn_inject),
             ("mlp_hyper_connection.hc_norm.weight", "f32", f32("hc_ffn_norm.weight")),
-            ("mlp_hyper_connection.input_mix_weight_down.weight", "bf16", f32("hc_ffn_down.weight")),
+            ("mlp_hyper_connection.input_mix_weight_down.weight", "bf16", ffn_down),
             ("mlp_hyper_connection.input_mix_weight_up.weight", "bf16", f32("hc_ffn_up.weight")),
-            ("mlp_hyper_connection.block_inject_weight.weight", "bf16", f32("hc_ffn_inject.weight")),
+            ("mlp_hyper_connection.block_inject_weight.weight", "bf16", ffn_inject),
             ("hyper_connection_mixer.hc_norm.weight", "f32", f32("nextn.hc_head_norm.weight")),
             ("hyper_connection_mixer.input_mix_weight_down.weight", "bf16", f32("nextn.hc_head_down.weight")),
             ("hyper_connection_mixer.input_mix_weight_up.weight", "bf16", f32("nextn.hc_head_up.weight")),
