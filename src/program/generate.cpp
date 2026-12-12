@@ -6215,7 +6215,16 @@ int main(int argc, char** argv) {
         // (with borrowing - the default with a profile - the prompt path lends cache slots instead; the
         // qwen35moe chunk path always allocates its own, so it never lends)
         const bool borrow = !o.no_prefill_borrow && !o.expert_profile.empty() && !qm_prompt;
-        const int64_t prefill_mib = (o.prefill_chunk > 0 && !borrow && !qm_borrow) ? prompt_path_mib(o.prefill_chunk) : 0;
+        // The native serve loop's qwen4 prompt path never borrows (own buffers only - see q4_prefill_on in
+        // the repl: over borrowed slots later reads degenerate), so sizing as if it borrowed reserves
+        // nothing for its arena: the first prompt's init fails, the verify-window fallback follows, and
+        // that path dies on an unchecked allocation (`copy_i32_from_mapped launch: out of memory`).
+        // Reserve the arena's exact size (bytes_needed at the chunk the repl will ask for) up front.
+        const bool q4_own = o.serve && native_pack && !qm_prompt;
+        const int64_t pf_chunk = o.prefill_auto ? 1024 : o.prefill_chunk;
+        const int64_t prefill_mib = (pf_chunk > 0 && !qm_borrow && (q4_own || !borrow))
+            ? (int64_t) (strata::prefill::Prefill::bytes_needed(g, ss, pf_chunk) >> 20) + 64
+            : 0;
         const int64_t reserve = ((int64_t) reserve_eff_mib + prefill_mib) << 20;
         int64_t slots = ((int64_t) free_b - reserve) / (int64_t) strata::kernels::cpu::expert_layout().max_blob;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
@@ -10395,23 +10404,33 @@ int main(int argc, char** argv) {
                         qlent.clear();
                     };
                     if (!q4pf && (qk > 0 || !can_borrow)) {
-                        auto m = std::make_unique<strata::prefill::Prefill>();
-                        std::string ie;
                         const uint64_t bbytes =
                             qk <= 0 ? 0
                                     : xcache.slot_offsets() != nullptr
                                           ? (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[qfirst])
                                           : (uint64_t) qk * (uint64_t) strata::kernels::cpu::expert_layout().max_blob;
-                        if (m->init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
-                                    host_res.empty() ? nullptr : host_res.data(), chunk, main_cs, ie,
-                                    qk > 0 ? xcache.device_slot(qfirst) : nullptr, bbytes)) {
-                            std::fprintf(stderr, "mntq repl: qwen4 prompt path: %lld-token chunks%s\n",
-                                         (long long) m->chunk(),
-                                         qk > 0 ? " (borrowed from the expert cache)" : " (own buffers)");
-                            q4pf = std::move(m);
-                            q4pf_borrowed = qk > 0;
-                        } else {
-                            std::fprintf(stderr, "mntq repl: %s; reading prompts through verify windows\n", ie.c_str());
+                        // Own buffers that do not fit at this chunk (a cache sized before this read, a
+                        // longer prompt than the reserve assumed): halve the chunk and retry on a fresh
+                        // module (the failed one's partial allocations are freed with it) down to 256,
+                        // where the arena is a few hundred MiB. Only then hand the prompt to the verify
+                        // windows - whose own allocations are the ones that used to kill the process here.
+                        for (int64_t c_try = chunk;; c_try = std::max<int64_t>(256, c_try / 2)) {
+                            auto m = std::make_unique<strata::prefill::Prefill>();
+                            std::string ie;
+                            if (m->init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
+                                        host_res.empty() ? nullptr : host_res.data(), c_try, main_cs, ie,
+                                        qk > 0 ? xcache.device_slot(qfirst) : nullptr, bbytes)) {
+                                std::fprintf(stderr, "mntq repl: qwen4 prompt path: %lld-token chunks%s\n",
+                                             (long long) m->chunk(),
+                                             qk > 0 ? " (borrowed from the expert cache)" : " (own buffers)");
+                                q4pf = std::move(m);
+                                q4pf_borrowed = qk > 0;
+                                break;
+                            }
+                            if (c_try <= 256) {
+                                std::fprintf(stderr, "mntq repl: %s; reading prompts through verify windows\n", ie.c_str());
+                                break;
+                            }
                         }
                     }
                     const bool q4_run = q4pf && (qk > 0 || !q4pf_borrowed);
