@@ -1,5 +1,5 @@
 @echo off
-rem Experimental q4_lite build (Qwen4-35B-A3B): same engine, the q4_lite compile-time geometry.
+rem q4_lite build (Qwen4-35B-A3B and qwen35moe, which share its baked dimensions): the q4_lite geometry.
 call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul
 if errorlevel 1 ( echo vcvars64 failed & exit /b 1 )
 

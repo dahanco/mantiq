@@ -8575,6 +8575,22 @@ def add_model_flow(a) -> Path | None:
             cfg_now["args"] = a2
             cfg_path.write_text(json.dumps(cfg_now, indent=1), encoding="utf-8")
             ok(f"{cfg_path.name}: drafting enabled (MTP from the file's NextN block)")
+        # a qwen35moe config written for the canonical engine moves to the q4_lite one (which serves it
+        # with the same speed - see the fresh-add exe choice): re-adding the model is enough to merge
+        cfg_now = read_json(cfg_path)
+        if arch == "qwen35moe" and cfg_now.get("backend") in (None, "cuda") and \
+                Path(cfg_now.get("exe") or "").resolve() == EXE.resolve():
+            exe_name = "mntq.exe" if WIN else "mntq"
+            lite = next((cand for cand in (ROOT / "build-q4lite-portable" / exe_name,
+                                           ROOT / "build-q4lite" / exe_name) if cand.is_file()), None)
+            if lite is not None:
+                cfg_now["exe"] = str(lite)
+                cfg_now["lib_dirs"] = [str(lite.parent)]
+                cfg_path.write_text(json.dumps(cfg_now, indent=1), encoding="utf-8")
+                ok(f"{cfg_path.name}: now served by the q4_lite engine ({lite})")
+            else:
+                warn(f"{cfg_path.name}: the q4_lite engine is not built, so it keeps the canonical engine - "
+                     "run build-q4lite.bat to merge the two engines (it also serves Qwen4)")
         ok(f"{cfg_path.name} is already in the list: nothing was added")
         return cfg_path
     files = gguf_shards(src)
@@ -8821,14 +8837,20 @@ def add_model_flow(a) -> Path | None:
         env0["MNTQ_EXPDEC"] = "0"
         env0["MNTQ_LOOKUP_MAX_T"] = "0"
     q4exe = None
-    if q4lite and not metal:
+    # qwen35moe runs on the q4_lite engine too: every dimension that build bakes in (2048 wide, 512 FF,
+    # 256 experts, top-8, 40 layers) is the same number for Qwen3.5-MoE, and what differs (no hyper-
+    # connections, no indexer, no PLE) is already selected at run time from the file's own geometry.
+    # Measured on Qwopus3.6-35B-A3B-Q4_K_M against the canonical engine: identical prefill speed,
+    # decode within noise - so one exe serves both qwen families (the canonical engine keeps GLM and
+    # the canonical Flash-Next shape).
+    if (q4lite or arch == "qwen35moe") and not metal:
         exe_name = "mntq.exe" if WIN else "mntq"
         for cand in (ROOT / "build-q4lite-portable" / exe_name, ROOT / "build-q4lite" / exe_name):
             if cand.is_file():
                 q4exe = cand
                 break
         if q4exe is None:
-            fail("the Qwen4 q4_lite engine is not built",
+            fail("the Qwen q4_lite engine is not built (it serves Qwen4 and qwen35moe alike)",
                  "run build-q4lite.bat, or use a portable package that carries build-q4lite")
     cfg = {"exe": str(q4exe or EXE), "args": args, "cwd": str(ROOT),
            "env": env0,

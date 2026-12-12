@@ -1,5 +1,5 @@
 @echo off
-rem Portable q4_lite engine (Qwen4-35B-A3B): 3 SASS + 1 PTX CUDA archs (compressed fatbin), /MT, for the Qwen4 portable package.
+rem Portable q4_lite engine (Qwen4-35B-A3B and qwen35moe): 3 SASS + 1 PTX CUDA archs (compressed fatbin), /MT, for the portable package.
 call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul
 if errorlevel 1 ( echo vcvars64 failed & exit /b 1 )
 

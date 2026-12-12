@@ -24,8 +24,9 @@ foreach ($d in @('third_party\beellama.cpp','third_party\exllamav3')) {
     robocopy (Join-Path $src $d) (Join-Path $dst $d) /E /NFL /NDL /NJH /NJS /NP | Out-Null
 }
 
-# ---- two engines: the canonical one (every other model) and the q4_lite one (Qwen4-35B-A3B).
-# mntq.py picks build-q4lite for a qwen4exp q4_lite model when the user adds it.
+# ---- two engines: the canonical one (GLM and the canonical Flash-Next) and the q4_lite one
+# (Qwen4-35B-A3B and qwen35moe, whose baked dimensions are the same - mntq.py picks build-q4lite
+# for both when the user adds the model).
 foreach ($pair in @(@('build-cuda\Release\mntq.exe', 'build'), @('build-q4lite-portable\mntq.exe', 'build-q4lite'))) {
     $engine = Join-Path $src $pair[0]
     $folder = Join-Path $dst $pair[1]
