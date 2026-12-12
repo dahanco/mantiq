@@ -35,6 +35,21 @@ foreach ($dll in @('cublas64_13.dll','cublasLt64_13.dll')) {
     Copy-Item (Join-Path $cudaBin $dll) (Join-Path $folder $dll)
 }
 
+# ---- the bundled llama-server (b13171, trimmed) beside the engine: mntq.py's llama lane resolves build/llama-server.exe
+# first among its fallbacks, sharing the cuBLAS copies above. Without it the MoE-lane gains (moe-cache + draft-mtp)
+# need a separately installed llama.cpp. Skipped with a warning when the source tree is not on this machine.
+$llamaSrc = 'C:\tmp3\llama-b13171-bin-win-cuda-13.5-x64'
+if (Test-Path (Join-Path $llamaSrc 'llama-server.exe')) {
+    foreach ($f in @('llama-server.exe','llama-server-impl.dll','llama-common.dll','llama.dll','mtmd.dll',
+                     'ggml.dll','ggml-base.dll','ggml-cuda.dll','ggml-rpc.dll','libomp.dll','cudart64_13.dll')) {
+        Copy-Item (Join-Path $llamaSrc $f) $folder
+    }
+    Get-ChildItem (Join-Path $llamaSrc 'ggml-cpu-*.dll') | Copy-Item -Destination $folder
+    Write-Output "bundled llama-server (trimmed b13171) <- $llamaSrc"
+} else {
+    Write-Warning "llama-server source not found at ${llamaSrc} - package ships without the bundled llama lane server"
+}
+
 # ---- the build stamp.  mntq.py's refresh_engine compares "src" against the packaged source hash and rebuilds when
 # they differ (it skips the q4_lite engine in build/: a canonical recompile would overwrite its geometry).
 # The stamp records the q4_lite geometry.
