@@ -1284,6 +1284,30 @@ __device__ void dq_q5_K(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     }
 }
 
+// Q6_K (type 14): the UD-Q6_K file's token_embd table (and its ffn_down_exps).  A 256-value superblock is
+// two 128-value halves, each four 32-value quarters, in the same 32-thread folding dq_q4_K/dq_q5_K use:
+// g = tid/4 is the 32-value group, p = tid%4 the eighth within it.  Group g is quarter qu = g%4 of half
+// n = g/4: its low nibbles are ql[64n + (qu&1)*32 + l] (the high nibble when qu >= 2), its high 2 bits are
+// qh[32n + l] at shift 2*qu, and its int8 scale scales[8n + 2*qu + l/16] - ggml's dequantize_row_q6_K,
+// d * scale * (q - 32) with the two products in that order (dequant_bf16.cu's type-14 path and
+// ds4::q6k_value evaluate the same expression).
+template<typename dst_t>
+__device__ void dq_q6_K(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const block_q6_K* x = (const block_q6_K*) vx + ibs;
+    const int g = tid / 4, p = tid % 4;   // 8 groups of 32 values, four threads a group
+    const int n = g / 4, qu = g % 4;      // the 128-value half and the 32-value quarter within it
+    const int l = 8 * p;                  // this thread's first value within the group
+    const uint8_t* ql = x->ql + 64 * n + (qu & 1) * 32 + l;
+    const uint8_t* qh = x->qh + 32 * n + l;
+    const float d1 = __half2float(x->d) * (float) x->scales[8 * n + 2 * qu + p / 2];
+    dst_t* y = yy + 32 * g + l;
+    for (int t = 0; t < 8; ++t) {
+        const int lo = (qu & 2) ? (ql[t] >> 4) : (ql[t] & 0xF);
+        const int q = lo | (((qh[t] >> (2 * qu)) & 3) << 4);
+        y[t] = cvt<dst_t>(d1 * (float) (q - 32));
+    }
+}
+
 // Q8_0 (type 8): the TTQ file's token_embd and output tables.  A 256-value superblock is eight 32-value
 // blocks; four threads share a block, eight values each - the same folding dq_q2_0 uses.
 template<typename dst_t>
@@ -1314,6 +1338,7 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case 10: dq_q2_K(vx, ibs, y, tid); break;
         case 12: dq_q4_K(vx, ibs, y, tid); break;
         case 13: dq_q5_K(vx, ibs, y, tid); break;
+        case 14: dq_q6_K(vx, ibs, y, tid); break;
         case 16: dq_iq2_xxs(vx, ibs, y, tid); break;
         case 17: dq_iq2_xs(vx, ibs, y, tid); break;
         case 18: dq_iq3_xxs(vx, ibs, y, tid); break;
@@ -1355,10 +1380,11 @@ bool is_iq(int t) { return t == 16 || t == 17 || t == 18 || t == 19 || t == 20 |
 bool iq_supported(int t) noexcept { return is_iq(t); }
 
 // The types `dq_dispatch` can dequantize: the IQ_* set plus Q4_K / Q5_K (the qwen35moe embedding tables) and
-// Q8_0 (the TTQ qwen35moe embedding/head tables) and Q2_K (the Escha-W2 qwen35moe embedding table) and BF16
-// (the Swift GSQ qwen4exp embedding table).  A separate predicate from `is_iq` because only the dequantizers
-// grew these - the IQ dot products and the grouped prompt GEMM still take the IQ_* formats alone.
-bool iq_dequant_supported(int t) noexcept { return is_iq(t) || t == 12 || t == 13 || t == 8 || t == 10 || t == 30; }
+// Q6_K (the UD-Q6_K qwen4exp embedding table) and Q8_0 (the TTQ qwen35moe embedding/head tables) and Q2_K
+// (the Escha-W2 qwen35moe embedding table) and BF16 (the Swift GSQ qwen4exp embedding table).  A separate
+// predicate from `is_iq` because only the dequantizers grew these - the IQ dot products and the grouped
+// prompt GEMM still take the IQ_* formats alone.
+bool iq_dequant_supported(int t) noexcept { return is_iq(t) || t == 12 || t == 13 || t == 14 || t == 8 || t == 10 || t == 30; }
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
     switch (t) {
@@ -1417,7 +1443,7 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
 }
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream) {
-    if (n % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_f16: bad arguments\n"); std::exit(1); }
+    if (n % 256 != 0 || !iq_dequant_supported(t)) { std::fprintf(stderr, "iq_dequant_f16: bad arguments\n"); std::exit(1); }
     dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst);
     check("iq_dequant_f16");
 }
