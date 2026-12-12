@@ -87,6 +87,7 @@ struct GlmMetal::Impl {
     GlmStats st;
 
     // files
+    std::string model_path;   // the GGUFs this model was opened from (PLE-table borrowing looks beside them)
     std::vector<gguf_context*> ggufs;
     std::vector<ggml_context*> metas;
     std::vector<int> fds;
@@ -147,6 +148,7 @@ struct GlmMetal::Impl {
 
     ~Impl();
     bool open_files(const std::string& path, std::string& err);
+    bool borrow_ple_table();   // no table in the model's own shards: take a validated sibling GGUF's
     bool read_geometry(std::string& err);
     bool init_backends(std::string& err);
     bool load_weights(std::string& err);

@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <regex>
 #include <thread>
 
@@ -123,6 +124,7 @@ GlmMetal::Impl::~Impl() {
 }
 
 bool GlmMetal::Impl::open_files(const std::string& path, std::string& err) {
+    model_path = path;
     for (const std::string& p : shard_paths(path)) {
         ggml_context* meta = nullptr;
         gguf_init_params ip{true, &meta};
@@ -148,6 +150,80 @@ bool GlmMetal::Impl::open_files(const std::string& path, std::string& err) {
         }
     }
     return true;
+}
+
+// Some published quants (REAP-pruned abliterated builds) ship without the PLE table tensor, which
+// llama.cpp's loader also refuses. The table is architecture furniture, not model-specific: every
+// qwen4exp file we have seen carries identical PLE metadata (head offsets/vocab sizes). When the
+// model's own shards have no table, borrow a sibling GGUF's - only from a file whose PLE layout
+// matches this model's metadata exactly. Returns true when a table was registered in loc.
+bool GlmMetal::Impl::borrow_ple_table() {
+    std::error_code ec;
+    const std::filesystem::path dir = std::filesystem::path(model_path).parent_path();
+    std::vector<std::string> own;
+    for (const std::string& p : shard_paths(model_path))
+        own.push_back(std::filesystem::path(p).filename().string());
+    std::vector<std::filesystem::path> cands;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec) break;
+        const std::filesystem::path pth = e.path();
+        if (!e.is_regular_file(ec) || pth.extension() != ".gguf") continue;
+        if (std::find(own.begin(), own.end(), pth.filename().string()) != own.end()) continue;
+        cands.push_back(pth);
+    }
+    std::sort(cands.begin(), cands.end());
+    uint64_t need_rows = 0;
+    for (size_t i = 0; i < g.ple_head_offsets.size() && i < g.ple_head_vocab.size(); ++i)
+        need_rows = std::max(need_rows, g.ple_head_offsets[i] + g.ple_head_vocab[i]);
+    for (const auto& cand : cands) {
+        ggml_context* meta = nullptr;
+        gguf_init_params ip{true, &meta};
+        gguf_context* c = gguf_init_from_file(cand.string().c_str(), ip);
+        if (!c) {
+            if (meta) ggml_free(meta);
+            continue;
+        }
+        int64_t tidx = -1;
+        for (int64_t i = 0; i < gguf_get_n_tensors(c); ++i)
+            if (std::strcmp(gguf_get_tensor_name(c, i), "per_layer_token_embd.weight") == 0) tidx = i;
+        ggml_tensor* t = tidx >= 0 ? ggml_get_tensor(meta, "per_layer_token_embd.weight") : nullptr;
+        Meta dm{c, "qwen4exp"};
+        bool ok = t != nullptr && t->ne[0] == g.ple_head_dim && (uint64_t) t->ne[1] >= need_rows &&
+                  (int) dm.num("ple.ngram_size", -1) == g.ple_ngram &&
+                  (int) dm.num("ple.heads_per_ngram", -1) == g.ple_heads_per_ngram &&
+                  (int) dm.num("embedding_length_per_layer_input", -1) == g.ple_head_dim;
+        if (ok)   // the layout arrays must match element for element (and in length: Meta clamps indexes)
+            for (const char* key : {"ple.head_offsets", "ple.head_vocab_sizes"}) {
+                const int64_t id = gguf_find_key(c, (std::string("qwen4exp.") + key).c_str());
+                const std::vector<uint64_t>& want =
+                    std::string(key).ends_with("offsets") ? g.ple_head_offsets : g.ple_head_vocab;
+                if (id < 0 || gguf_get_arr_n(c, id) != want.size()) { ok = false; break; }
+                for (size_t i = 0; i < want.size() && ok; ++i)
+                    ok = dm.num(key, -1.0, i) == (double) want[i];
+                if (!ok) break;
+            }
+        if (!ok) {
+            gguf_free(c);
+            ggml_free(meta);
+            continue;
+        }
+        const int fd = plat::file_open_ro(cand.string().c_str());
+        if (fd < 0) {
+            gguf_free(c);
+            ggml_free(meta);
+            continue;
+        }
+        plat::file_nocache(fd);
+        ggufs.push_back(c);
+        metas.push_back(meta);
+        fds.push_back(fd);
+        loc["per_layer_token_embd.weight"] = {fd, gguf_get_data_offset(c) + gguf_get_tensor_offset(c, tidx), t,
+                                              (uint64_t) plat::file_size(fd)};
+        std::fprintf(stderr, MNTQ_EXE_NAME ": PLE table borrowed from %s (the model file has none)\n",
+                     cand.filename().string().c_str());
+        return true;
+    }
+    return false;
 }
 
 bool GlmMetal::Impl::read_geometry(std::string& err) {
@@ -211,6 +287,8 @@ bool GlmMetal::Impl::read_geometry(std::string& err) {
             g.ple_head_offsets.push_back((uint64_t) m.num("ple.head_offsets", 0.0, (size_t) i));
             g.ple_head_vocab.push_back((uint64_t) m.num("ple.head_vocab_sizes", 0.0, (size_t) i));
         }
+        if (g.ple_layer >= 0 && loc.find("per_layer_token_embd.weight") == loc.end())
+            borrow_ple_table();   // a sibling GGUF's table, layout-validated (the model file has none)
         const auto ple_tab = loc.find("per_layer_token_embd.weight");
         if (ple_tab != loc.end() && ple_tab->second.meta) {
             const ggml_tensor* pt = ple_tab->second.meta;
