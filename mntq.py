@@ -5383,24 +5383,66 @@ def add_dense_model(path: Path) -> int:
     meta = GGUFFile(str(model)).metadata
     arch = meta.get("general.architecture", "")
     moe = any(k.startswith(arch + ".") and "expert" in k for k in meta)
-    if moe or arch in ("glm4", "glm5", "deepseek", "minimax"):
+    # Opt-in upstream MoE lane (MNTQ_LLAMA_MOE_LANE=1): -cmoe keeps the experts in host RAM and the b13171+
+    # MoE cache holds the hot ones on the GPU. Measured on this PC (RTX 3070, greedy, llama-b13171):
+    # IQ1_S: -cmoe alone 43 tok/s, --moe-cache-mib 2048 80-82 tok/s, +draft-mtp 90 tok/s.
+    # UD-Q4_K_M (experts ~4x larger): 2048 is neutral (40-41 tok/s, too few experts held), 4096 gives
+    # 55-62 tok/s, 6144 oversubscribes the 8 GB card and collapses to 26 tok/s. Size the cache per quant:
+    # IQ-class 2048, Q4_K-class 4096, never so large that dense+KV+cache exceeds VRAM.
+    moe_lane = bool(moe and os.environ.get("MNTQ_LLAMA_MOE_LANE") == "1" and arch not in ("glm4", "glm5", "deepseek", "minimax"))
+    if moe and not moe_lane:
         warn(f"{arch} has routed experts: use --add-local-model (the Mantiq engine) instead")
         return 1
-    exe = Path(os.environ.get("MNTQ_LLAMA_EXE") or r"C:\tmp3\llama-b12413-bin-win-cuda-13.5-x64\llama-server.exe")
+    if arch in ("glm4", "glm5", "deepseek", "minimax"):
+        warn(f"{arch} has routed experts: use --add-local-model (the Mantiq engine) instead")
+        return 1
+    exe = llama_server_exe() or Path(r"C:\tmp3\llama-b13171-bin-win-cuda-13.5-x64\llama-server.exe")
     if not exe.is_file():
         fail(f"the dense engine is missing: {exe}", "set MNTQ_LLAMA_EXE to your llama-server.exe")
     draft = dense_draft_for(model)
-    ctx = 2048
+    # The MoE lane is measured at ctx 8192 (its KV still fits beside a 4096 MiB cache on 8 GB); the dense
+    # lane keeps its historical 2048 unless MNTQ_LLAMA_CTX says otherwise.
+    ctx = int(os.environ.get("MNTQ_LLAMA_CTX") or ("8192" if moe_lane else "2048"))
     # -ub 64 is lossless and helped both code and prose in our A/B; p_min is left out because it regressed prose.
     args = ["-m", str(model), "-ngl", "99", "-c", str(ctx), "-ub", "64", "--host", "127.0.0.1",
             "--parallel", "1"]
-    if draft is not None:
-        # Measured on this PC: 41.1 -> 52.8 tok/s on code rewrites (5 interleaved pairs), no gain on plain prose.
+    if moe_lane:
+        args += ["-cmoe", "--moe-cache-mib", os.environ.get("MNTQ_LLAMA_MOE_CACHE_MIB") or "2048"]
+        # The dense lane's -ub 64 costs ~3x prompt time on MoE (measured IQ1_S: 4000-token prompt
+        # 9.6-14.3 s at ub 64 vs 3.4-5.1 s at the default 512, for ~5% decode). MoE lane defaults to
+        # 512; MNTQ_LLAMA_UBATCH overrides either lane.
+        args[args.index("-ub") + 1] = os.environ.get("MNTQ_LLAMA_UBATCH") or "512"
+    elif os.environ.get("MNTQ_LLAMA_UBATCH"):
+        args[args.index("-ub") + 1] = os.environ["MNTQ_LLAMA_UBATCH"]
+        # No -ot for the ~11.5 GiB per-layer embedding table: b13171 spills it to host RAM on its own
+        # (measured on UD-Q4_K_M and IQ1_S alike), while forcing it to CPU with -ot tripled prompt time
+        # on IQ1_S (3.4-5.1 s -> 10.9-14.0 s per 4000 tokens) for no decode gain.
+    merged_mtp = False
+    merged_ok = arch in ("qwen35", "qwen3next", "qwen4exp") and gguf_has_mtp(model) \
+        and (not moe_lane or os.environ.get("MNTQ_LLAMA_MERGED_MTP") == "1")
+    # The NextN block merged in the model file itself drafts in place (no -md). Measured on this PC
+    # (llama-b13171, greedy): IQ1_S merged draft-mtp 82 -> 89-95 tok/s (acceptance 0.44-0.46), beating
+    # the external mtp-Q8_0 companion on the same model (78-84 tok/s, acceptance 0.38) - so in the MoE
+    # lane an enabled merged block wins over a companion file. UD-Q4_K_M merged is SLOWER at every cache
+    # size (62 -> 54 tok/s at 4096, acceptance 0.44 - each verify round pulls more CPU experts), hence
+    # opt-in there (MNTQ_LLAMA_MERGED_MTP=1); the dense lane (verify stays on the GPU) keeps it on, with
+    # a companion file still preferred when one sits beside the model (41 -> 53 tok/s measured pairs).
+    if merged_ok and (draft is None or moe_lane):
+        args += ["--spec-type", "draft-mtp", "--spec-draft-n-max", "4"]
+        merged_mtp = True
+    elif draft is not None:
         args += ["-md", str(draft), "--spec-type", "draft-mtp", "--spec-draft-n-max", "4"]
+    # MoE cache (upstream b13171+): measured on this PC with a CPU-expert MoE GGUF, -cmoe alone decoded
+    # 43 tok/s, --moe-cache-mib 2048 gave 80-82 tok/s, +draft-mtp 90 tok/s; --moe-cache-cpu-share 0.5 was
+    # SLOWER (72-75) with pinned experts. Off unless asked: the dense lane has no experts to cache.
+    if os.environ.get("MNTQ_LLAMA_MOE_CACHE_MIB") and not moe_lane:
+        args += ["--moe-cache-mib", os.environ["MNTQ_LLAMA_MOE_CACHE_MIB"]]
+    if os.environ.get("MNTQ_LLAMA_MOE_CACHE_CPU_SHARE"):
+        args += ["--moe-cache-cpu-share", os.environ["MNTQ_LLAMA_MOE_CACHE_CPU_SHARE"]]
     port = 7712
     cfg = {"engine": "llama", "exe": str(exe), "args": args, "cwd": str(ROOT), "port": port,
            "model_name": model.stem, "architecture": arch,
-           **({"draft": str(draft)} if draft else {})}
+           **({"draft": str(draft)} if draft and not merged_mtp else {}), **({"mtp_merged": True} if merged_mtp else {})}
     cfg_path = ROOT / "models_cfg" / f"mntq-{re.sub(r'[^A-Za-z0-9._-]', '_', model.stem)}.json"
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     bat = ROOT / f"run-{cfg_path.stem}.bat"
@@ -5409,8 +5451,12 @@ def add_dense_model(path: Path) -> int:
     ok(f"dense model added: {model.name} ({arch})")
     ok(f"config: {cfg_path}")
     ok(f"start script: {bat}")
-    if draft:
+    if merged_mtp:
+        ok("MTP draft: the model file's own NextN block (--spec-type draft-mtp)")
+    elif draft:
         ok(f"MTP draft: {draft.name} (-28.5% decode time on code rewrites)")
+    if moe_lane:
+        ok("MoE lane: experts in host RAM (-cmoe) with the GPU MoE cache (--moe-cache-mib)")
     say("  This model runs in a separate llama-server lane; no MoE config or engine file was changed.")
     return 0
 
