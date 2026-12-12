@@ -8550,10 +8550,11 @@ def add_glm_model_flow(a, src: Path) -> Path | None:
 
 
 def llama_server_exe() -> Path | None:
-    """The external llama-server for the dense/llama lane: $MNTQ_LLAMA_EXE, the portable package's llama/ folder, bin/."""
+    """The external llama-server for the dense/llama lane: $MNTQ_LLAMA_EXE, the portable package's llama/ folder, bin/,
+    then build/ (the portable CUDA package bundles the trimmed b13171 server beside the engine, sharing its cuBLAS)."""
     name = "llama-server.exe" if WIN else "llama-server"
     env = os.environ.get("MNTQ_LLAMA_EXE")
-    for c in ([Path(env)] if env else []) + [ROOT / "llama" / name, ROOT / "bin" / name]:
+    for c in ([Path(env)] if env else []) + [ROOT / "llama" / name, ROOT / "bin" / name, ROOT / "build" / name]:
         if c.is_file():
             return c
     return None
