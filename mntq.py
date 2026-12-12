@@ -5387,8 +5387,11 @@ def add_dense_model(path: Path) -> int:
     # MoE cache holds the hot ones on the GPU. Measured on this PC (RTX 3070, greedy, llama-b13171):
     # IQ1_S: -cmoe alone 43 tok/s, --moe-cache-mib 2048 80-82 tok/s, +draft-mtp 90 tok/s.
     # UD-Q4_K_M (experts ~4x larger): 2048 is neutral (40-41 tok/s, too few experts held), 4096 gives
-    # 55-62 tok/s, 6144 oversubscribes the 8 GB card and collapses to 26 tok/s. Size the cache per quant:
-    # IQ-class 2048, Q4_K-class 4096, never so large that dense+KV+cache exceeds VRAM.
+    # 55-62 tok/s, 6144 oversubscribes the 8 GB card and collapses to 26 tok/s. Sampled chat differs from
+    # the greedy bench: diverse expert routing needs the cache more (IQ1_S essay 47 tok/s @2048, 55 @4096)
+    # and draft acceptance halves with depth - with n-max 2 the same essay measures 73 tok/s chat / 118
+    # greedy, while cpu-share 0.5 stays slower at every size. Default: 4096 MiB, never so large that
+    # dense+KV+cache exceeds VRAM.
     moe_lane = bool(moe and os.environ.get("MNTQ_LLAMA_MOE_LANE") == "1" and arch not in ("glm4", "glm5", "deepseek", "minimax"))
     if moe and not moe_lane:
         warn(f"{arch} has routed experts: use --add-local-model (the Mantiq engine) instead")
@@ -5407,7 +5410,9 @@ def add_dense_model(path: Path) -> int:
     args = ["-m", str(model), "-ngl", "99", "-c", str(ctx), "-ub", "64", "--host", "127.0.0.1",
             "--parallel", "1"]
     if moe_lane:
-        args += ["-cmoe", "--moe-cache-mib", os.environ.get("MNTQ_LLAMA_MOE_CACHE_MIB") or "2048"]
+        # Default 4096 MiB: greedy bench texts saturate at 2048, but sampled chat (diverse experts)
+        # measured 47 -> 55 tok/s from 2048 -> 4096 on IQ1_S, and Q4_K_M needs 4096 at any sampling.
+        args += ["-cmoe", "--moe-cache-mib", os.environ.get("MNTQ_LLAMA_MOE_CACHE_MIB") or "4096"]
         # The dense lane's -ub 64 costs ~3x prompt time on MoE (measured IQ1_S: 4000-token prompt
         # 9.6-14.3 s at ub 64 vs 3.4-5.1 s at the default 512, for ~5% decode). MoE lane defaults to
         # 512; MNTQ_LLAMA_UBATCH overrides either lane.
@@ -5427,11 +5432,15 @@ def add_dense_model(path: Path) -> int:
     # size (62 -> 54 tok/s at 4096, acceptance 0.44 - each verify round pulls more CPU experts), hence
     # opt-in there (MNTQ_LLAMA_MERGED_MTP=1); the dense lane (verify stays on the GPU) keeps it on, with
     # a companion file still preferred when one sits beside the model (41 -> 53 tok/s measured pairs).
+    # Draft depth: sampled chat acceptance collapses with depth (IQ1_S essay: n-max 4 acceptance 0.24,
+    # 55 tok/s; n-max 2 acceptance 0.48, 73 tok/s - and greedy bench 118 vs 90). The MoE lane therefore
+    # defaults to 2; the dense lane keeps the measured 4. MNTQ_LLAMA_SPEC_NMAX overrides either.
+    spec_nmax = os.environ.get("MNTQ_LLAMA_SPEC_NMAX") or ("2" if moe_lane else "4")
     if merged_ok and (draft is None or moe_lane):
-        args += ["--spec-type", "draft-mtp", "--spec-draft-n-max", "4"]
+        args += ["--spec-type", "draft-mtp", "--spec-draft-n-max", spec_nmax]
         merged_mtp = True
     elif draft is not None:
-        args += ["-md", str(draft), "--spec-type", "draft-mtp", "--spec-draft-n-max", "4"]
+        args += ["-md", str(draft), "--spec-type", "draft-mtp", "--spec-draft-n-max", spec_nmax]
     # MoE cache (upstream b13171+): measured on this PC with a CPU-expert MoE GGUF, -cmoe alone decoded
     # 43 tok/s, --moe-cache-mib 2048 gave 80-82 tok/s, +draft-mtp 90 tok/s; --moe-cache-cpu-share 0.5 was
     # SLOWER (72-75) with pinned experts. Off unless asked: the dense lane has no experts to cache.
@@ -5439,6 +5448,8 @@ def add_dense_model(path: Path) -> int:
         args += ["--moe-cache-mib", os.environ["MNTQ_LLAMA_MOE_CACHE_MIB"]]
     if os.environ.get("MNTQ_LLAMA_MOE_CACHE_CPU_SHARE"):
         args += ["--moe-cache-cpu-share", os.environ["MNTQ_LLAMA_MOE_CACHE_CPU_SHARE"]]
+    if os.environ.get("MNTQ_LLAMA_THREADS"):
+        args += ["-t", os.environ["MNTQ_LLAMA_THREADS"], "--threads-batch", os.environ["MNTQ_LLAMA_THREADS"]]
     port = 7712
     cfg = {"engine": "llama", "exe": str(exe), "args": args, "cwd": str(ROOT), "port": port,
            "model_name": model.stem, "architecture": arch,
