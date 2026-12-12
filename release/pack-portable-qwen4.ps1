@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $src = 'C:\tmp3\project-mantiq'
-# The single CUDA download: the canonical engine plus build-q4lite, so this tree serves every CUDA model.
+# The single CUDA download: one engine (the q4_lite build in build/, serving Qwen4 and qwen35moe).
 $dst = 'C:\tmp3\dist\Mantiq-Portable-CUDA'
 $py  = 'C:\Users\doko\AppData\Local\Programs\Python\Python314'
 $cpuPy = 'C:\tmp3\portable-runtime\python'   # the portable Python both packages ship (interpreter + packages)
@@ -24,10 +24,9 @@ foreach ($d in @('third_party\beellama.cpp','third_party\exllamav3')) {
     robocopy (Join-Path $src $d) (Join-Path $dst $d) /E /NFL /NDL /NJH /NJS /NP | Out-Null
 }
 
-# ---- two engines: the canonical one (GLM and the canonical Flash-Next) and the q4_lite one
-# (Qwen4-35B-A3B and qwen35moe, whose baked dimensions are the same - mntq.py picks build-q4lite
-# for both when the user adds the model).
-foreach ($pair in @(@('build-cuda\Release\mntq.exe', 'build'), @('build-q4lite-portable\mntq.exe', 'build-q4lite'))) {
+# ---- one engine: the q4_lite build (Qwen4-35B-A3B and qwen35moe, whose baked dimensions are the same -
+# mntq.py picks build/mntq.exe for both when the user adds the model).
+foreach ($pair in @(@('build\mntq.exe', 'build'))) {
     $engine = Join-Path $src $pair[0]
     $folder = Join-Path $dst $pair[1]
     if (-not (Test-Path $engine)) { throw "missing engine: $engine" }
@@ -38,8 +37,9 @@ foreach ($pair in @(@('build-cuda\Release\mntq.exe', 'build'), @('build-q4lite-p
     }
 }
 
-# ---- the build stamps.  mntq.py's refresh_engine compares "src" against the packaged source hash and rebuilds when
-# they differ; the canonical stamp also names the target.  The q4_lite stamp records its geometry.
+# ---- the build stamp.  mntq.py's refresh_engine compares "src" against the packaged source hash and rebuilds when
+# they differ (it skips the q4_lite engine in build/: a canonical recompile would overwrite its geometry).
+# The stamp records the q4_lite geometry.
 $stampPy = Join-Path $env:TEMP 'mntq-portable-qwen4-stamp.py'
 @'
 import json, pathlib, sys, time
@@ -48,7 +48,7 @@ sys.path.insert(0, str(root))
 import setup
 src = setup.source_hash(setup.ENGINE_SOURCES)
 version = (root / "VERSION").read_text(encoding="utf-8").strip()
-for folder, geom in (("build", ""), ("build-q4lite", "q4_lite")):
+for folder, geom in (("build", "q4_lite"),):
     meta = {"backend": "cuda", "src": src, "archs": [75, 86, 90, 100],
             "nvcc": r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4\bin\nvcc.exe",
             "llama": str(root / "third_party" / "llama.cpp"),

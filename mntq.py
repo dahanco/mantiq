@@ -798,6 +798,26 @@ def exe_for_target(target: str) -> Path:
     """The engine binary for a build target name ("mntq" or "mntq-ds4"; EXE's and DS4_EXE's own stems) - resolved
     fresh on every call since select_build_backend() reassigns EXE/DS4_EXE once the backend (cuda/hip) is known."""
     return {"mntq": EXE, "mntq-ds4": DS4_EXE, "mntq-mm3": MM3_EXE}[target]
+
+
+def _stamp_geometry(exe: Path) -> str:
+    """The geometry a build folder's stamp was written with ("" when there is no stamp, or none names one)."""
+    return read_json(exe.parent / "MNTQ-BUILD.json").get("geometry", "") or ""
+
+
+def q4lite_exe() -> Path | None:
+    """The q4_lite engine binary, wherever this tree keeps it.  `build/` is its home now (the merged qwen
+    build: Qwen4 and qwen35moe alike - see the fresh-add exe choice), so a `build/mntq.exe` whose stamp
+    names the q4_lite geometry, or which stands alone with no legacy build-q4lite* exe, is it.  A canonical
+    `build/` (a stamp without the geometry, legacy folders present) is passed over for those folders, which
+    are q4_lite builds by construction."""
+    exe_name = "mntq.exe" if WIN else "mntq"
+    legacy = [ROOT / "build-q4lite-portable" / exe_name, ROOT / "build-q4lite" / exe_name]
+    build_exe = ROOT / "build" / exe_name
+    if build_exe.is_file() and (_stamp_geometry(build_exe) == "q4_lite"
+                                or not any(c.is_file() for c in legacy)):
+        return build_exe
+    return next((c for c in legacy if c.is_file()), None)
 GLM_ARCHS = ("glm5-next", "glm5next")             # llama.cpp's spelling and unsloth's
 # GLM's shipped expert profile (tools/make_profile.py --glm): the family's ranking of every (layer, expert) pair, which
 # decides each layer's VRAM slots and which experts start there.  It is a pack's warm start now, not what a model serves
@@ -2820,6 +2840,14 @@ def build_step(a, pc, llama: Path, target: str = "mntq") -> dict:
             ok(f"HIP engine already compiled: {exe}")
             return meta
         return compile_engine_hip(pc, llama, src, target=target)
+    lite = q4lite_exe()
+    if pc.get("backend") in (None, "cuda") and lite is not None and exe.resolve() == lite.resolve():
+        # build/ holds the q4_lite build (the merged qwen engine): compiling the canonical geometry
+        # into it would overwrite that exe, so setup keeps it as the engine for qwen models.  GLM and
+        # the canonical Flash-Next shape still need the canonical build (build-mntq.bat, into build/).
+        ok(f"q4_lite engine already compiled: {exe} (build/ is the q4_lite build - Qwen4 and qwen35moe; "
+           "the canonical GLM/Flash-Next engine is build-mntq.bat's)")
+        return meta
     if (exe.exists() and not a.rebuild and meta.get("src") == src and set(pc["archs"]) <= set(meta.get("archs", []))
             and target in (meta.get("targets") or ["mntq"])
             and (not a.nvcc or a.nvcc == meta.get("nvcc"))
@@ -2838,6 +2866,9 @@ def refresh_engine(cfg: dict) -> None:
     meta = read_json(STAMP)
     exe = Path(cfg["exe"]).resolve()
     target = "mntq-ds4" if exe == DS4_EXE.resolve() else "mntq-mm3" if exe == MM3_EXE.resolve() else "mntq"
+    lite = q4lite_exe()
+    if lite is not None and exe.resolve() == lite.resolve():
+        return   # the q4_lite build (in build/ now): a canonical recompile would overwrite its geometry
     if not meta or exe not in (EXE.resolve(), DS4_EXE.resolve(), MM3_EXE.resolve()):
         return
     src = S.source_hash(S.ENGINE_SOURCES)
@@ -8578,11 +8609,10 @@ def add_model_flow(a) -> Path | None:
         # a qwen35moe config written for the canonical engine moves to the q4_lite one (which serves it
         # with the same speed - see the fresh-add exe choice): re-adding the model is enough to merge
         cfg_now = read_json(cfg_path)
+        lite = q4lite_exe()
         if arch == "qwen35moe" and cfg_now.get("backend") in (None, "cuda") and \
-                Path(cfg_now.get("exe") or "").resolve() == EXE.resolve():
-            exe_name = "mntq.exe" if WIN else "mntq"
-            lite = next((cand for cand in (ROOT / "build-q4lite-portable" / exe_name,
-                                           ROOT / "build-q4lite" / exe_name) if cand.is_file()), None)
+                Path(cfg_now.get("exe") or "").resolve() == EXE.resolve() and \
+                (lite is None or Path(cfg_now.get("exe") or "").resolve() != lite.resolve()):
             if lite is not None:
                 cfg_now["exe"] = str(lite)
                 cfg_now["lib_dirs"] = [str(lite.parent)]
@@ -8687,7 +8717,14 @@ def add_model_flow(a) -> Path | None:
         say(f"  {Q.shown('qwen', cfg['installer']['qwen_quant'], name=name)} was added to the native Mantiq CPU engine.")
         return cfg_path
     llama = add_model_setup(a)                       # (llama.cpp's gguf-py for the pack, and the engine to run it)
-    prev = next((c for c in map(read_json, configs()) if Q.family_of(c) == "qwen"), {})
+    # the previous qwen config seeds the context/port (and, when no backend was named, the lane): with an
+    # explicit --backend, a config of another lane (a CPU-lane model beside CUDA ones) must not be picked
+    # just for being the most recently touched file, or the new config gets that lane's engine flags.
+    prevs = [c for c in map(read_json, configs()) if Q.family_of(c) == "qwen"]
+    if a.backend:
+        prev = next((c for c in prevs if c.get("backend") in (None, a.backend)), {})
+    else:
+        prev = prevs[0] if prevs else {}
     ctx = int(flag_value(prev.get("args") or [], "--max-context") or DEFAULT_CONTEXT)
     port = int(prev.get("port") or 7711)
     metal = is_ggml_engine(a.backend) or is_ggml_engine(prev.get("backend")) or (q4lite and ggml_lane)
@@ -8844,11 +8881,7 @@ def add_model_flow(a) -> Path | None:
     # decode within noise - so one exe serves both qwen families (the canonical engine keeps GLM and
     # the canonical Flash-Next shape).
     if (q4lite or arch == "qwen35moe") and not metal:
-        exe_name = "mntq.exe" if WIN else "mntq"
-        for cand in (ROOT / "build-q4lite-portable" / exe_name, ROOT / "build-q4lite" / exe_name):
-            if cand.is_file():
-                q4exe = cand
-                break
+        q4exe = q4lite_exe()
         if q4exe is None:
             fail("the Qwen q4_lite engine is not built (it serves Qwen4 and qwen35moe alike)",
                  "run build-q4lite.bat, or use a portable package that carries build-q4lite")
