@@ -5444,6 +5444,7 @@ def add_dense_model(path: Path) -> int:
            "model_name": model.stem, "architecture": arch,
            **({"draft": str(draft)} if draft and not merged_mtp else {}), **({"mtp_merged": True} if merged_mtp else {})}
     cfg_path = ROOT / "models_cfg" / f"mntq-{re.sub(r'[^A-Za-z0-9._-]', '_', model.stem)}.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)   # a fresh portable package ships no models_cfg/
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     bat = ROOT / f"run-{cfg_path.stem}.bat"
     bat.write_text('@echo off\r\ncd /d "%~dp0"\r\npython mntq.py --config "%~dp0models_cfg\\' + cfg_path.name + '"\r\n',
