@@ -53,8 +53,11 @@ inline constexpr float NG_RMS_EPS = 1e-6f;
 inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;
 inline constexpr int PLE_IQ4NL_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;     // 90 (q4_lite: 72)
 inline constexpr int PLE_Q8_0_ROW_BYTES = (PLE_HEAD_DIM / 32) * 34;      // 170 (q4_lite: 136)
-inline constexpr int PLE_MAX_ROW_BYTES = PLE_IQ4NL_ROW_BYTES > PLE_Q8_0_ROW_BYTES ? PLE_IQ4NL_ROW_BYTES
-                                                                                  : PLE_Q8_0_ROW_BYTES;
+inline constexpr int PLE_BF16_ROW_BYTES = PLE_HEAD_DIM * (int) sizeof(uint16_t);  // 320 (q4_lite: 256)
+inline constexpr int PLE_MAX_ROW_BYTES = PLE_IQ4NL_ROW_BYTES > PLE_Q8_0_ROW_BYTES
+    ? (PLE_IQ4NL_ROW_BYTES > PLE_BF16_ROW_BYTES ? PLE_IQ4NL_ROW_BYTES : PLE_BF16_ROW_BYTES)
+    : (PLE_Q8_0_ROW_BYTES > PLE_BF16_ROW_BYTES ? PLE_Q8_0_ROW_BYTES : PLE_BF16_ROW_BYTES);
+// PLE_MAX_ROW_BYTES also covers BF16's 320-byte (q4_lite: 256-byte) rows.
 // The raw-row contract MNTQ_PLE_COMPACT uses (raw IQ4_NL bytes to the device dequant).  Not the table's only
 // possible row size: PleTable::open accepts Q8_0 too, and then reads (and dequantizes) PLE_Q8_0_ROW_BYTES rows.
 inline constexpr int PLE_ROW_BYTES = PLE_IQ4NL_ROW_BYTES;               // 90

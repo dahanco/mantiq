@@ -122,11 +122,24 @@ void q8_0_dequant_row(const uint8_t* row, float* out160) {
     }
 }
 
+void bf16_dequant_row(const uint8_t* row, float* out160) {
+    // Swift GSQ stores the PLE table as BF16: one uint16 per element, no blocks. Shifting the bits into
+    // a float's high half is an exact widening (the low 16 bits are zero).
+    const uint16_t* x = (const uint16_t*) row;
+    for (int j = 0; j < PLE_HEAD_DIM; ++j) {
+        const uint32_t bits = (uint32_t) x[j] << 16;
+        float f;
+        std::memcpy(&f, &bits, sizeof f);
+        out160[j] = f;
+    }
+}
+
 namespace {
-enum class PleRowType { Iq4Nl, Q8_0 };
+enum class PleRowType { Iq4Nl, Q8_0, Bf16 };
 
 void dequant_row(PleRowType type, const uint8_t* row, float* out) {
     if (type == PleRowType::Q8_0) q8_0_dequant_row(row, out);
+    else if (type == PleRowType::Bf16) bf16_dequant_row(row, out);
     else iq4nl_dequant_row(row, out);
 }
 }  // namespace
@@ -184,8 +197,11 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     } else if (std::strcmp(t->type_name(), "Q8_0") == 0) {
         impl_->type = PleRowType::Q8_0;
         impl_->row_bytes = PLE_Q8_0_ROW_BYTES;
+    } else if (std::strcmp(t->type_name(), "BF16") == 0) {
+        impl_->type = PleRowType::Bf16;
+        impl_->row_bytes = PLE_HEAD_DIM * (int) sizeof(uint16_t);
     } else {
-        err = std::string("per_layer_token_embd.weight is ") + t->type_name() + ", not IQ4_NL or Q8_0";
+        err = std::string("per_layer_token_embd.weight is ") + t->type_name() + ", not IQ4_NL, Q8_0 or BF16";
         close();
         return false;
     }

@@ -1297,6 +1297,16 @@ __device__ void dq_q8_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     }
 }
 
+// BF16 (type 30): no blocks, a plain row of uint16 - widening to float is exact (the low 16 bits are zero).
+template<typename dst_t>
+__device__ __forceinline__ void dq_bf16(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const uint16_t* x = (const uint16_t*) vx + ibs * 256;
+    for (int j = 0; j < 8; ++j) {
+        const int i = tid * 8 + j;
+        yy[i] = cvt<dst_t>(__int_as_float((int) x[i] << 16));
+    }
+}
+
 template<typename dst_t>
 __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs, dst_t* y, int tid) {
     switch (ty) {
@@ -1315,6 +1325,7 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case 23: dq_iq4_xs(vx, ibs, y, tid); break;
         case 11: dq_q3_k(vx, ibs, y, tid); break;
         case 42: dq_q2_0(vx, ibs, y, tid); break;
+        case 30: dq_bf16(vx, ibs, y, tid); break;   // BF16
         default: break;
     }
 }
@@ -1344,14 +1355,15 @@ bool is_iq(int t) { return t == 16 || t == 17 || t == 18 || t == 19 || t == 20 |
 bool iq_supported(int t) noexcept { return is_iq(t); }
 
 // The types `dq_dispatch` can dequantize: the IQ_* set plus Q4_K / Q5_K (the qwen35moe embedding tables) and
-// Q8_0 (the TTQ qwen35moe embedding/head tables) and Q2_K (the Escha-W2 qwen35moe embedding table).  A separate
-// predicate from `is_iq` because only the dequantizers grew these - the IQ dot products and the grouped prompt
-// GEMM still take the IQ_* formats alone.
-bool iq_dequant_supported(int t) noexcept { return is_iq(t) || t == 12 || t == 13 || t == 8 || t == 10; }
+// Q8_0 (the TTQ qwen35moe embedding/head tables) and Q2_K (the Escha-W2 qwen35moe embedding table) and BF16
+// (the Swift GSQ qwen4exp embedding table).  A separate predicate from `is_iq` because only the dequantizers
+// grew these - the IQ dot products and the grouped prompt GEMM still take the IQ_* formats alone.
+bool iq_dequant_supported(int t) noexcept { return is_iq(t) || t == 12 || t == 13 || t == 8 || t == 10 || t == 30; }
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
     switch (t) {
         case 1: return (size_t) n * sizeof(uint16_t);   // GGML_TYPE_F16: a plain fp16 row, no blocks
+        case 30: return (size_t) n * sizeof(uint16_t);  // GGML_TYPE_BF16: a plain bf16 row, no blocks
         case 2: return (size_t) (n / 32) * sizeof(block_q4_0);
         case 6: return (size_t) (n / 32) * sizeof(block_q5_0);
         case 8: return (size_t) (n / 32) * sizeof(block_q8_0);
