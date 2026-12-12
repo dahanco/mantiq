@@ -29,7 +29,14 @@ struct ReadJob {
     ggml_tensor* t = nullptr;      // a device pool: the tensor the bytes are copied into
     size_t t_off = 0;              // ... at this byte offset
     const void* src = nullptr;     // set: the bytes are copied from here instead of read from the file
+    bool conv = false;             // the file slice is NVFP4: convert it to Q4_K (sidecar scale) on the way in
+    float conv_scale = 1.0f;       // ... this expert's .scale value
+    int64_t conv_values = 0;       // ... over this many values (the slice's ne0*ne1)
 };
+
+// One NVFP4 slice -> Q4_K (same bytes per value), the .scale sidecar folded in before encoding;
+// src and dst may be the same buffer (each 256-value group is read whole before it is written).
+void nvfp4_to_q4k(const uint8_t* src, int64_t n_values, float scale, uint8_t* dst);
 
 // A fixed set of threads doing pread; read() splits the jobs into <= 1 MiB pieces and blocks until all are done.
 class ParallelReader {
@@ -49,7 +56,9 @@ struct ExpertMatrix {          // one of gate/up/down of one layer, as stored in
     int fd = -1;
     uint64_t offset = 0;       // file offset of expert 0
     size_t expert_bytes = 0;   // nb[2]: one expert's slice
-    int type = 0;              // ggml_type
+    int type = 0;              // ggml_type of the pool tensor (NVFP4 slices are converted to Q4_K)
+    int src_type = 0;          // ggml_type as stored in the file (40 = NVFP4, converted at stream time)
+    const float* scales = nullptr;   // per-expert .scale values when src_type is NVFP4 (owned by the loader)
     int64_t ne0 = 0, ne1 = 0;
 };
 
@@ -150,6 +159,7 @@ private:
     size_t stage_size_ = 0;
     ggml_backend_buffer* stage_buf_ = nullptr;
     bool ram_on_ = false;                // the groups carry a host cache: a miss is served from memory
+    int io_threads_ = 1;                 // conversion workers for NVFP4 slices (the init io_threads)
     size_t ram_bytes_ = 0;               // all of them together
     ggml_backend* dev_backend_ = nullptr;
     ParallelReader* reader_ = nullptr;

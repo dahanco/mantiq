@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cmath>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -18,6 +19,12 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+
+#if defined(_M_X64) || defined(__x86_64__)
+namespace strata::kernels::cpu {
+void nvfp4_to_q4k_slice_avx2(const uint8_t* src, int64_t n_values, float scale, uint8_t* dst);
+}  // namespace strata::kernels::cpu
+#endif
 
 namespace mntq::metal {
 
@@ -43,6 +50,195 @@ bool host_pin(void* p, size_t bytes) {
 static size_t page_round(size_t n) {
     const size_t pg = plat::page_size();
     return (n + pg - 1) / pg * pg;
+}
+
+// ---------------------------------------------------------------- NVFP4 -> Q4_K conversion
+// A ModelOpt-converted GGUF stores routed gate/up experts (and some dense tensors) as ggml NVFP4
+// (type 40) plus a per-tensor/per-expert .scale sidecar ggml knows nothing about: served raw, every
+// such tensor is off by its sidecar multiplier (0.125x-4x on the Qwen4 NVFP4 file) and the output is
+// garbage. Both formats are 0.5625 bytes per value, so a slice converts in place to the Q4_K bytes
+// the pool tensor already holds. The dequantizer mirrors ggml's dequantize_row_nvfp4 (E2M1 doubled,
+// UE4M3 sub-scales with the 0.5 factor) and the plain Q4_K block layout - the same conversion
+// expert_source.cpp stages for the CUDA engine, scalar here with the AVX2 kernel where available.
+
+namespace {
+
+float nv_half_to_float(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000) << 16;
+    const int exp = (h >> 10) & 0x1F;
+    uint32_t man = h & 0x3FF;
+    uint32_t bits;
+    if (exp == 0) {
+        if (man == 0) {
+            bits = sign;
+        } else {
+            int e = -14;
+            while ((man & 0x400) == 0) { man <<= 1; --e; }
+            man &= 0x3FF;
+            bits = sign | ((uint32_t) (e + 127) << 23) | (man << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | (0xFFu << 23) | (man << 13);
+    } else {
+        bits = sign | ((uint32_t) (exp - 15 + 127) << 23) | (man << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, sizeof f);
+    return f;
+}
+
+uint16_t nv_float_to_half(float v) {
+    uint32_t x;
+    std::memcpy(&x, &v, sizeof x);
+    const uint32_t sign = (x >> 16) & 0x8000;
+    int exp = (int) ((x >> 23) & 0xFF) - 127 + 15;
+    uint32_t man = x & 0x7FFFFF;
+    if (exp >= 31) return (uint16_t) (sign | 0x7C00);
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t) sign;
+        man |= 0x800000;
+        const int shift = 14 - exp;
+        uint32_t h = man >> shift;
+        const uint32_t rem = man & ((1u << shift) - 1);
+        const uint32_t halfway = 1u << (shift - 1);
+        if (rem > halfway || (rem == halfway && (h & 1))) ++h;
+        return (uint16_t) (sign | h);
+    }
+    uint32_t h = ((uint32_t) exp << 10) | (man >> 13);
+    const uint32_t rem = man & 0x1FFF;
+    if (rem > 0x1000 || (rem == 0x1000 && (h & 1))) ++h;
+    return (uint16_t) (sign | h);
+}
+
+float nv_ue4m3(uint8_t x) {
+    static const std::vector<float> tab = [] {
+        std::vector<float> t(256, 0.0f);
+        for (int i = 1; i < 0x7F; ++i) {
+            const int e = (i >> 3) & 0xF, m = i & 7;
+            t[(size_t) i] = (e == 0 ? m * std::ldexp(1.0f, -9)
+                                    : (1.0f + m / 8.0f) * std::ldexp(1.0f, e - 7)) * 0.5f;
+        }
+        return t;
+    }();
+    return tab[x];
+}
+
+void nvfp4_to_q4k_scalar(const uint8_t* src, int64_t n_values, float scale, uint8_t* dst) {
+    static const int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    float tmp[256];
+    for (int64_t base = 0; base < n_values; base += 256) {
+        for (int b = 0; b < 4; ++b) {
+            const uint8_t* blk = src + (size_t) ((base / 64 + b) * 36);
+            for (int s = 0; s < 4; ++s) {
+                const float d = nv_ue4m3(blk[s]) * scale;
+                const uint8_t* q = blk + 4 + s * 8;
+                float* o = tmp + b * 64 + s * 16;
+                for (int j = 0; j < 8; ++j) {
+                    o[j] = kv[q[j] & 0x0F] * d;
+                    o[8 + j] = kv[q[j] >> 4] * d;
+                }
+            }
+        }
+        float sub_scale[8], sub_shift[8];
+        float max_scale = 0.0f, max_min = 0.0f;
+        for (int j = 0; j < 8; ++j) {
+            float mn = tmp[32 * j], mx = tmp[32 * j];
+            for (int i = 1; i < 32; ++i) {
+                const float v = tmp[32 * j + i];
+                if (v < mn) mn = v;
+                if (v > mx) mx = v;
+            }
+            const float shift = mn < 0.0f ? -mn : 0.0f;
+            sub_scale[j] = (mx + shift) / 15.0f;
+            sub_shift[j] = shift;
+            if (sub_scale[j] > max_scale) max_scale = sub_scale[j];
+            if (sub_shift[j] > max_min) max_min = sub_shift[j];
+        }
+        const uint16_t d_bits = nv_float_to_half(max_scale / 63.0f);
+        const uint16_t dm_bits = nv_float_to_half(max_min / 63.0f);
+        const float d = nv_half_to_float(d_bits), dmin = nv_half_to_float(dm_bits);
+        auto rne = [](float v) {
+            const float r = v + 12582912.0f;
+            int i;
+            std::memcpy(&i, &r, sizeof i);
+            return i - 0x4B400000;
+        };
+        int sc[8], mm[8];
+        float inv_denom[8], add_min[8];
+        for (int j = 0; j < 8; ++j) {
+            sc[j] = d > 0.0f ? std::max(0, std::min(63, rne(sub_scale[j] / d))) : 0;
+            mm[j] = dmin > 0.0f ? std::max(0, std::min(63, rne(sub_shift[j] / dmin))) : 0;
+            const float denom = d * (float) sc[j];
+            inv_denom[j] = denom > 0.0f ? 1.0f / denom : 0.0f;
+            add_min[j] = dmin * (float) mm[j];
+        }
+        uint8_t* out = dst + (size_t) (base / 256) * 144;
+        out[0] = (uint8_t) (d_bits & 0xFF);
+        out[1] = (uint8_t) (d_bits >> 8);
+        out[2] = (uint8_t) (dm_bits & 0xFF);
+        out[3] = (uint8_t) (dm_bits >> 8);
+        uint8_t S[12] = {0};
+        for (int j = 0; j < 8; ++j) {
+            if (j < 4) {
+                S[j] = (uint8_t) sc[j];
+                S[j + 4] = (uint8_t) mm[j];
+            } else {
+                S[j + 4] = (uint8_t) ((sc[j] & 0x0F) | ((mm[j] & 0x0F) << 4));
+                S[j - 4] = (uint8_t) (S[j - 4] | ((sc[j] >> 4) << 6));
+                S[j] = (uint8_t) (S[j] | ((mm[j] >> 4) << 6));
+            }
+        }
+        std::memcpy(out + 4, S, 12);
+        for (int c = 0; c < 4; ++c) {
+            for (int j = 0; j < 32; ++j) {
+                auto qv = [&](int sub) {
+                    if (inv_denom[sub] <= 0.0f) return 0;
+                    const int q = rne((tmp[sub * 32 + j] + add_min[sub]) * inv_denom[sub]);
+                    return std::max(0, std::min(15, q));
+                };
+                out[16 + c * 32 + j] = (uint8_t) (qv(2 * c) | (qv(2 * c + 1) << 4));
+            }
+        }
+    }
+}
+
+#if defined(_M_X64) || defined(__x86_64__)
+#include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+bool cpu_has_avx2() {
+    static const bool ok = [] {
+#if defined(_MSC_VER)
+        int regs[4] = {0, 0, 0, 0};
+        __cpuidex(regs, 7, 0);
+        if (!(regs[1] & (1 << 5))) return false;   // AVX2
+        return (_xgetbv(0) & 0x6) == 0x6;
+#else
+        int regs[4] = {0, 0, 0, 0};
+        __cpuid_count(7, 0, regs[0], regs[1], regs[2], regs[3]);
+        if (!(regs[1] & (1 << 5))) return false;   // AVX2
+        unsigned lo, hi;
+        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+        return (lo & 0x6) == 0x6;
+#endif
+    }();
+    return ok;
+}
+#endif
+
+}  // namespace
+
+void nvfp4_to_q4k(const uint8_t* src, int64_t n_values, float scale, uint8_t* dst) {
+#if defined(_M_X64) || defined(__x86_64__)
+    if (cpu_has_avx2()) {
+        ::strata::kernels::cpu::nvfp4_to_q4k_slice_avx2(src, n_values, scale, dst);
+        return;
+    }
+#endif
+    nvfp4_to_q4k_scalar(src, n_values, scale, dst);
 }
 
 // ---------------------------------------------------------------- ParallelReader
@@ -177,6 +373,11 @@ ReadJob ExpertPool::job(Group& g, const ExpertMatrix& m, int e, int w, int s) co
     j.fd = m.fd;
     j.offset = m.offset + (uint64_t) e * m.expert_bytes;
     j.bytes = g.ebytes[w];
+    if (m.src_type == 40) {   // NVFP4 in the file, Q4_K in the pool: convert on the way in
+        j.conv = true;
+        j.conv_scale = m.scales ? m.scales[e] : 1.0f;
+        j.conv_values = m.ne0 * m.ne1;
+    }
     if (host_ptr_) {
         j.dst = (char*) g.t[w]->data + (size_t) s * g.ebytes[w];
     } else {
@@ -187,7 +388,49 @@ ReadJob ExpertPool::job(Group& g, const ExpertMatrix& m, int e, int w, int s) co
 }
 
 bool ExpertPool::stream(std::vector<ReadJob>& jobs, std::string& err) {
-    if (host_ptr_) return reader_->read(jobs, err);   // a host pool: the bytes land in the tensors themselves
+    if (host_ptr_) {   // a host pool: the bytes land in the tensors themselves (NVFP4 slices via scratch)
+        std::vector<ReadJob> plain, conv;
+        for (const ReadJob& j : jobs) (j.conv && !j.src ? conv : plain).push_back(j);
+        if (!plain.empty() && !reader_->read(plain, err)) return false;
+        const int workers = std::max(1, std::min(io_threads_, 8));
+        size_t i = 0;
+        while (i < conv.size()) {   // bounded scratch: a chunk of slices at a time, converted in parallel
+            size_t j = i, scratch_bytes = 0;
+            while (j < conv.size() && (j == i || scratch_bytes + conv[j].bytes <= (64ull << 20))) {
+                scratch_bytes += conv[j].bytes;
+                ++j;
+            }
+            std::vector<std::vector<uint8_t>> scratch(j - i);
+            std::vector<ReadJob> reads;
+            for (size_t k = i; k < j; ++k) {
+                scratch[k - i].resize(conv[k].bytes);
+                ReadJob r = conv[k];
+                r.dst = scratch[k - i].data();
+                reads.push_back(r);
+            }
+            if (!reader_->read(reads, err)) return false;
+            std::atomic<size_t> next{i};
+            auto work = [&] {
+                for (;;) {
+                    const size_t k = next.fetch_add(1);
+                    if (k >= j) return;
+                    uint8_t* buf = scratch[k - i].data();
+                    nvfp4_to_q4k(buf, conv[k].conv_values, conv[k].conv_scale, buf);
+                    std::memcpy(conv[k].dst, buf, conv[k].bytes);
+                }
+            };
+            if (workers <= 1 || j - i < 2) {
+                work();
+            } else {
+                std::vector<std::thread> pool;
+                for (int t = 1; t < workers; ++t) pool.emplace_back(work);
+                work();
+                for (auto& t : pool) t.join();
+            }
+            i = j;
+        }
+        return true;
+    }
     auto copy_in = [&](const std::vector<ReadJob>& v) {
         if (dev_backend_) {
             for (const ReadJob& j : v)
@@ -209,6 +452,8 @@ bool ExpertPool::stream(std::vector<ReadJob>& jobs, std::string& err) {
         for (const ReadJob& j : mem)
             if (j.src == nullptr) reads.push_back(j);
         if (!reads.empty() && !reader_->read(reads, err)) return false;
+        for (const ReadJob& j : reads)   // NVFP4 slices land converted in the cache entry (in place: same size)
+            if (j.conv) nvfp4_to_q4k((const uint8_t*) j.dst, j.conv_values, j.conv_scale, (uint8_t*) j.dst);
         copy_in(mem);
     }
     for (size_t i = 0; i < staged.size();) {
@@ -221,6 +466,8 @@ bool ExpertPool::stream(std::vector<ReadJob>& jobs, std::string& err) {
             batch.push_back(j);
         }
         if (!reader_->read(batch, err)) return false;
+        for (const ReadJob& j : batch)   // NVFP4 slices convert in the staging section, before the copy
+            if (j.conv) nvfp4_to_q4k((const uint8_t*) j.dst, j.conv_values, j.conv_scale, (uint8_t*) j.dst);
         copy_in(batch);
     }
     return true;
@@ -296,6 +543,7 @@ bool ExpertPool::init(const std::vector<std::vector<ExpertMatrix>>& layers, int 
                       int io_threads, std::string& err) {
     cap = std::max(cap, budget);
     n_expert_ = n_expert;
+    io_threads_ = std::max(1, io_threads);
     dev_ = dev;
     host_ptr_ = true;
     if (dev) {
@@ -610,6 +858,7 @@ bool ExpertPool::ensure(int layer, const int32_t* experts, size_t n, int32_t* sl
                 for (int w = 0; w < 3; ++w) {
                     ReadJob j = job(G, L.m[w], e, w, s);
                     j.src = G.ram + (size_t) cached * G.ram_block + G.ram_off[w];
+                    j.conv = false;   // the cache entry already holds the converted bytes
                     jobs.push_back(j);
                 }
             } else {

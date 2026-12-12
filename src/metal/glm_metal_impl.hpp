@@ -25,6 +25,8 @@ struct TensorLoc {
     int64_t rows0 = 0, rows1 = -1;   // row slice [rows0, rows1) of meta's rows (a fused tensor's part:
                                      // llama.cpp-layout qwen4exp fuses qkv+gate etc. - the split views are
                                      // these rows; -1 = the whole tensor)
+    bool conv = false;        // an NVFP4 tensor: load it converted to Q4_K, this .scale sidecar folded in
+    float scale = 1.0f;
 };
 
 size_t free_memory();   // glm_metal_load.cpp: what this Mac could give the process now
@@ -131,6 +133,8 @@ struct GlmMetal::Impl {
 
     std::vector<uint8_t> arena;         // the graphs' ggml context (metadata only), kept between forwards
     ExpertPool pool;
+    std::vector<std::vector<float>> exp_scales;   // per (layer*2+role) NVFP4 expert .scale values (owned here;
+                                                  // ExpertMatrix::scales points into these)
     // DFlash2: the drafter, the trunk features it reads (the streams' mean entering its target layers, every row of
     // the last slice: [n_embd * targets, n_ubatch]) and which layer fills which slot (-1: none)
     std::unique_ptr<DFlash> df;

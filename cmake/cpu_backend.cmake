@@ -66,6 +66,17 @@ file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/VERSION _mntq_version LIMIT_COUNT 1)
 add_library(mntq_cpu STATIC src/metal/glm_metal.cpp src/metal/glm_metal_load.cpp src/metal/expert_pool.cpp
                             src/metal/glm_metal_dflash.cpp src/metal/spec.cpp src/metal/suffix_drafter.cpp
                             src/metal/sampler.cpp)
+# NVFP4 -> Q4_K conversion for ModelOpt GGUFs (expert_pool.cpp dispatches to it where AVX2 exists;
+# the scalar path in expert_pool.cpp covers every other CPU)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+  target_sources(mntq_cpu PRIVATE src/kernels/cpu/nvfp4_avx2.cpp)
+  target_include_directories(mntq_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  if(MSVC)
+    set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  else()
+    set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  endif()
+endif()
 target_include_directories(mntq_cpu PUBLIC src/metal)
 target_compile_definitions(mntq_cpu PUBLIC MNTQ_VERSION="${_mntq_version}" MNTQ_CPU_ONLY=1 MNTQ_EXE_NAME="mntq-cpu")
 target_link_libraries(mntq_cpu PUBLIC ggml ggml-base ggml-cpu)

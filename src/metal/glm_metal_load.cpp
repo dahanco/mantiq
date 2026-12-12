@@ -228,6 +228,12 @@ bool GlmMetal::Impl::read_geometry(std::string& err) {
                       "qwen4_split_gguf.py --with-ple";
                 return false;
             }
+        } else if (g.ple_layer >= 0) {
+            // No PLE table in the file (REAP-pruned quants drop it): run without PLE instead of refusing
+            // the model. llama.cpp loads these with a lazy zero-filled table; not adding the layer's PLE
+            // embedding is the same trade, and it is said out loud here.
+            std::fprintf(stderr, MNTQ_EXE_NAME ": no per_layer_token_embd table: qwen4exp runs without PLE\n");
+            g.ple_layer = -1;
         }
         if (g.n_embd <= 0 || g.n_layers <= 0 || g.n_head <= 0 || g.n_head_kv <= 0 || g.n_embd_head <= 0 ||
             g.hc != 4 || g.hc_lr <= 0 || g.n_expert <= 0 || g.n_expert_used <= 0 ||
@@ -560,12 +566,22 @@ bool Weights::load(const std::vector<std::pair<std::string, TensorLoc>>& tensors
         }
         ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         bufs.push_back(buf);
+        const size_t begin = i;
         size_t at = 0;
         std::vector<ReadJob> jobs;
         for (; i < j; ++i) {
             const auto& [name, l] = tensors[i];
             ggml_tensor* t = ggml_dup_tensor(ctx, l.meta);
             ggml_set_name(t, name.c_str());
+            if (l.conv) {
+                // NVFP4 converts to Q4_K below (same bytes per value): the type change needs the block
+                // strides recomputed for Q4_K, or mul_mat sees NVFP4 strides on a Q4_K tensor and asserts
+                t->type = GGML_TYPE_Q4_K;
+                t->nb[0] = ggml_type_size(t->type);
+                t->nb[1] = t->nb[0] * (t->ne[0] / ggml_blck_size(t->type));
+                t->nb[2] = t->nb[1] * t->ne[1];
+                t->nb[3] = t->nb[2] * t->ne[2];
+            }
             uint64_t rowoff = l.offset;
             if (l.rows1 > l.rows0) {   // a row slice of a fused tensor (see TensorLoc): narrow the copy
                 const uint64_t rb = ggml_nbytes(l.meta) / (uint64_t) l.meta->ne[1];
@@ -583,12 +599,25 @@ bool Weights::load(const std::vector<std::pair<std::string, TensorLoc>>& tensors
                 if (stage.size() < n) stage.resize(n);
                 std::vector<ReadJob> one{{l.fd, rowoff, stage.data(), n}};
                 if (!reader.read(one, err)) return false;
+                if (l.conv) nvfp4_to_q4k(stage.data(), t->ne[0] * t->ne[1], l.scale, stage.data());
                 ggml_backend_tensor_set(t, stage.data(), 0, n);
             }
             by_name[name] = t;
             at += align_up(ggml_nbytes(t), kAlign);
         }
         if (!jobs.empty() && !reader.read(jobs, err)) return false;
+        {   // NVFP4 tensors arrived raw: convert them to Q4_K in place, sidecar scale folded in
+            size_t at2 = 0;
+            for (size_t k = begin; k < j; ++k) {
+                const auto& [name, l] = tensors[k];
+                ggml_tensor* t = by_name[name];
+                if (l.conv) {
+                    uint8_t* p = (uint8_t*) t->data;
+                    nvfp4_to_q4k(p, t->ne[0] * t->ne[1], l.scale, p);
+                }
+                at2 += align_up(ggml_nbytes(t), kAlign);
+            }
+        }
         bytes += chunk;
     }
     return true;
@@ -612,11 +641,31 @@ bool GlmMetal::Impl::load_weights(std::string& err) {
             name.find("_exps.") != std::string::npos) continue;
         if (name.rfind("blk.", 0) == 0 && std::strtol(name.c_str() + 4, nullptr, 10) >= g.n_layers + (g.mtp ? 1 : 0))
             continue;
+        TensorLoc ll = l;
+        if (ll.meta != nullptr && ll.meta->type == GGML_TYPE_NVFP4) {
+            // ModelOpt NVFP4 dense tensors carry a .scale sidecar ggml does not know: without folding it
+            // in, the tensor is off by that multiplier (0.125x-4x) and the output is garbage. Convert to
+            // Q4_K at load (Weights::load), which needs the sidecar value - refuse the model without it.
+            const std::string sname = name.ends_with(".weight")
+                                          ? name.substr(0, name.size() - 7) + ".scale"
+                                          : name + ".scale";
+            const auto sit = loc.find(sname);
+            if (sit == loc.end() || !sit->second.meta) {
+                err = name + ": NVFP4 tensor without its .scale sidecar (its scale cannot be folded in)";
+                return false;
+            }
+            if (plat::file_pread(sit->second.fd, &ll.scale, sizeof ll.scale, sit->second.offset) !=
+                (int64_t) sizeof ll.scale) {
+                err = name + ": cannot read its .scale sidecar";
+                return false;
+            }
+            ll.conv = true;
+        }
         bool expanded = false;
         if (g.arch == GlmGeometry::Arch::Qwen4 && l.meta != nullptr) {
             const int64_t R = l.meta->ne[1];
             auto push_slice = [&](const std::string& pname, int64_t r0, int64_t r1) {
-                TensorLoc s = l;
+                TensorLoc s = ll;
                 s.rows0 = r0;
                 s.rows1 = r1;
                 dense.push_back({pname, s});
@@ -649,7 +698,7 @@ bool GlmMetal::Impl::load_weights(std::string& err) {
                 expanded = true;
             }
         }
-        if (!expanded) dense.push_back({name, l});
+        if (!expanded) dense.push_back({name, ll});
     }
     std::sort(dense.begin(), dense.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
     if (!wts.load(dense, gpu_dev, o.io_threads, err)) return false;
@@ -801,8 +850,10 @@ bool GlmMetal::Impl::load_weights(std::string& err) {
 bool GlmMetal::Impl::init_experts(std::string& err) {
     const int held = g.n_layers + (g.mtp ? 1 : 0);
     std::vector<std::vector<ExpertMatrix>> layers((size_t) held);
+    exp_scales.assign((size_t) held * 2, {});
     size_t total = 0;
     for (int l = g.n_dense_lead; l < held; ++l) {
+        int w = 0;
         for (const char* role : {"gate", "up", "down"}) {
             const std::string name = "blk." + std::to_string(l) + ".ffn_" + role + "_exps.weight";
             const auto it = loc.find(name);
@@ -815,11 +866,50 @@ bool GlmMetal::Impl::init_experts(std::string& err) {
                 err = name + " does not hold " + std::to_string(g.n_expert) + " experts";
                 return false;
             }
-            layers[(size_t) l].push_back({it->second.fd, it->second.offset, (size_t) t->nb[2], (int) t->type,
-                                          t->ne[0], t->ne[1]});
+            ExpertMatrix m;
+            m.fd = it->second.fd;
+            m.offset = it->second.offset;
+            m.expert_bytes = (size_t) t->nb[2];
+            m.type = (int) t->type;
+            m.src_type = (int) t->type;
+            m.ne0 = t->ne[0];
+            m.ne1 = t->ne[1];
+            if (w < 2 && t->type == GGML_TYPE_NVFP4) {
+                // NVFP4 experts convert to Q4_K in the pool, each expert's .scale sidecar value folded in
+                // (the CUDA staging conversion in expert_source.cpp, here at stream time).
+                m.type = GGML_TYPE_Q4_K;
+                const std::string sname =
+                    name.substr(0, name.size() - 7) + ".scale";   // blk.<l>.ffn_<role>_exps.scale
+                const auto sit = loc.find(sname);
+                if (sit == loc.end() || !sit->second.meta) {
+                    err = name + ": NVFP4 experts without their .scale sidecar (cannot fold their scales)";
+                    return false;
+                }
+                const int64_t n_scales = ggml_nelements(sit->second.meta);
+                std::vector<float> vals((size_t) std::max<int64_t>(n_scales, 1));
+                if (plat::file_pread(sit->second.fd, vals.data(), vals.size() * sizeof(float),
+                                     sit->second.offset) != (int64_t) (vals.size() * sizeof(float))) {
+                    err = name + ": cannot read its .scale sidecar";
+                    return false;
+                }
+                if (n_scales == 1) vals.assign((size_t) g.n_expert, vals[0]);
+                if ((int64_t) vals.size() != g.n_expert) {
+                    err = name + ": .scale sidecar has " + std::to_string(vals.size()) + " values, expected 1 or " +
+                          std::to_string(g.n_expert);
+                    return false;
+                }
+                exp_scales[(size_t) l * 2 + (size_t) w] = std::move(vals);
+            }
+            layers[(size_t) l].push_back(m);
             total += ggml_nbytes(t);
+            ++w;
         }
     }
+    for (int l = g.n_dense_lead; l < held; ++l)   // the scale pointers, taken once the storage is final
+        for (int w = 0; w < 2 && w < (int) layers[(size_t) l].size(); ++w)
+            if (layers[(size_t) l][(size_t) w].src_type == GGML_TYPE_NVFP4)
+                layers[(size_t) l][(size_t) w].scales =
+                    exp_scales[(size_t) l * 2 + (size_t) w].data();
     size_t budget = o.expert_budget, cap = budget;
     if (budget == 0) {
         // Where the pool lives decides what it must leave free.  In unified memory (Apple silicon, an integrated GPU)
