@@ -15,14 +15,14 @@ for %%D in (build-cuda build-cpu-portable) do (
 
 echo === [1/4] CUDA configure (VERSION 1.8.2, portable /MT) ===
 "%CMAKE%" -S "%SRC%" -B "%SRC%\build-cuda" -G "Visual Studio 17 2022" -A x64 ^
-  -DCMAKE_CUDA_ARCHITECTURES=75;80;86;89 ^
+  -DCMAKE_CUDA_ARCHITECTURES=75-real;86-real;90-real;100-virtual ^
   -DCMAKE_CUDA_COMPILER="C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4\bin\nvcc.exe" ^
   -DCUDAToolkit_ROOT="C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4" ^
   -DSTRATA_ENABLE_CUDA=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_GGML_DIR="%LLAMA%"
 if errorlevel 1 ( echo CUDA configure failed & exit /b 1 )
 
 echo === [2/4] CUDA build (target mntq, Release) ===
-"%CMAKE%" --build "%SRC%\build-cuda" --target mntq --config Release -j 6
+"%CMAKE%" --build "%SRC%\build-cuda" --target mntq --config Release --parallel 6
 if errorlevel 1 ( echo CUDA build failed & exit /b 1 )
 
 echo === [3/4] CPU portable configure ===
@@ -31,7 +31,7 @@ echo === [3/4] CPU portable configure ===
 if errorlevel 1 ( echo CPU configure failed & exit /b 1 )
 
 echo === [4/4] CPU portable build (target mntq-cpu, Release) ===
-"%CMAKE%" --build "%SRC%\build-cpu-portable" --target mntq-cpu --config Release -j 16
+"%CMAKE%" --build "%SRC%\build-cpu-portable" --target mntq-cpu --config Release --parallel 16
 if errorlevel 1 ( echo CPU build failed & exit /b 1 )
 
 echo === DONE ===

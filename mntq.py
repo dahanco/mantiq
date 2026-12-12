@@ -2486,7 +2486,7 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=",".join(str(i) for i in gpu_ids))
     # nvcc takes 2-4 GB per job on the big kernels: half the threads, and no more jobs than RAM / 4 GB
     jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
-    build = [cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)]
+    build = [cmake, "--build", str(BUILD), "--target", target, "--parallel", str(jobs)]
     say("  Compiling the engine for " + ", ".join(f"sm_{x}" for x in archs) +
         " (10-30 minutes the first time, a few minutes after an update) ...")
     stopped = cmake_steps(conf, build, env, "build-mntq.bat", nvcc=nvcc)
@@ -2683,7 +2683,7 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
     jobs = max(1, min(4, (os.cpu_count() or 4) // 2))
     say("  Compiling Mantiq for AMD " + ", ".join(pc["archs"]) + " ...")
     vcvars = S.find_vcvars(cuda=False) if WIN else None
-    if cmake_steps(conf, [cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)], env,
+    if cmake_steps(conf, [cmake, "--build", str(BUILD), "--target", target, "--parallel", str(jobs)], env,
                    "build-mntq-hip.bat", vcvars=vcvars):
         if soft:
             warn("HIP rebuild failed; starting the previous engine")
@@ -2717,7 +2717,7 @@ def compile_engine_metal(llama: Path, src: str, soft=False) -> dict | None:
     conf += ["-S", str(ROOT), "-B", str(BUILD), "-DMNTQ_ENABLE_METAL=ON",
              f"-DMNTQ_GGML_DIR={llama}", "-DCMAKE_BUILD_TYPE=Release"]
     say("  Compiling Mantiq for Apple Silicon (Metal) ... (a few minutes first time)")
-    if cmake_steps(conf, [cmake, "--build", str(BUILD), "--target", "mntq-metal", "-j", str(os.cpu_count() or 4)],
+    if cmake_steps(conf, [cmake, "--build", str(BUILD), "--target", "mntq-metal", "--parallel", str(os.cpu_count() or 4)],
                    dict(os.environ), ""):
         if soft:
             warn("the Metal engine's rebuild failed; starting the previous engine")
@@ -2746,7 +2746,7 @@ def compile_engine_cpu(llama: Path, src: str, soft=False) -> dict | None:
              f"-DMNTQ_GGML_DIR={llama}", "-DCMAKE_BUILD_TYPE=Release"]
     say("  Compiling Mantiq for this PC's CPU (ggml's CPU backend: AVX2/NEON, no GPU) ... (a few minutes first time)")
     vcvars = S.find_vcvars(cuda=False) if WIN else None
-    if cmake_steps(conf, [cmake, "--build", str(BUILD), "--target", "mntq-cpu", "-j", str(os.cpu_count() or 4)],
+    if cmake_steps(conf, [cmake, "--build", str(BUILD), "--target", "mntq-cpu", "--parallel", str(os.cpu_count() or 4)],
                    dict(os.environ), "build-mntq-cpu.bat", vcvars=vcvars):
         if soft:
             warn("the CPU engine's rebuild failed; starting the previous engine")
@@ -2779,7 +2779,7 @@ def compile_engine_vulkan(llama: Path, src: str, soft=False) -> dict | None:
         env["VULKAN_SDK"] = str(sdk)
     say("  Compiling Mantiq for this PC's GPU (ggml's Vulkan backend: no CUDA, no HIP) ... (a few minutes first time)")
     vcvars = S.find_vcvars(cuda=False) if WIN else None
-    if cmake_steps(conf, [cmake, "--build", str(BUILD), "--target", "mntq-vulkan", "-j", str(os.cpu_count() or 4)],
+    if cmake_steps(conf, [cmake, "--build", str(BUILD), "--target", "mntq-vulkan", "--parallel", str(os.cpu_count() or 4)],
                    env, "build-mntq-vulkan.bat", vcvars=vcvars):
         if soft:
             warn("the Vulkan engine's rebuild failed; starting the previous engine")
@@ -3860,7 +3860,7 @@ def compile_vision(pc, meta, llama: Path, src: str) -> bool:
     say("  Compiling the vision encoder (llama.cpp's image library with ggml's " +
         ("Metal backend: a minute or two" if metal else ("HIP" if hip else "CUDA") + " kernels: 10-20 minutes") +
         ", once) ...")
-    if cmake_steps(conf, [cmake, "--build", str(VBUILD), "--target", "mntq-vision", "-j", str(jobs)],
+    if cmake_steps(conf, [cmake, "--build", str(VBUILD), "--target", "mntq-vision", "--parallel", str(jobs)],
                    dict(os.environ) if metal else env, "" if metal else "build-mntq-vision.bat", vcvars=vcvars,
                    nvcc=None if metal or hip else meta.get("nvcc") or pc["nvcc"]):
         return False

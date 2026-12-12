@@ -22,11 +22,30 @@ foreach(_v IN LISTS _mntq_cache)
   endif()
 endforeach()
 add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}")
-# issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
-# be read back to the exact source line
-if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
-  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zi>)
-  add_link_options(/DEBUG /OPT:REF /OPT:ICF)
+# Release strips dead code and debug symbols: /Gw + /Gy put each function and data item in its own section so
+# /OPT:REF drops unreferenced template instantiations at link, and /DEBUG:NONE emits no PDB - the exe is the
+# shipped artifact and carries no debug symbols. Host flags for .cu go through -Xcompiler (see strata_warnings).
+if(MSVC)
+  add_compile_options(
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/Gw>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/Gy>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:-Xcompiler=/Gw>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:-Xcompiler=/Gy>)
+  add_link_options(
+    $<$<CONFIG:Release>:/OPT:REF>
+    $<$<CONFIG:Release>:/OPT:ICF>
+    $<$<CONFIG:Release>:/DEBUG:NONE>)
+elseif(NOT APPLE AND CMAKE_BUILD_TYPE STREQUAL "Release")
+  # GCC/Clang: the same for host code, plus --gc-sections and -s at the final link (sections in static
+  # libraries only take effect there, where the executables are). Single-config only: comma-bearing -Wl,
+  # flags cannot live inside a $<CONFIG:...> genex, and Release setups here are single-config (mntq.py
+  # always configures -DCMAKE_BUILD_TYPE=Release).
+  add_compile_options(
+    $<$<COMPILE_LANGUAGE:CXX>:-ffunction-sections>
+    $<$<COMPILE_LANGUAGE:CXX>:-fdata-sections>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffunction-sections>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fdata-sections>)
+  add_link_options(-Wl,--gc-sections -Wl,-s)
 endif()
 
 # The prebuilt release (setup.py downloads it, so users need no compiler): ggml's CPU backend for any AVX2 CPU
@@ -57,6 +76,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(STRATA_ENABLE_CUDA "Build the CUDA targets (Phase 2+)" OFF)
+option(STRATA_CUDA_NATIVE "Build CUDA only for this machine's GPUs (CMAKE_CUDA_ARCHITECTURES=native)" OFF)
 option(STRATA_ENABLE_HIP "Build the HIP targets for gfx1100 wave32 hardware" OFF)
 option(STRATA_PREFILL_MMQ "Build the GGML MMQ prompt path for HIP (a HIP build needs it)" OFF)
 if(STRATA_PREFILL_MMQ AND NOT STRATA_ENABLE_HIP)
@@ -104,13 +124,23 @@ if(MNTQ_ENABLE_VULKAN)   # (the CUDA / AMD options do not apply to this build)
 endif()
 
 if(STRATA_ENABLE_CUDA)
+  # Decide the architectures before enable_language(CUDA): CMake 4 defines a fallback
+  # CMAKE_CUDA_ARCHITECTURES (75) there, after which the variable is always defined - ggml-cuda
+  # checks before its enable_language for the same reason. An explicit -DCMAKE_CUDA_ARCHITECTURES
+  # wins over the default; STRATA_CUDA_NATIVE wins over both.
+  if(STRATA_CUDA_NATIVE)
+    set(CMAKE_CUDA_ARCHITECTURES "native" CACHE STRING "CUDA architectures" FORCE)
+  elseif(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    # Portable default: SASS for Turing (75), Ampere/Ada (86 - Ada runs 86 SASS forward-compatibly within
+    # major 8, as ggml-cuda's own default does) and Hopper (90), plus one PTX (100-virtual) that JITs on
+    # Blackwell (120/121) and future archs. mntq.py passes the detected GPUs' archs explicitly, so local
+    # builds are unaffected. Local builds instead: -DSTRATA_CUDA_NATIVE=ON or an explicit arch list.
+    set(CMAKE_CUDA_ARCHITECTURES "75-real;86-real;90-real;100-virtual" CACHE STRING "CUDA architectures" FORCE)
+  endif()
   enable_language(CUDA)
   # `enable_language(CUDA)` gives the .cu compile rules but NOT the imported targets, so `CUDA::cudart` has to
   # be brought in explicitly for the host-side tests that call cudaMalloc themselves.
   find_package(CUDAToolkit REQUIRED)
-  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "CUDA architectures" FORCE)
-  endif()
   # "native" builds for every GPU in the PC that CUDA_VISIBLE_DEVICES leaves visible - at configure time and again at
   # build time (nvcc -arch=native), so a display card beside the GPUs (a Quadro P400 or a GTX 1060 next to V100s, sm_61)
   # was compiled for too and could stop the build (#56). It becomes the list of those cards' own architectures here:
@@ -166,6 +196,9 @@ if(STRATA_ENABLE_CUDA)
     endif()
   endforeach()
   message(STATUS "Mantiq: CUDA enabled, arch ${CMAKE_CUDA_ARCHITECTURES}")
+  # Compress the embedded device binaries (fatbin): device code dominates the exe (about 88 MB per SASS
+  # arch in mntq.exe, as measured). --threads 0: nvcc parallelises its own phases across all cores.
+  string(APPEND CMAKE_CUDA_FLAGS " -Xfatbin=-compress-all --threads 0")
   # Pascal (sm_6x - a "native" build on a Tesla P40, as mntq.py's arch_setting() asks for below sm_75): GP102 / GP104
   # cache global loads in L2 only unless the code is compiled to cache them in L1 as well, and the decode's GEMVs - many
   # small loads of weights, scales and the q8_1 activations every warp of a block reads - starve there (Mantiq-L's Q6_K

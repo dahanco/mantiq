@@ -17,9 +17,30 @@ endforeach()
 
 set(LLAMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/llama.cpp" CACHE PATH "llama.cpp checkout")
 option(STRATA_VISION_CUDA "run the vision encoder on the GPU (builds ggml-cuda)" OFF)
+option(STRATA_CUDA_NATIVE "Build CUDA only for this machine's GPUs (CMAKE_CUDA_ARCHITECTURES=native)" OFF)
 option(STRATA_PORTABLE "build for other PCs: AVX2 baseline, static MSVC runtime" OFF)
 if(STRATA_PORTABLE AND MSVC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif()
+
+# Release strips dead code and debug symbols, as in the engine's top-level CMakeLists.txt.
+if(MSVC)
+  add_compile_options(
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/Gw>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/Gy>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:-Xcompiler=/Gw>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:-Xcompiler=/Gy>)
+  add_link_options(
+    $<$<CONFIG:Release>:/OPT:REF>
+    $<$<CONFIG:Release>:/OPT:ICF>
+    $<$<CONFIG:Release>:/DEBUG:NONE>)
+elseif(NOT APPLE AND CMAKE_BUILD_TYPE STREQUAL "Release")
+  add_compile_options(
+    $<$<COMPILE_LANGUAGE:CXX>:-ffunction-sections>
+    $<$<COMPILE_LANGUAGE:CXX>:-fdata-sections>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffunction-sections>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fdata-sections>)
+  add_link_options(-Wl,--gc-sections -Wl,-s)
 endif()
 
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
@@ -58,6 +79,17 @@ if(STRATA_VISION_HIP)
     message(FATAL_ERROR "STRATA_VISION_CUDA and STRATA_VISION_HIP are mutually exclusive")
   endif()
   set(AMDGPU_TARGETS "${STRATA_VISION_HIP_TARGETS}" CACHE STRING "" FORCE)
+endif()
+
+if(STRATA_VISION_CUDA AND NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+  # The engine's portable default (../../CMakeLists.txt). Without it ggml-cuda falls back to its own long
+  # list (75/80-virtual, 86/89-real, 90-virtual, 120a/121a-real); mntq.py passes the detected GPUs' archs
+  # explicitly, which win over this.
+  if(STRATA_CUDA_NATIVE)
+    set(CMAKE_CUDA_ARCHITECTURES "native" CACHE STRING "CUDA architectures" FORCE)
+  else()
+    set(CMAKE_CUDA_ARCHITECTURES "75-real;86-real;90-real;100-virtual" CACHE STRING "CUDA architectures" FORCE)
+  endif()
 endif()
 
 add_subdirectory(${LLAMA_DIR} llama EXCLUDE_FROM_ALL)
