@@ -21,7 +21,12 @@ foreach(_v IN LISTS _mntq_cache)
     set(STRATA_${CMAKE_MATCH_1} "${${_v}}")
   endif()
 endforeach()
-add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}")
+# STRATA_VERSION lives in a generated header included by the few TUs that report it
+# (src/program/generate.cpp, src/core/glm_fast_path.cu, src/ds4/ds4_model.cu), not in a global
+# compile definition: a VERSION bump then recompiles those TUs and relinks, instead of every TU
+# in every engine (the 1.9.7 bump rebuilt all three portable engines from scratch, ~90 minutes).
+configure_file(${CMAKE_SOURCE_DIR}/cmake/version.hpp.in ${CMAKE_BINARY_DIR}/generated/strata/core/version.hpp @ONLY)
+include_directories(${CMAKE_BINARY_DIR}/generated)
 # Release strips dead code and debug symbols: /Gw + /Gy put each function and data item in its own section so
 # /OPT:REF drops unreferenced template instantiations at link, and /DEBUG:NONE emits no PDB - the exe is the
 # shipped artifact and carries no debug symbols. Host flags for .cu go through -Xcompiler (see strata_warnings).

@@ -1,0 +1,5 @@
+#pragma once
+// Generated from the VERSION file at configure time (cmake/version.hpp.in).
+// Only the TUs that report the engine version include this header, so a
+// release bump recompiles those and relinks - not the whole tree.
+#define STRATA_VERSION "@PROJECT_VERSION@"
