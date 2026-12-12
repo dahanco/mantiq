@@ -643,6 +643,53 @@ std::vector<std::string> model_shards(const std::string& first) {
     return out.empty() ? std::vector<std::string>{first} : out;
 }
 
+/// A sibling GGUF carrying a PLE table whose layout arrays match the model's metadata, or "".
+/// REAP-pruned quants ship without per_layer_token_embd.weight (llama.cpp refuses them too); the
+/// table is architecture furniture, identical across qwen4exp files, so borrowing a validated
+/// sibling's keeps PLE on instead of failing the load (mirrors the ggml lane's borrow_ple_table).
+std::string find_ple_donor(const std::string& ple_gguf, const std::string& model_meta_file) {
+    try {
+        strata::GgufFile model(model_meta_file);
+        strata::MetaValue off, siz;
+        if (!model.get_full("qwen4exp.ple.head_offsets", off) ||
+            !model.get_full("qwen4exp.ple.head_vocab_sizes", siz) ||
+            off.type != strata::MetaType::ARRAY || siz.type != strata::MetaType::ARRAY ||
+            off.items.empty() || off.items.size() != siz.items.size()) return "";
+        std::vector<std::string> skip;
+        for (const auto& s : model_shards(model_meta_file))
+            skip.push_back(std::filesystem::path(s).filename().string());
+        skip.push_back(std::filesystem::path(ple_gguf).filename().string());
+        std::vector<std::filesystem::path> cands;
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(
+                 std::filesystem::path(ple_gguf).parent_path(), ec)) {
+            const auto p = e.path();
+            if (p.extension() != ".gguf") continue;
+            if (std::find(skip.begin(), skip.end(), p.filename().string()) != skip.end()) continue;
+            cands.push_back(p);
+        }
+        std::sort(cands.begin(), cands.end());
+        for (const auto& cand : cands) {
+            try {
+                strata::GgufFile donor(cand.string());
+                if (!donor.find("per_layer_token_embd.weight")) continue;
+                strata::MetaValue doff, dsiz;
+                if (!donor.get_full("qwen4exp.ple.head_offsets", doff) ||
+                    !donor.get_full("qwen4exp.ple.head_vocab_sizes", dsiz) ||
+                    doff.type != strata::MetaType::ARRAY || dsiz.type != strata::MetaType::ARRAY ||
+                    doff.items.size() != off.items.size() || dsiz.items.size() != siz.items.size()) continue;
+                bool same = true;
+                for (size_t i = 0; i < off.items.size(); ++i)
+                    same = same && doff.items[i].u == off.items[i].u && dsiz.items[i].u == siz.items[i].u;
+                if (same) return cand.string();
+            } catch (...) {
+            }
+        }
+    } catch (...) {
+    }
+    return "";
+}
+
 bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) {
     out.clear();
     std::string text(s);
@@ -5615,8 +5662,17 @@ int main(int argc, char** argv) {
         pio.cache_rows = (uint64_t) o.ple_row_cache;
         pio.io_thread = !o.ple_sync_submit;
         if (!ple_table.open(o.ple_gguf, err, pio)) {
-            std::fprintf(stderr, "mntq generate: %s\n", err.c_str());
-            return 1;
+            const std::string orig_err = err;
+            std::string donor;
+            if (err.rfind("per_layer_token_embd.weight is not in", 0) == 0)
+                donor = find_ple_donor(o.ple_gguf, o.native_preset.empty() ? o.ple_gguf : o.native_preset);
+            if (!donor.empty() && ple_table.open(donor, err, pio)) {
+                std::fprintf(stderr, "mntq generate: PLE table borrowed from %s (the model file has none)\n",
+                             donor.c_str());
+            } else {
+                std::fprintf(stderr, "mntq generate: %s\n", donor.empty() ? orig_err.c_str() : err.c_str());
+                return 1;
+            }
         }
         const strata::core::WeightRef* wk = wt.find("blk.1.ple_key.weight");
         const strata::core::WeightRef* wv = wt.find("blk.1.ple_value.weight");
