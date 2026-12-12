@@ -141,8 +141,10 @@ def normalize_request(req):
         if include != ["reasoning.encrypted_content"] or not no_reasoning:
             raise ValueError("encrypted reasoning projection is only accepted with reasoning.effort=none; encryption is unavailable "
                              f"(this request's include: {str(include)[:80]})")
-    if req.get("service_tier", "auto") != "auto":
-        raise ValueError("service_tier: only auto is supported")
+    if req.get("service_tier", "auto") not in ("auto", "default", "flex", "priority"):
+        # flex/priority are accepted as queue priorities (serve/sessioncache.tier_priority): on this
+        # one-machine server they order background work, they do not buy capacity that is not there
+        raise ValueError("service_tier: expected auto, default, flex or priority")
     reasoning = req.get("reasoning")
     if reasoning is not None:
         if not isinstance(reasoning, dict) or set(reasoning) - {"effort", "summary"}:
@@ -290,6 +292,8 @@ def new_response(model, req, response_id=None, status="in_progress"):
                 "truncation": "disabled", "usage": None}
     if "prompt_cache_key" in req:
         response["prompt_cache_key"] = req["prompt_cache_key"]
+    if req.get("service_tier") in ("flex", "priority"):
+        response["service_tier"] = req["service_tier"]
     if "top_logprobs" in req:
         response["top_logprobs"] = req["top_logprobs"]
     return response

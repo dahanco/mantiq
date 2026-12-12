@@ -58,6 +58,7 @@
 #include "mm3_sample.hpp"
 #include "mm3_slots.hpp"
 #include "mm3_vision.hpp"
+#include "strata/program/conv_cache.hpp"
 #if defined(_WIN32)
 #include <timeapi.h>
 #pragma comment(lib, "winmm.lib")
@@ -298,6 +299,14 @@ bool parse_gen(const std::string& line, Req& r) {
         else if (k == "spec") r.spec = std::atoi(v.c_str()) != 0;
         else if (k == "dspark_conf" || k == "spec_min_p") r.conf = std::strtof(v.c_str(), nullptr);
         else if (k == "rid") r.rid = std::atoi(v.c_str());
+        else if (k == "keep") {
+            for (size_t at = 0; at < v.size();) {
+                const size_t comma = v.find(',', at);
+                r.keep.push_back(std::strtoull(v.c_str() + at, nullptr, 10));
+                if (comma == std::string::npos) break;
+                at = comma + 1;
+            }
+        } else if (k == "minreuse") r.minreuse = std::atoi(v.c_str());
         // (keys this engine does not use are taken and ignored)
     }
     return !r.ids.empty();
@@ -954,6 +963,9 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
             views[(size_t) s].busy = S.busy;
             views[(size_t) s].size = S.state.size();
             views[(size_t) s].used = S.used;
+            // a paused session's slot (its cached tokens start with a keep= seam): spared by pick_slot
+            views[(size_t) s].spared =
+                !S.busy && strata::program::conv_cache::prefix_hash_in(S.state, r.keep.data(), r.keep.size());
             if (S.busy) continue;
             size_t from = 0;
             while (from < S.state.size() && from + 1 < r.ids.size() && S.state[from] == r.ids[from]) ++from;
@@ -969,7 +981,7 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
                     from = (size_t) x.start;
             views[(size_t) s].from = from;
         }
-        const int best = mm3::pick_slot(views);
+        const int best = mm3::pick_slot(views, (std::size_t) std::max(0, r.minreuse));
         const size_t bfrom = best >= 0 ? views[(size_t) best].from : 0;
         if (best < 0) {   // (every sequence busy - the server sends at most n at once: after one ends)
             waiting.push_back(line);

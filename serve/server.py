@@ -53,7 +53,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve import ds4_vision, gpu_map, loop_guard, mm3_vision, model_add, model_api, model_pull, models, savings  # noqa: E402
+from serve import ds4_vision, gpu_map, loop_guard, mm3_vision, model_add, model_api, model_pull, models, savings, sessioncache  # noqa: E402
 
 ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision)   # the engines that run their vision tower themselves
 from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, ChatTemplate, Event, OutputParser,  # noqa: E402
@@ -180,6 +180,9 @@ QUEUE_PING_S = 2.0
 QUEUE_TICK_S = 15.0
 QUEUE_WEDGED_S = 120.0
 QUEUE_WARN_S = 60.0
+# TTFT histogram buckets (seconds) for /metrics/prometheus, mntq:ttft_seconds: fine at the low end,
+# where a mounted checkpoint answers in well under a second, coarse above it.
+TTFT_BUCKETS_S = (0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0)
 
 
 # ------------------------------------------------------------------------------------------------ engines
@@ -242,13 +245,45 @@ class FairLock:
     With an engine that runs several conversations at once (READY ... multi=<n>) it has n places: a request takes
     one (`units=1`), and what needs the engine to itself - an image encode, a context reload, an update - takes them
     all (the default, and `with`).  Places go in arrival order: a waiter for all of them holds back the ones behind
-    it, so it is not starved."""
+    it, so it is not starved.
 
-    def __init__(self, capacity: int = 1):
+    Priority (llm-d's priority bands, one-machine sized): a waiter may carry a priority (a Responses
+    service_tier, stamped server-side as sessioncache.tier_priority - priority work above neutral above
+    flex). With ONE place, the highest effective priority goes next, earliest asked first on a tie, and
+    waiting ages a waiter up one tier per aging_s seconds (MNTQ_PRIORITY_AGING_S, default 60; 0 = strict)
+    so flex work cannot starve behind a stream of priority work. With several places the FIFO above is
+    unchanged: places are usually free, and an all-places waiter must not be leapfrogged by fitting
+    waiters indefinitely (its aging would only help once it fits). Same-priority waiters are always FIFO."""
+
+    def __init__(self, capacity: int = 1, aging_s: float | None = None):
         self._cv = threading.Condition(threading.Lock())
-        self._queue: collections.deque = collections.deque()   # [token, units]
+        self._queue: collections.deque = collections.deque()   # [token, units, asked at, priority]
         self.capacity = max(1, int(capacity))
         self._used = 0
+        self.aging_s = priority_aging_seconds() if aging_s is None else max(0.0, float(aging_s))
+
+    def _effective(self, me, now: float) -> float:
+        base = float(me[3]) if len(me) > 3 and isinstance(me[3], (int, float)) else 0.0
+        if self.aging_s > 0 and len(me) > 2 and isinstance(me[2], float):
+            base += (now - me[2]) / self.aging_s * 10.0   # one tier (10 points) per aging interval
+        return base
+
+    def _pick(self):
+        """The waiter that may take a place now (the lock held): the priority pick with one place, else
+        the FIFO head if it fits; None when nothing fits."""
+        if not self._queue:
+            return None
+        if self.capacity > 1:
+            head = self._queue[0]
+            return head if self._used + min(head[1], self.capacity) <= self.capacity else None
+        now = time.monotonic()
+        best = None
+        for w in self._queue:
+            if self._used + min(w[1], self.capacity) > self.capacity:
+                continue
+            if best is None or (-self._effective(w, now), w[2]) < (-self._effective(best, now), best[2]):
+                best = w
+        return best
 
     def set_capacity(self, n: int):
         with self._cv:
@@ -265,7 +300,7 @@ class FairLock:
     def _units(self, units):
         return self.capacity if units is None else max(1, min(int(units), self.capacity))
 
-    def acquire(self, blocking: bool = True, timeout: float = -1, units: int | None = None) -> bool:
+    def acquire(self, blocking: bool = True, timeout: float = -1, units: int | None = None, priority: int = 0) -> bool:
         k = self._units(units)
         with self._cv:
             if not self._queue and self._used + k <= self.capacity:
@@ -273,30 +308,32 @@ class FairLock:
                 return True
             if not blocking:
                 return False
-        me = self.enqueue(units)
+        me = self.enqueue(units, priority=priority)
         if self.wait_turn(me, timeout):
             return True
         self.leave(me)
         return False
 
-    def enqueue(self, units: int | None = None) -> object:
+    def enqueue(self, units: int | None = None, priority: int = 0) -> object:
         """A place in line (wait_turn waits for it, leave gives it up): a waiter that wakes up now and then (to send
         a heartbeat) keeps its place."""
-        me = [object(), self._units(units), time.monotonic()]    # (token, units, asked at: the queue watchdog's age)
+        prio = int(priority) if isinstance(priority, int) and not isinstance(priority, bool) else 0
+        me = [object(), self._units(units), time.monotonic(), prio]   # (token, units, asked at, priority)
         with self._cv:
             self._queue.append(me)
         return me
 
     def wait_turn(self, me, timeout: float = -1) -> bool:
-        """Wait until `me` is first in line and its places are free, then hold them (True); False after `timeout`,
-        still in line - and False at once when `me` was given up (leave) or is no longer in the line: a wedged FIFO
-        (waiting for a place that never comes free) is what a queue that stops moving was."""
+        """Wait until `me` is the pick (_pick: first in line, or the priority pick with one place) and its
+        places are free, then hold them (True); False after `timeout`, still in line - and False at once
+        when `me` was given up (leave) or is no longer in the line: a wedged FIFO (waiting for a place that
+        never comes free) is what a queue that stops moving was."""
         with self._cv:
             end = None if timeout is None or timeout < 0 else time.monotonic() + timeout
             while True:
                 if me not in self._queue:
                     return False
-                if self._queue[0] is me and self._used + min(me[1], self.capacity) <= self.capacity:
+                if self._pick() is me:
                     self._queue.remove(me)
                     me[1] = min(me[1], self.capacity)
                     self._used += me[1]
@@ -351,6 +388,15 @@ class FairLock:
 
     def __exit__(self, *exc):
         self.release()
+
+
+def priority_aging_seconds() -> float:
+    """MNTQ_PRIORITY_AGING_S: seconds of waiting per +10 priority points in the one-place pick (one
+    service_tier step, see FairLock._effective); 0 = strict priority, no aging. Default 60."""
+    try:
+        return max(0.0, float(os.environ.get("MNTQ_PRIORITY_AGING_S", "") or 60))
+    except ValueError:
+        return 60.0
 
 
 def queue_ping_seconds() -> float:
@@ -1234,7 +1280,8 @@ class StrataEngine:
             # sampler key goes (with only a config's top_p the engine took its sampled path: not deterministic) - but
             # the penalties do: they change the logits greedy picks from (#273: a greedy answer's loops)
             return (" temperature=0" + penalty_keys + think + tune_keys + StrataEngine.projection_key(sampling) +
-                    bias_key + StrataEngine.restore_keys(sampling) + StrataEngine.logprob_key(sampling))
+                    bias_key + StrataEngine.restore_keys(sampling) + StrataEngine.logprob_key(sampling) +
+                    StrataEngine.keep_key(sampling) + StrataEngine.minreuse_key(sampling))
         if isinstance(t, (int, float)) and float(t) > 0.0:
             keys += f" temperature={float(t)!r}"
         tp = sampling.get("top_p")
@@ -1253,7 +1300,8 @@ class StrataEngine:
             keys += f" seed={seed}"
         keys += think + tune_keys
         return (keys + StrataEngine.projection_key(sampling) + bias_key + StrataEngine.restore_keys(sampling) +
-                StrataEngine.logprob_key(sampling))
+                StrataEngine.logprob_key(sampling) + StrataEngine.keep_key(sampling) +
+                StrataEngine.minreuse_key(sampling))
 
     @staticmethod
     def penalty_keys(sampling: dict) -> str:
@@ -1316,6 +1364,27 @@ class StrataEngine:
         started with one (--control-vector-scaled; an engine without one ignores the key).  Absent = on."""
         on = sampling.get("experimental_speed_projection")
         return f" cvec={int(on)}" if isinstance(on, bool) else ""
+
+    @staticmethod
+    def keep_key(sampling: dict) -> str:
+        """`keep=<hash>,...`: the seam checkpoint hashes of paused sessions (sessioncache.keep_hashes,
+        stamped by run() as `_keep`), which the engines' checkpoint eviction spares while they remain
+        valid. "" when none; engines that do not implement it skip the key. The count is capped here
+        as well as in the ledger, so a long list never rides every GEN line."""
+        hs = sampling.get("_keep") if isinstance(sampling, dict) else None
+        if not isinstance(hs, (list, tuple)) or not hs:
+            return ""
+        vals = [str(int(h)) for h in hs[:24]
+                if isinstance(h, int) and not isinstance(h, bool) and 0 <= int(h) <= 0xFFFFFFFFFFFFFFFF]
+        return " keep=" + ",".join(vals) if vals else ""
+
+    @staticmethod
+    def minreuse_key(sampling: dict) -> str:
+        """`minreuse=<n>`: checkpoint mounts shorter than n tokens are not restored (run() stamps the
+        decision from the reuse prediction and queue pressure, sessioncache.min_reuse_tokens).
+        "" when absent/0; engines that do not implement it skip the key."""
+        n = sampling.get("_minreuse") if isinstance(sampling, dict) else None
+        return f" minreuse={int(n)}" if isinstance(n, int) and not isinstance(n, bool) and n > 0 else ""
 
     @staticmethod
     def open_key(sampling: dict) -> str:
@@ -2389,7 +2458,13 @@ class Service:
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
+                       "outcomes": {"completed": 0, "cancelled": 0, "failed": 0},   # how counted requests ended
+                       "outlen": {"short": 0, "long": 0, "unknown": 0},             # the output-length bins seen
+                       "ttft_buckets": [0] * (len(TTFT_BUCKETS_S) + 1), "ttft_sum_s": 0.0, "ttft_count": 0,
                        "peak_decode": None}   # the fastest answer's decode: {tok_s, tokens, time} (PEAK_MIN_TOKENS+)
+        # session identity + prefix-reuse prediction (serve/sessioncache.py): who is talking (agent
+        # session headers / prompt_cache_key) and how much of each prompt a finished one already held
+        self.sessions = sessioncache.ledger_from_env()
         # the loop guard (serve/loop_guard.py; MNTQ_LOOP_GUARD=0 / "loop_guard": false: off) and what it did since
         # the server started: loops seen, and how each was broken (the Monitor's totals, /metrics, Prometheus)
         self.loop_guard = True
@@ -2458,6 +2533,12 @@ class Service:
         self.eos_ids = {sid["eos"]} if isinstance(sid.get("eos"), int) else set(self.stop_ids)
         # the special literals that stay text inside a message (frontend.mark_literals): every one the vocabulary has
         self.literals = literal_tags(getattr(tokenizer, "special_tokens", None))
+
+    def session_identity(self, headers, req: dict | None = None):
+        """(session_id, source) for a request: the agent session headers clients send, else the body's
+        prompt_cache_key (serve/sessioncache.resolve_identity). Stored in the request dict as `_session`
+        and read by run() when the request gets its turn; never sent to the engine."""
+        return sessioncache.resolve_identity(headers, (req or {}).get("prompt_cache_key"))
 
     def check_request(self, req: dict) -> None:
         """A request's sampling fields and logit_bias, checked (a ValueError is the 400) and kept in the form the engine
@@ -3316,6 +3397,7 @@ class Service:
         return {"engine": engine, "live": live, "tiers": tiers, "gpu_map": self._gpu_map(cards),
                 "requests": hist[::-1][:None if all_requests else 12],
                 "requests_kept": len(hist), "totals": totals, "loop_guard": guard, "hardware": hw,
+                "sessions": self.sessions.stats() if getattr(self, "sessions", None) is not None else None,
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now, "reload": reload, "model_file": self.model_file(),
                 "savings": self.savings.summary() if self.savings is not None else None}
@@ -3407,6 +3489,30 @@ class Service:
              "Prompts the loop guard left the model's repeats out of (a conversation that repeats itself)",
              guard["collapsed"]),
         ]
+        # outcomes, output-length bins, sessions and prefix reuse (serve/sessioncache.py): the delivered
+        # reuse and its prediction are counted over the same cohort (requests the engine answered), so
+        # their ratio to prefix_prompt_tokens_total is the cache's keep rate, and predicted > delivered
+        # is what checkpoint eviction lost
+        _oc = t.get("outcomes") or {}
+        _ol = t.get("outlen") or {}
+        _ss = self.sessions.stats() if getattr(self, "sessions", None) is not None else {}
+        rows += [
+            ("mntq:requests_completed_total", "counter", "Counted requests the engine answered", _oc.get("completed", 0)),
+            ("mntq:requests_cancelled_total", "counter", "Counted requests the client left before an answer", _oc.get("cancelled", 0)),
+            ("mntq:requests_failed_total", "counter", "Counted requests that never answered and were not cancelled", _oc.get("failed", 0)),
+            ("mntq:outlen_short_total", "counter", "Requests signalling a short answer (tool call or a cap under 500)", _ol.get("short", 0)),
+            ("mntq:outlen_long_total", "counter", "Requests signalling a long reasoning answer", _ol.get("long", 0)),
+            ("mntq:outlen_unknown_total", "counter", "Requests with no output-length signal", _ol.get("unknown", 0)),
+            ("mntq:prefix_predicted_reused_tokens_total", "counter",
+             "Prompt tokens a finished prompt already held (block index, before the engine ran)", _ss.get("predicted_reused_tokens", 0)),
+            ("mntq:prefix_delivered_reused_tokens_total", "counter",
+             "Prompt tokens the engine's conversation cache held, same cohort", t["reused"]),
+            ("mntq:prefix_prompt_tokens_total", "counter",
+             "Prompt tokens of the requests the prediction was scored on", _ss.get("prompt_tokens", 0)),
+            ("mntq:prefix_blocks_indexed", "gauge", "Finished-prompt prefix blocks in the prediction index", _ss.get("prefix_blocks", 0)),
+            ("mntq:sessions_active", "gauge", "Tracked agent sessions", _ss.get("sessions", 0)),
+            ("mntq:sessions_inflight", "gauge", "Tracked sessions with a request running", _ss.get("in_flight", 0)),
+        ]
         rows += [(f"mntq:engine_{k}", "counter" if k in self.PROM_STAT_COUNTERS else "gauge", h, stat[k])
                  for k, h in self.PROM_STAT.items()
                  if isinstance(stat.get(k), (int, float)) and not isinstance(stat.get(k), bool)]
@@ -3415,8 +3521,20 @@ class Service:
                       "max_bytes", "ttl_s", "records", "running", "queued", "event_bytes", "readers"}
             rows += [(f"mntq:responses_{category}_{key}", "gauge" if key in gauges else "counter",
                       f"Responses {category} {key}", value) for key, value in values.items()]
-        return "".join(f"# HELP {name} {help_}\n# TYPE {name} {kind}\n{name} {value}\n"
-                       for name, kind, help_, value in rows)
+        out = "".join(f"# HELP {name} {help_}\n# TYPE {name} {kind}\n{name} {value}\n"
+                      for name, kind, help_, value in rows)
+        # TTFT as a histogram (buckets stored per-edge, emitted cumulative as Prometheus expects)
+        _bk = t.get("ttft_buckets") or [0] * (len(TTFT_BUCKETS_S) + 1)
+        hist = ["# HELP mntq:ttft_seconds Time from the engine turn to the first token, answered requests\n",
+                "# TYPE mntq:ttft_seconds histogram\n"]
+        _cum = 0
+        for _i, _edge in enumerate(TTFT_BUCKETS_S):
+            _cum += _bk[_i] if _i < len(_bk) else 0
+            hist.append(f'mntq:ttft_seconds_bucket{{le="{_edge:g}"}} {_cum}\n')
+        hist.append(f'mntq:ttft_seconds_bucket{{le="+Inf"}} {t.get("ttft_count", 0)}\n')
+        hist.append(f"mntq:ttft_seconds_sum {t.get('ttft_sum_s', 0.0)}\n")
+        hist.append(f"mntq:ttft_seconds_count {t.get('ttft_count', 0)}\n")
+        return out + "".join(hist)
 
     def v1_status(self) -> dict:
         """GET /v1/status: what this server is and does, for a client that would rather ask than guess (a front-end
@@ -3761,7 +3879,7 @@ class Service:
         return now
 
     @contextlib.contextmanager
-    def _turn(self, hold, cancel=None, units=1):
+    def _turn(self, hold, cancel=None, units=1, priority=0):
         """The engine's turn for one request: the FIFO, given back at the end unless a fair slice already did.  The
         place is taken (and given up) inside the try: an exception while waiting - a FIFO that throws instead of
         waiting - left it in the line for ever, and every request behind it waited for a turn nothing would take."""
@@ -3770,10 +3888,10 @@ class Service:
             if hold[0]:
                 pass                                    # (the turn taken already: _queue_wait's, with keep-alives)
             elif cancel is None:
-                self.fifo.acquire(units=units)
+                self.fifo.acquire(units=units, priority=priority)
                 hold[0] = True
             else:
-                place = self.fifo.enqueue(units=units)
+                place = self.fifo.enqueue(units=units, priority=priority)
                 while not cancel.is_set():
                     if self.fifo.wait_turn(place, timeout=0.05):
                         hold[0] = True
@@ -3786,7 +3904,7 @@ class Service:
                 hold[0] = False
                 self.fifo.release(units=units)
 
-    def _queue_wait(self, hold, cancel, units=1) -> Iterator[tuple[str, object]]:
+    def _queue_wait(self, hold, cancel, units=1, priority=0) -> Iterator[tuple[str, object]]:
         """A request's wait in the FIFO for its first turn, as ("ping", None) every QUEUE_PING_S - the streams write
         them as SSE comments (": keep-alive"), which every client's parser ignores (#483: a request queued behind a
         long answer sent nothing at all, and a client with a stream-idle timeout gave up on a turn that was only
@@ -3795,7 +3913,7 @@ class Service:
         if cancel is None:                              # (no way to leave the line: _turn waits as before)
             return
         every = queue_ping_seconds()
-        place = self.fifo.enqueue(units=units)
+        place = self.fifo.enqueue(units=units, priority=priority)
         try:
             last = time.monotonic()
             while not cancel.is_set():
@@ -4072,7 +4190,7 @@ class Service:
                 self.status["busy"] = self.active > 0
                 self.status["queued"] += 1
             waiting = self.fifo.waiting()
-            place = self.fifo.enqueue(units=1)          # in line before letting go: behind whoever waits now
+            place = self.fifo.enqueue(units=1, priority=req_priority)   # in line before letting go, at its priority
             hold[0] = False
             self.fifo.release(units=1)
             print(f"[mntq] fair slice: {len(produced)} tokens written, the engine goes to the next request "
@@ -4209,6 +4327,13 @@ class Service:
         # disconnected must not have the PREVIOUS request's decode figures recorded as its own.
         engine_last0 = getattr(self.engine, "last", None)
         counted, my_started, my_first, queued = False, time.time(), None, False
+        # session accounting (serve/sessioncache.py): identity rides in the sampling dict as `_session`
+        # (the handlers set it); the prediction is taken when the turn comes, scored at DONE in finally
+        sess, predicted_reused = None, 0
+        ledger = getattr(self, "sessions", None)
+        outlen_bucket = sessioncache.outlen_bucket(sampling, thinking)
+        _p = (sampling or {}).get("_priority")   # the handlers' service_tier stamp (FairLock's pick)
+        req_priority = _p if isinstance(_p, int) and not isinstance(_p, bool) else 0
         stat = RequestStat()                            # this request's live figures
         stat.task_id = next(self._task_seq)
         stat.spec_off = request_spec_off(sampling)
@@ -4218,7 +4343,7 @@ class Service:
         hold = [False, False]                           # holds the FIFO (fair slices let go of it); counts as active
         asked = time.monotonic()
         try:
-            yield from self._queue_wait(hold, cancel)   # (#483: keep-alives while queued; the turn taken there)
+            yield from self._queue_wait(hold, cancel, priority=req_priority)   # (#483: keep-alives while queued)
             with self._turn(hold, cancel):
                 with self.status_lock:
                     self.status["queued"] -= 1
@@ -4243,6 +4368,13 @@ class Service:
                     self.touch_telemetry()
                     counted = hold[1] = True
                     my_started = self.status["started"]
+                    sess = (sampling or {}).get("_session")
+                    if ledger is not None:
+                        predicted_reused = ledger.begin(sess, ids)
+                        if isinstance(sampling, dict):   # spare paused sessions' seam checkpoints (keep=)
+                            sampling["_keep"] = ledger.keep_hashes(exclude_sid=sess[0] if sess else None)
+                            sampling["_minreuse"] = sessioncache.min_reuse_tokens(
+                                predicted_reused, self.fifo.waiting() > 0)
                     self.last_request_at = time.time()
                 before = getattr(self.engine, "last", None)
                 last_print = time.time()
@@ -4358,6 +4490,11 @@ class Service:
                             continue
                         if t is LOOP_STOP:              # the loop guard ended the answer (a loop that persisted)
                             finish = "stop"
+                            g = guards[0] if guards else None
+                            if g is not None and g.events and g.events[-1].where == "tool call":
+                                # a tool call it could not break (see loop_guard.ToolSafeGuard): the call is half
+                                # written, so "length" - the client must not run the arguments, and asks again
+                                finish = "length"
                             if held:
                                 for ev in parser.feed(held):
                                     answered = answered or ev.kind != "reasoning"
@@ -4566,6 +4703,8 @@ class Service:
                         "hit_rate": hit_rate,
                         # the drafts offered and kept (the engine's DONE line; None: it reported none)
                         "drafts_offered": last.get("drafts_offered"), "drafts_accepted": last.get("drafts_accepted"),
+                        "predicted_reused": predicted_reused, "outlen": outlen_bucket,
+                        "session": sessioncache.short_id(sess[0] if sess else None),
                         "spec_off": stat.spec_off,
                         "loop_guard": guards[0].summary() if guards and guards[0].events else None}
                     self.history.append(row)
@@ -4578,6 +4717,25 @@ class Service:
                     book = (len(ids), last.get("reused") or 0, n)
                     t["prompt_ms"] += last.get("prompt_ms") or 0.0
                     t["decode_ms"] += last.get("decode_ms") or 0.0
+                    # outcome / outlen / TTFT totals (Prometheus below): a DONE is completed, a client
+                    # gone before one is cancelled, anything else that was counted but never answered failed
+                    _done = last.get("prompt_ms") is not None
+                    _oc = t.setdefault("outcomes", {"completed": 0, "cancelled": 0, "failed": 0})
+                    _oc["completed" if _done else "cancelled" if finish in ("cancel", "disconnect") else "failed"] += 1
+                    _ol = t.setdefault("outlen", {"short": 0, "long": 0, "unknown": 0})
+                    _ol[outlen_bucket] = _ol.get(outlen_bucket, 0) + 1
+                    if _done and my_first and my_started:
+                        _ttft = my_first - my_started
+                        if _ttft >= 0:
+                            _bk = t.setdefault("ttft_buckets", [0] * (len(TTFT_BUCKETS_S) + 1))
+                            for _i, _edge in enumerate(TTFT_BUCKETS_S):
+                                if _ttft <= _edge:
+                                    _bk[_i] += 1
+                                    break
+                            else:
+                                _bk[-1] += 1
+                            t["ttft_sum_s"] = t.get("ttft_sum_s", 0.0) + _ttft
+                            t["ttft_count"] = t.get("ttft_count", 0) + 1
                     fresh = getattr(self.engine, "last", None)
                     if fresh is not None and fresh is not before:      # the engine's clock for THIS request
                         timings = request_timings(len(ids), n, last)
@@ -4611,6 +4769,9 @@ class Service:
                 self.status["busy"] = self.active > 0
             if book is not None and self.savings is not None:
                 self.savings.add(*book)
+            if book is not None and ledger is not None:   # outside the lock: the block hashing takes ms
+                ledger.finish(sess, ids, last.get("reused"), n, last.get("prompt_ms") is not None, predicted_reused,
+                              open_tokens=(sampling or {}).get("_open"))
         was = parser.state
         for ev in with_lp(parser.finish(), was):
             yield "event", ev
@@ -4829,6 +4990,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     yield chunk({"role": "assistant", "content": None})
     calls = 0
     streamed = {}                                  # tool call id -> index, for calls sent piece by piece
+    incomplete = False                             # a streamed call the parser marked incomplete (malformed): its
+    #                                              # arguments went out truncated, so the finish must say "length"
     # response_format json_object / json_schema: the answer is held and its JSON sent alone at the end (Strata #762)
     rf = req.get("response_format")
     json_mode = isinstance(rf, dict) and rf.get("type") in ("json_object", "json_schema")
@@ -4878,14 +5041,17 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             elif ev.kind == "tool_args":
                 yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]})
             elif ev.kind == "tool_call" and ev.call.id in streamed:
+                incomplete = incomplete or not ev.complete
                 continue
             elif ev.kind == "tool_call":
+                incomplete = incomplete or not ev.complete
                 yield chunk({"tool_calls": [{"index": calls, **ev.call.to_openai()}]})
                 calls += 1
         else:
             if held:
                 yield text_chunk({"content": json_from_text("".join(held))}, held_lp)
-            finish = "tool_calls" if calls and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
+            finish = "length" if incomplete else ("tool_calls" if calls and x["finish"] == "stop"
+                                                  else {"cancel": "stop"}.get(x["finish"], x["finish"]))
             last = chunk({}, finish)
             pt = x.get("prompt_tokens", len(ids))     # after MCP rounds: the last round's prompt
             usage = {"prompt_tokens": pt, "completion_tokens": x["completion_tokens"],
@@ -5101,6 +5267,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
         return ("content_block_stop", {"type": "content_block_stop", "index": index})
 
     streamed = set()
+    incomplete = False                             # a streamed call marked incomplete: stop_reason must not be tool_use
     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel):
         if kind == "ping":
             yield None
@@ -5112,6 +5279,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                                               "delta": {"type": "input_json_delta", "partial_json": ev.text}}
                 continue
             if ev.kind == "tool_call" and ev.call.id in streamed:
+                incomplete = incomplete or not ev.complete
                 continue
             want = {"reasoning": "thinking", "content": "text", "tool_call": "tool_use", "tool_start": "tool_use"}[ev.kind]
             if ev.kind not in ("tool_call", "tool_start") and not ev.text:
@@ -5139,14 +5307,15 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                 pass                                # its input follows as tool_args pieces
             else:
                 used_tool = True
+                incomplete = incomplete or not ev.complete
                 yield "content_block_delta", {"type": "content_block_delta", "index": index, "delta": {
                     "type": "input_json_delta", "partial_json": json.dumps(ev.call.arguments, ensure_ascii=False)}}
         else:
             if open_kind is not None:
                 yield close()
-            stop = "tool_use" if used_tool and x["finish"] == "stop" else \
+            stop = "max_tokens" if incomplete else ("tool_use" if used_tool and x["finish"] == "stop" else \
                 "stop_sequence" if x.get("stop_sequence") else \
-                {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}[x["finish"]]
+                {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}[x["finish"]])
             # the final counts, Anthropic's way: input_tokens leaves out what the conversation cache already held,
             # which is cache_read_input_tokens (message_start could only say the whole prompt)
             reused = min(x.get("reused") or 0, len(ids))
@@ -5543,6 +5712,8 @@ def make_handler(svc: Service):
             svc.keep_alive_s = ka                               # (the model stays loaded that long after this request)
             oreq = svc.with_shared(oreq, "openai")
             oreq["_api"] = "openai"
+            oreq["_session"] = svc.session_identity(self.headers, oreq)
+            oreq["_priority"] = sessioncache.tier_priority(oreq.get("service_tier"))
             svc.check_request(oreq)
             messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False),
                                                      string_tool_args=getattr(svc.template, "string_tool_args", False))
@@ -6328,12 +6499,16 @@ def make_handler(svc: Service):
             sampling = svc.with_shared(sampling, "openai")
             sampling["_api"] = "openai"
             sampling["_responses"] = True
+            sampling["_session"] = svc.session_identity(self.headers, req)
+            # service_tier as a queue priority (priority > auto > flex): stamped here, server-side, so a
+            # client cannot claim more than its tier; background jobs dispatch on it (response_jobs.py)
+            sampling["_priority"] = sessioncache.tier_priority(req.get("service_tier") or sampling.get("service_tier"))
             svc.check_request(sampling)
             if req.get("background"):
                 initial = new_response(svc.model, req, status="queued")
                 work = lambda cancel, rid: self._response_work(req, sampling, history, validation, owner, cancel, rid, False)
                 svc.response_jobs.store = svc.responses
-                out = svc.response_jobs.submit(owner, initial, history, work)
+                out = svc.response_jobs.submit(owner, initial, history, work, priority=sampling.get("_priority", 0))
                 if req.get("stream"):
                     return self._background_stream(owner, out["id"])
                 return self._json(200, out)
@@ -6397,6 +6572,8 @@ def make_handler(svc: Service):
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
+            req["_session"] = svc.session_identity(self.headers, req)
+            req["_priority"] = sessioncache.tier_priority(req.get("service_tier"))
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False),
                                                      string_tool_args=getattr(svc.template, "string_tool_args", False))
@@ -6516,6 +6693,7 @@ def make_handler(svc: Service):
         def _anthropic(self, req):
             req = svc.with_shared(req, "anthropic")
             req["_api"] = "anthropic"
+            req["_session"] = svc.session_identity(self.headers, req)
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False),
                                                         string_tool_args=getattr(svc.template, "string_tool_args", False))
@@ -6952,11 +7130,121 @@ def tee_server_log(path: str) -> None:
     sys.stdout = ServerLogTee(sys.stdout, handle, lock)
 
 
+def validate_server_config(config_path, engine: str = "mock") -> tuple[list[str], list[str]]:
+    """Check a run config without starting anything (llm-d EPP's --validate-config, one-machine sized):
+    the file parses, the fields the server consumes at startup have the types it expects, and the paths
+    it would open (engine exe for a real engine, tokenizer, vision mmproj) are there. Returns
+    (errors, warnings); unknown top-level keys are not flagged - setup writes metadata beside the
+    fields this server reads (installer, port, ...)."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    if not config_path:
+        return ["--validate-config needs --config <file>"], warnings
+    try:
+        cfg = json.loads(Path(config_path).read_text(encoding="utf-8-sig"))
+    except OSError as e:
+        return [f"cannot read the config ({e})"], warnings
+    except ValueError as e:
+        return [f"the config is not valid JSON ({e})"], warnings
+    if not isinstance(cfg, dict):
+        return [f"the config must be a JSON object, not {type(cfg).__name__}"], warnings
+
+    def bad(key, what):
+        errors.append(f"{key}: expected {what}, got {cfg.get(key)!r}")
+
+    if (v := cfg.get("exe")) is not None:
+        if not isinstance(v, str) or not v:
+            bad("exe", "a path string")
+        elif engine in ("mntq", "llama") and not Path(v).exists():
+            errors.append(f"exe: no such file ({v}) - the engine would not start")
+    if (v := cfg.get("args")) is not None and not (isinstance(v, list) and all(isinstance(x, str) for x in v)):
+        bad("args", "a list of strings")
+    if (v := cfg.get("cwd")) is not None:
+        if not isinstance(v, str):
+            bad("cwd", "a path string")
+        elif v and not Path(v).is_dir():
+            errors.append(f"cwd: no such directory ({v})")
+    if (v := cfg.get("tokenizer")) is not None:
+        if not isinstance(v, str):
+            bad("tokenizer", "a path string")
+        elif not Path(v).is_dir():
+            errors.append(f"tokenizer: no such directory ({v})")
+        elif not (Path(v) / "vocab.json").exists():
+            (errors if engine in ("mntq", "llama") else warnings).append(
+                f"tokenizer: no vocab.json in {v} (the server would fail or fall back to a byte tokenizer)")
+    for key in ("model_name", "host", "log"):
+        if cfg.get(key) is not None and not isinstance(cfg.get(key), str):
+            bad(key, "a string")
+    if (v := cfg.get("port")) is not None and (isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= 65535):
+        bad("port", "an integer in 1..65535")
+    if cfg.get("gpu") is not None:
+        try:
+            _gpus = gpu_list(cfg)   # the shapes the server accepts: 2, [0, 2] or "0,2"
+            if any(g < 0 for g in _gpus):
+                raise ValueError
+        except (TypeError, ValueError):
+            bad("gpu", "a GPU number, [0, 2] or \"0,2\"")
+    if (v := cfg.get("backend")) is not None:
+        if not isinstance(v, str):
+            bad("backend", "a string")
+        elif v and v not in ("cuda", "hip", "metal", "cpu", "vulkan"):
+            warnings.append(f"backend: {v!r} is not a known backend (the server treats it as CUDA)")
+    if (v := cfg.get("env")) is not None and not (
+            isinstance(v, dict) and all(isinstance(k, str) and isinstance(x, (str, int, float, bool))
+                                         for k, x in v.items())):
+        bad("env", "an object of string to string/number/bool")
+    if (v := cfg.get("lib_dirs")) is not None:
+        if not (isinstance(v, list) and all(isinstance(x, str) for x in v)):
+            bad("lib_dirs", "a list of path strings")
+        else:
+            for d in v:
+                if not Path(d).is_dir():
+                    warnings.append(f"lib_dirs: no such directory ({d}) - it would be skipped")
+    if (v := cfg.get("sampling")) is not None and not (
+            isinstance(v, dict) and all(isinstance(x, (int, float, bool, str, type(None))) for x in v.values())):
+        bad("sampling", "an object of numbers/strings")
+    if (v := cfg.get("reasoning_effort")) is not None:
+        if isinstance(v, bool) or not isinstance(v, (str, int)):
+            bad("reasoning_effort", "a level name or a number 0..100")
+        elif isinstance(v, int) and not 0 <= v <= 100:
+            bad("reasoning_effort", "a number in 0..100")
+        elif isinstance(v, str):
+            try:
+                effort_kwargs(v)
+            except ValueError:
+                try:
+                    deepseek_effort_kwargs(v)
+                except ValueError:
+                    errors.append(f"reasoning_effort: {v!r} is not a known level")
+    if (v := cfg.get("thinking_budget")) is not None and (
+            isinstance(v, bool) or not isinstance(v, int) or v < 0):
+        bad("thinking_budget", "a non-negative integer")
+    if (v := cfg.get("idle_unload_s")) is not None and (
+            isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0):
+        bad("idle_unload_s", "a non-negative number of seconds")
+    if cfg.get("fit_max_tokens") is not None and not isinstance(cfg.get("fit_max_tokens"), bool):
+        bad("fit_max_tokens", "true or false")
+    if (v := cfg.get("cors_origins")) is not None and not (
+            isinstance(v, list) and all(isinstance(x, str) for x in v)):
+        bad("cors_origins", "a list of origin strings")
+    if (v := cfg.get("vision")) is not None:
+        if not isinstance(v, dict):
+            bad("vision", "an object")
+        elif v.get("mmproj") is not None and not Path(str(v["mmproj"])).exists():
+            errors.append(f"vision.mmproj: no such file ({v['mmproj']})")
+    if (v := cfg.get("log")) is not None and isinstance(v, str) and v and not Path(v).parent.exists():
+        warnings.append(f"log: the directory for {v} does not exist (the run log would not be written)")
+    return errors, warnings
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", choices=["mock", "mntq", "strata", "llama"], default="mock")   # (strata: the old name, kept for older scripts; llama: the bundled llama-server behind this server)
     ap.add_argument("--config", help="mntq engine config (JSON: exe, args, cwd, tokenizer, model_name), "
                                      "written by setup.py")
+    ap.add_argument("--validate-config", action="store_true",
+                    help="check the --config file (parses, field types, paths the server would open) and exit "
+                         "0/1 without starting the engine")
     ap.add_argument("--host", default=None,
                     help="the address to listen on: 127.0.0.1 = this PC only (the default), 0.0.0.0 = also other devices "
                          "on your network (set an API key); also \"host\" in the config")
@@ -6989,6 +7277,16 @@ def main() -> int:
     a = ap.parse_args()
     if a.engine == "strata":
         a.engine = "mntq"
+    if a.validate_config:   # before anything is loaded: a bad config is reported here, not mid-startup
+        _errors, _warnings = validate_server_config(a.config, a.engine)
+        for _w in _warnings:
+            print(f"[mntq] config warning: {_w}", flush=True)
+        if _errors:
+            for _e in _errors:
+                print(f"[mntq] config error: {_e}", file=sys.stderr, flush=True)
+            return 1
+        print(f"[mntq] config OK ({a.config})", flush=True)
+        return 0
     mntq_names.alias_env(os.environ)   # (MNTQ_* settings under the names the code and the engine read)
     cfg = mntq_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
     apply_server_env(cfg)

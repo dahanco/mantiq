@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/pool.hpp"
@@ -14,8 +15,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <functional>
+#include <map>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -1303,6 +1307,233 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
     strata::kernels::add_inplace(d.parts_out, d.hit_out, d.parts_elems, cs);
 }
 
+// ================================ NVFP4 SLICES, CONVERTED AT STAGE TIME ================================
+//
+// A ModelOpt-converted GGUF keeps its routed gate/up experts as ggml NVFP4 (type 40) plus a `.scale`
+// sidecar per tensor (one weight_scale_2 per expert).  No kernel here reads NVFP4, and the sidecar is a
+// real multiplier (0.0625x-2x on the file this was built for), so a staged blob is made by dequantizing
+// the NVFP4 slice, folding the expert's scale in, and requantizing to Q4_K - the blob type the layout
+// already names.  Both are 0.5625 bytes per value, so blob sizes and GGUF offsets are unchanged and no
+// experts.bin duplicate is needed.  The dequantizer mirrors ggml's dequantize_row_nvfp4 (E2M1 values
+// doubled, UE4M3 sub-scales with ggml's 0.5 factor) and gguf-py's Q4_K block layout.
+
+float half_to_float_bits(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000) << 16;
+    const int exp = (h >> 10) & 0x1F;
+    uint32_t man = h & 0x3FF;
+    uint32_t bits;
+    if (exp == 0) {
+        if (man == 0) {
+            bits = sign;
+        } else {   // subnormal: normalize
+            int e = -14;
+            while ((man & 0x400) == 0) { man <<= 1; --e; }
+            man &= 0x3FF;
+            bits = sign | ((uint32_t) (e + 127) << 23) | (man << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | (0xFFu << 23) | (man << 13);
+    } else {
+        bits = sign | ((uint32_t) (exp - 15 + 127) << 23) | (man << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, sizeof f);
+    return f;
+}
+
+uint16_t float_to_half_bits(float v) {
+    uint32_t x;
+    std::memcpy(&x, &v, sizeof x);
+    const uint32_t sign = (x >> 16) & 0x8000;
+    int exp = (int) ((x >> 23) & 0xFF) - 127 + 15;
+    uint32_t man = x & 0x7FFFFF;
+    if (exp >= 31) return (uint16_t) (sign | 0x7C00);
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t) sign;
+        man |= 0x800000;
+        const int shift = 14 - exp;
+        uint32_t h = man >> shift;
+        const uint32_t rem = man & ((1u << shift) - 1);
+        const uint32_t halfway = 1u << (shift - 1);
+        if (rem > halfway || (rem == halfway && (h & 1))) ++h;
+        return (uint16_t) (sign | h);
+    }
+    uint32_t h = ((uint32_t) exp << 10) | (man >> 13);
+    const uint32_t rem = man & 0x1FFF;
+    if (rem > 0x1000 || (rem == 0x1000 && (h & 1))) ++h;
+    return (uint16_t) (sign | h);
+}
+
+float ue4m3_half_value(uint8_t x) {
+    static const std::vector<float> tab = [] {
+        std::vector<float> t(256, 0.0f);
+        for (int i = 1; i < 0x7F; ++i) {
+            const int e = (i >> 3) & 0xF, m = i & 7;
+            t[(size_t) i] = (e == 0 ? m * std::ldexp(1.0f, -9)
+                                    : (1.0f + m / 8.0f) * std::ldexp(1.0f, e - 7)) * 0.5f;
+        }
+        return t;
+    }();
+    return tab[x];
+}
+
+/// One expert's gate or up slice: NVFP4 blocks (36 B / 64 values) -> Q4_K blocks (144 B / 256 values),
+/// the dequantized values multiplied by `scale` (the expert's `.scale` sidecar value) before encoding.
+/// The AVX2 version (kernels/cpu/nvfp4_avx2.cpp) computes the same bytes; this scalar one is the fallback.
+void nvfp4_to_q4k_slice_scalar(const uint8_t* src, int64_t n_values, float scale, uint8_t* dst) {
+    static const int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    float tmp[256];
+    for (int64_t base = 0; base < n_values; base += 256) {
+        for (int b = 0; b < 4; ++b) {
+            const uint8_t* blk = src + (size_t) ((base / 64 + b) * 36);
+            for (int s = 0; s < 4; ++s) {
+                const float d = ue4m3_half_value(blk[s]) * scale;
+                const uint8_t* q = blk + 4 + s * 8;
+                float* o = tmp + b * 64 + s * 16;
+                for (int j = 0; j < 8; ++j) {
+                    o[j] = kv[q[j] & 0x0F] * d;
+                    o[8 + j] = kv[q[j] >> 4] * d;
+                }
+            }
+        }
+        float sub_scale[8], sub_shift[8];
+        float max_scale = 0.0f, max_min = 0.0f;
+        for (int j = 0; j < 8; ++j) {
+            float mn = tmp[32 * j], mx = tmp[32 * j];
+            for (int i = 1; i < 32; ++i) {
+                const float v = tmp[32 * j + i];
+                if (v < mn) mn = v;
+                if (v > mx) mx = v;
+            }
+            const float shift = mn < 0.0f ? -mn : 0.0f;
+            sub_scale[j] = (mx + shift) / 15.0f;
+            sub_shift[j] = shift;
+            if (sub_scale[j] > max_scale) max_scale = sub_scale[j];
+            if (sub_shift[j] > max_min) max_min = sub_shift[j];
+        }
+        const uint16_t d_bits = float_to_half_bits(max_scale / 63.0f);
+        const uint16_t dm_bits = float_to_half_bits(max_min / 63.0f);
+        const float d = half_to_float_bits(d_bits), dmin = half_to_float_bits(dm_bits);
+        // round-to-nearest-even without a libm call or a division per value (the staging threads convert
+        // roughly two million values per expert): the 1.5*2^23 magic add does the rounding in the float bits
+        auto rne = [](float v) {
+            const float r = v + 12582912.0f;
+            int i;
+            std::memcpy(&i, &r, sizeof i);
+            return i - 0x4B400000;
+        };
+        int sc[8], mm[8];
+        float inv_denom[8], add_min[8];
+        for (int j = 0; j < 8; ++j) {
+            sc[j] = d > 0.0f ? std::max(0, std::min(63, rne(sub_scale[j] / d))) : 0;
+            mm[j] = dmin > 0.0f ? std::max(0, std::min(63, rne(sub_shift[j] / dmin))) : 0;
+            const float denom = d * (float) sc[j];
+            inv_denom[j] = denom > 0.0f ? 1.0f / denom : 0.0f;
+            add_min[j] = dmin * (float) mm[j];
+        }
+        uint8_t* out = dst + (size_t) (base / 256) * 144;
+        out[0] = (uint8_t) (d_bits & 0xFF);
+        out[1] = (uint8_t) (d_bits >> 8);
+        out[2] = (uint8_t) (dm_bits & 0xFF);
+        out[3] = (uint8_t) (dm_bits >> 8);
+        uint8_t S[12] = {0};
+        for (int j = 0; j < 8; ++j) {
+            if (j < 4) {
+                S[j] = (uint8_t) sc[j];
+                S[j + 4] = (uint8_t) mm[j];
+            } else {
+                S[j + 4] = (uint8_t) ((sc[j] & 0x0F) | ((mm[j] & 0x0F) << 4));
+                S[j - 4] = (uint8_t) (S[j - 4] | ((sc[j] >> 4) << 6));
+                S[j] = (uint8_t) (S[j] | ((mm[j] >> 4) << 6));
+            }
+        }
+        std::memcpy(out + 4, S, 12);
+        for (int c = 0; c < 4; ++c) {
+            for (int j = 0; j < 32; ++j) {
+                auto qv = [&](int sub) {
+                    if (inv_denom[sub] <= 0.0f) return 0;
+                    const int q = rne((tmp[sub * 32 + j] + add_min[sub]) * inv_denom[sub]);
+                    return std::max(0, std::min(15, q));
+                };
+                out[16 + c * 32 + j] = (uint8_t) (qv(2 * c) | (qv(2 * c + 1) << 4));
+            }
+        }
+    }
+}
+
+void nvfp4_to_q4k_slice(const uint8_t* src, int64_t n_values, float scale, uint8_t* dst) {
+    if (strata::kernels::cpu::cpu_avx2_ok()) {
+        strata::kernels::cpu::nvfp4_to_q4k_slice_avx2(src, n_values, scale, dst);
+        return;
+    }
+    nvfp4_to_q4k_slice_scalar(src, n_values, scale, dst);
+}
+
+/// The `.scale` sidecars of every NVFP4 gate/up tensor in `lay`, as per (layer, role) expert values
+/// (`out` is sized n_layers x 2 x n_expert; a scalar sidecar broadcasts).  `file_of(layer, role)` names
+/// the shard holding that role's experts - the sidecar sits beside its tensor there.
+bool load_nvfp4_expert_scales(const std::function<std::string(int64_t, int)>& file_of,
+                              const strata::kernels::cpu::ExpertLayout& lay,
+                              std::vector<float>& out, std::string& err) {
+    out.assign((size_t) lay.n_layers * 2 * (size_t) lay.n_expert, 1.0f);
+    std::map<std::string, std::unique_ptr<strata::GgufFile>> files;
+    for (int64_t l = 0; l < lay.n_layers; ++l) {
+        const auto& fm = lay.fmt[(size_t) l];
+        for (int r = 0; r < 2; ++r) {
+            if ((r == 0 ? fm.gu_src : fm.up_src) != 40) continue;
+            const std::string path = file_of(l, r);
+            auto it = files.find(path);
+            if (it == files.end()) {
+                try {
+                    it = files.emplace(path, std::make_unique<strata::GgufFile>(path)).first;
+                } catch (const std::exception& e) {
+                    err = std::string("NVFP4 expert scales: cannot read ") + path + ": " + e.what();
+                    return false;
+                }
+            }
+            const std::string name = "blk." + std::to_string(l) + (r == 0 ? ".ffn_gate_exps.scale" : ".ffn_up_exps.scale");
+            const strata::TensorInfo* t = nullptr;
+            for (const auto& cand : it->second->tensors()) if (cand.name == name) t = &cand;
+            if (t == nullptr) {
+                err = "NVFP4 expert scales: " + name + " is missing from " + path + " (its gate/up scale cannot be folded in)";
+                return false;
+            }
+            const uint64_t n = t->elements();
+            if (n != 1 && n != (uint64_t) lay.n_expert) {
+                err = "NVFP4 expert scales: " + name + " has " + std::to_string(n) + " values, expected 1 or " +
+                      std::to_string(lay.n_expert);
+                return false;
+            }
+            const uint8_t* data = it->second->tensor_data(*t);
+            float* dst = &out[((size_t) l * 2 + (size_t) r) * (size_t) lay.n_expert];
+            for (uint64_t i = 0; i < n; ++i) {
+                float v;
+                if (t->type == 0) {
+                    std::memcpy(&v, data + i * 4, 4);
+                } else if (t->type == 1) {
+                    uint16_t h;
+                    std::memcpy(&h, data + i * 2, 2);
+                    v = half_to_float_bits(h);
+                } else if (t->type == 30) {
+                    uint16_t h;
+                    std::memcpy(&h, data + i * 2, 2);
+                    const uint32_t bits = (uint32_t) h << 16;
+                    std::memcpy(&v, &bits, 4);
+                } else {
+                    err = "NVFP4 expert scales: " + name + " has type " + std::to_string(t->type) + ", expected a float scale";
+                    return false;
+                }
+                if (n == 1) {
+                    for (int64_t e = 0; e < lay.n_expert; ++e) dst[(size_t) e] = v;
+                } else {
+                    dst[i] = v;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 // ================================ THE RESIDENT ARENA (R2.1) ================================
 
 // Plan v0.3 P6: the arena from the model's shard 1.  Each layer's gate, up and down tensors hold the 512 experts
@@ -1323,6 +1554,22 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
         const std::string& n = lay.shard_of(l, r);
         return n.empty() ? gguf : dir + n;
     };
+    // NVFP4 gate/up slices are converted to Q4_K as they land (see nvfp4_to_q4k_slice); their per-expert
+    // scales come from the GGUFs the slices live in
+    std::vector<float> scales;
+    {
+        bool any_conv = false;
+        for (const auto& fm : lay.fmt) if (fm.gu_src == 40 || fm.up_src == 40) any_conv = true;
+        if (any_conv) {
+            std::string serr;
+            if (!load_nvfp4_expert_scales(file_of, lay, scales, serr)) {
+                st.error = serr;
+                st.seconds = -1.0;
+                st.ok = false;
+                return st;
+            }
+        }
+    }
     auto worker = [&]() {
         std::ifstream f;
         std::string open_name;
@@ -1356,7 +1603,13 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                     if ((uint64_t) f.gcount() != n) { bad = true; return; }
                     for (uint64_t k = 0; k < n / per[r]; ++k) {
                         const uint64_t e = done / per[r] + k;
-                        std::memcpy(dst + lay.blob_offset(l, (int64_t) e) + at[r], buf.data() + k * per[r], (size_t) per[r]);
+                        uint8_t* to = dst + lay.blob_offset(l, (int64_t) e) + at[r];
+                        if (r < 2 && (r == 0 ? fm.gu_src : fm.up_src) == 40) {
+                            const float sc = scales[((size_t) l * 2 + (size_t) r) * (size_t) lay.n_expert + (size_t) e];
+                            nvfp4_to_q4k_slice(buf.data() + k * per[r], fm.n_ff * fm.n_embd, sc, to);
+                        } else {
+                            std::memcpy(to, buf.data() + k * per[r], (size_t) per[r]);
+                        }
                     }
                 }
             }
@@ -1730,6 +1983,7 @@ void GgufExpertSource::close() {
     }
     maps_.clear();
     map_of_.clear();
+    scales_.clear();
     ring_.clear();
     ring_of_.clear();
     ring_owner_.clear();
@@ -1912,6 +2166,17 @@ bool GgufExpertSource::open(const std::string& shard1, int64_t n_layers, int64_t
         }
         if (!direct_) std::fprintf(stderr, "GgufExpertSource: the unbuffered read of a sample expert differs from the mapping - the misses are read through the mapping\n");
     }
+    // NVFP4 gate/up slices are converted to Q4_K while staging (their .scale sidecars live beside the
+    // tensors in the same shards the experts came from)
+    {
+        bool any_conv = false;
+        for (const auto& fm : lay.fmt) if (fm.gu_src == 40 || fm.up_src == 40) any_conv = true;
+        if (any_conv) {
+            auto file_of = [&](int64_t l, int r) { return maps_[(size_t) map_of_[(size_t) (3 * l + r)]].path; };
+            std::string serr;
+            if (!load_nvfp4_expert_scales(file_of, lay, scales_, serr)) { err = serr; close(); return false; }
+        }
+    }
     char buf[256];
     std::snprintf(buf, sizeof buf, "experts read from the model file (%zu mapped), a staging ring of %lld (%.0f MiB), "
                   "%d stagers%s", maps_.size(), (long long) ring_n_, (double) ring_.size() / 1048576.0, stagers,
@@ -1943,8 +2208,10 @@ void GgufExpertSource::assemble(int64_t layer, int64_t expert, uint8_t* dst) con
     uint64_t bytes[3], off[3];
     parts(layer, expert, src, bytes, off);
     const auto& fm = strata::kernels::cpu::expert_layout().fmt[(size_t) layer];
-    std::memcpy(dst, src[0], (size_t) bytes[0]);
-    std::memcpy(dst + fm.up_off, src[1], (size_t) bytes[1]);
+    if (fm.gu_src == 40) nvfp4_to_q4k_slice(src[0], fm.n_ff * fm.n_embd, scale_of(layer, 0, expert), dst);
+    else std::memcpy(dst, src[0], (size_t) bytes[0]);
+    if (fm.up_src == 40) nvfp4_to_q4k_slice(src[1], fm.n_ff * fm.n_embd, scale_of(layer, 1, expert), dst + fm.up_off);
+    else std::memcpy(dst + fm.up_off, src[1], (size_t) bytes[1]);
     std::memcpy(dst + fm.down_off, src[2], (size_t) bytes[2]);
 }
 
@@ -1991,11 +2258,16 @@ bool GgufExpertSource::read_part_direct(int64_t layer, int64_t expert, int part,
 }
 
 void GgufExpertSource::assemble_part(int64_t layer, int64_t expert, int part, uint8_t* dst) const {
-    if (read_part_direct(layer, expert, part, dst)) return;
     const uint8_t* src[3];
     uint64_t bytes[3], off[3];
     parts(layer, expert, src, bytes, off);
     const auto& fm = strata::kernels::cpu::expert_layout().fmt[(size_t) layer];
+    if ((part == 0 && fm.gu_src == 40) || (part == 1 && fm.up_src == 40)) {
+        nvfp4_to_q4k_slice(src[part], fm.n_ff * fm.n_embd, scale_of(layer, part, expert),
+                           part == 0 ? dst : dst + fm.up_off);
+        return;
+    }
+    if (read_part_direct(layer, expert, part, dst)) return;
     std::memcpy(part == 0 ? dst : part == 1 ? dst + fm.up_off : dst + fm.down_off, src[part], (size_t) bytes[part]);
 }
 
@@ -2206,6 +2478,9 @@ bool GgufExpertSource::stable(int64_t layer, int64_t expert) const {
 
 bool GgufExpertSource::raw_parts(int64_t layer, int64_t expert, const uint8_t* src[3], uint64_t bytes[3]) const {
     if (maps_.empty() || !valid(layer, expert)) return false;
+    // an NVFP4 gate/up slice is not the blob: leave it to the assembled (converted) path
+    const auto& fm0 = strata::kernels::cpu::expert_layout().fmt[(size_t) layer];
+    if (fm0.gu_src == 40 || fm0.up_src == 40) return false;
     // A resident expert is one contiguous arena blob, which `blob` already hands over with no copy: leave it to
     // that path so the pool keeps its single-pointer kernels.  Only a mapped miss is read in place.
     if (res_off_[(size_t) layer * (size_t) n_expert_ + (size_t) expert] != kNone) return false;

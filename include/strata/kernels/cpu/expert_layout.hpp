@@ -64,6 +64,10 @@ constexpr bool q2_own_kernels() {
     return false;
 #endif
 }
+/// One NVFP4 gate/up slice -> Q4_K slice (sidecar scale folded in), AVX2 version of the scalar staging
+/// conversion in expert_source.cpp.  Call only where cpu_avx2_ok().
+void nvfp4_to_q4k_slice_avx2(const uint8_t* src, int64_t n_values, float scale, uint8_t* dst);
+
 /// Q2_0 GGUF rows / activation quantizer on the kernels this CPU has.
 void q2_rows_any(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt, float* const* out,
                  int r0, int r1);

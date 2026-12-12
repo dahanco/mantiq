@@ -206,6 +206,14 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 256;
         bytes = 56;
         return true;
+    case 39:  // MXFP4: e8m0 scale (1 B) + qs (16 B) per 32 weights
+        elems = 32;
+        bytes = 17;
+        return true;
+    case 40:  // NVFP4: 4 UE4M3 sub-scales (4 B) + qs (32 B) per 64 weights (the ModelOpt conversion's format)
+        elems = 64;
+        bytes = 36;
+        return true;
     case 42:
         elems = 64;
         bytes = 18;

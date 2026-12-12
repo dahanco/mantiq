@@ -30,6 +30,7 @@
 #include "ds4_packinfo.hpp"
 #include "ds4_watchdog.hpp"
 #include "strata/core/vram_mark.hpp"
+#include "strata/program/conv_cache.hpp"
 #include "strata/platform/env_alias.hpp"
 #include "strata/platform/idle_gate.hpp"
 #include "strata/spec/draft_policy.hpp"
@@ -526,6 +527,8 @@ struct Req {
     std::string file;   // GENI: the pictures
     std::vector<int> ids;
     long long rid = -1;   // rid=<id> (--parallel: every request's, its lines tagged with it)
+    std::vector<unsigned long long> keep;   // keep=<hash>,...: paused sessions' seams conversation choice spares
+    long long minreuse = 0;                 // minreuse=N: restorable starts under N tokens count as none
     // marks=<pos>,... and shared=<pos>: restore points the read keeps (the server's: the start of the last user
     // message, a point near the prompt's tail; the end of a start other conversations share, given up last) - a later
     // prompt that leaves this one past one of them goes back there (ds4_marks.hpp); none: as before
@@ -664,6 +667,14 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "think_weak") { for (int x : parse_ids(v)) r.soft_weak.insert(x); }
         else if (k == "think_dig") { for (int x : parse_ids(v)) r.soft_dig.insert(x); }
         else if (k == "rid") r.rid = std::atoll(v.c_str());
+        else if (k == "keep") {
+            for (size_t at = 0; at < v.size();) {
+                const size_t comma = v.find(',', at);
+                r.keep.push_back(std::strtoull(v.c_str() + at, nullptr, 10));
+                if (comma == std::string::npos) break;
+                at = comma + 1;
+            }
+        } else if (k == "minreuse") r.minreuse = std::atoll(v.c_str());
         else if (k == "marks") {
             for (int x : parse_ids(v))
                 if (x > 0) r.marks.push_back(x);
@@ -2122,6 +2133,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             // checkpoint it can go back to), else an empty one, else the least recently used
             int best = -1;
             int64_t best_u = -1;
+            // a conversation whose cached tokens start with a paused session's keep= seam is spared while
+            // any other idle conversation exists; a restorable start under minreuse counts as none (a
+            // whole state continued is exempt: nothing is restored for it)
+            std::vector<int64_t> reuse_u((size_t) nseq, -1);
+            std::vector<char> spared((size_t) nseq, 0);
+            bool any_unspared = false;
             for (int s = 0; s < nseq; ++s) {
                 if (seq_rid[(size_t) s] >= 0) continue;
                 bind(s);
@@ -2129,11 +2146,24 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 size_t c = 0;
                 while (c < st.size() && c < r.ids.size() && st[c] == r.ids[c]) ++c;
                 int64_t u = 0;
-                if (!st.empty() && c == st.size() && st.size() < r.ids.size()) u = (int64_t) st.size();
-                else if (c > 0) u = std::max<int64_t>(0, m.restorable((int64_t) std::min(c, r.ids.size() - 1)));
+                bool cont = false;
+                if (!st.empty() && c == st.size() && st.size() < r.ids.size()) {
+                    u = (int64_t) st.size();
+                    cont = true;
+                } else if (c > 0) u = std::max<int64_t>(0, m.restorable((int64_t) std::min(c, r.ids.size() - 1)));
+                if (!cont && u > 0 && u < r.minreuse) u = 0;
+                reuse_u[(size_t) s] = u;
+                spared[(size_t) s] =
+                    strata::program::conv_cache::prefix_hash_in(st, r.keep.data(), r.keep.size()) ? 1 : 0;
+                if (!spared[(size_t) s]) any_unspared = true;
+            }
+            for (int s = 0; s < nseq; ++s) {
+                if (seq_rid[(size_t) s] >= 0 || (any_unspared && spared[(size_t) s])) continue;
+                const int64_t u = reuse_u[(size_t) s];
+                const bool empty = m.seq_tokens(s).empty();
                 const bool better = best < 0 || u > best_u ||
-                                    (u == best_u && (st.empty() != m.seq_tokens(best).empty()
-                                                         ? st.empty()
+                                    (u == best_u && (empty != m.seq_tokens(best).empty()
+                                                         ? empty
                                                          : seq_used[(size_t) s] < seq_used[(size_t) best]));
                 if (better) best = s, best_u = u;
             }

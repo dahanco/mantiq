@@ -19,6 +19,10 @@ for name in ("Mantiq-Portable-CPU", "Mantiq-Portable-CUDA"):
     print(f"== {name}")
     print(f"   entries={len(entries)} files={len(files)} dirs={len(dirs)}")
     print(f"   backslash={len(bad_sep)} bad_prefix={len(bad_prefix)}")
+    models_cfg = [e for e in entries if "/models_cfg/" in e or e.endswith("/models_cfg/")]
+    print(f"   models_cfg_entries={len(models_cfg)}")
+    if models_cfg:
+        print(f"   ERROR: portable package must not ship models_cfg: {models_cfg[:5]}")
     print(f"   only-in-zip={sorted(inzip - disk)}")
     print(f"   only-on-disk={sorted(disk - inzip)}")
     version = z.read(name + "/VERSION").decode("utf-8").strip()

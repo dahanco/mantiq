@@ -48,7 +48,7 @@ import setup
 src = setup.source_hash(setup.ENGINE_SOURCES)
 version = (root / "VERSION").read_text(encoding="utf-8").strip()
 for folder, geom in (("build", ""), ("build-q4lite", "q4_lite")):
-    meta = {"backend": "cuda", "src": src, "archs": [75, 80, 86, 89],
+    meta = {"backend": "cuda", "src": src, "archs": [75, 86, 90, 100],
             "nvcc": r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4\bin\nvcc.exe",
             "llama": str(root / "third_party" / "llama.cpp"),
             "lib_dirs": [str(root / folder)],

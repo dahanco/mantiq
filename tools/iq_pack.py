@@ -25,6 +25,13 @@ exactly BF16 (Swift 1.5) are written as BF16, the form the engine's router takes
 For ordinary quants, --compat-bf16 dequantizes the small projections that the engine reads as BF16, using
 round-to-nearest-even. This introduces BF16 rounding; it does not reconstruct the original full-precision
 weights. Experts, native attention projections, token embeddings and the disk-backed PLE table stay unchanged.
+
+ModelOpt-converted files (ggml NVFP4 tensors with a `.scale` sidecar each) pack from the original file
+with --compat-bf16: the scale is folded into the values, shared-expert gate/up land in dense.bin as
+resident F16, the BF16-list projections as BF16, and routed gate/up stay in the GGUF - the engine
+converts each NVFP4 slice to Q4_K (scale folded in) as it stages it, at the same byte size (both are
+0.5625 B/value). --experts-bin instead writes the requantized copy as experts.bin for the mmap path.
+The source GGUF is never modified and no second model file is made.
 """
 from __future__ import annotations
 
@@ -164,11 +171,7 @@ def index_shape(shape) -> tuple[int, int]:
     return ne0, (int(shape[1]) if len(shape) > 1 else 0)
 
 
-def bf16_bytes(raw: np.ndarray, type_name: str) -> bytes:
-    from _paths import add_gguf_py
-    add_gguf_py()
-    from gguf import GGMLQuantizationType as Q, quants
-    values = quants.dequantize(raw, Q[type_name])
+def bf16_bytes_from_values(values: np.ndarray) -> bytes:
     if not np.isfinite(values).all():
         raise ValueError("cannot convert non-finite weights to BF16")
     # ggml's round-to-nearest-even FP32 -> BF16 (ggml_compute_fp32_to_bf16): the same integer add gguf-py's
@@ -176,6 +179,99 @@ def bf16_bytes(raw: np.ndarray, type_name: str) -> bytes:
     # which the check above has just established - the uint64 form only differs on overflow and NaN payloads).
     u = np.ascontiguousarray(values, dtype=np.float32).view(np.uint32)
     return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16).tobytes()
+
+
+def bf16_bytes(raw: np.ndarray, type_name: str) -> bytes:
+    from _paths import add_gguf_py
+    add_gguf_py()
+    from gguf import GGMLQuantizationType as Q, quants
+    return bf16_bytes_from_values(quants.dequantize(raw, Q[type_name]))
+
+
+def dequantize(raw, type_name: str) -> np.ndarray:
+    from _paths import add_gguf_py
+    add_gguf_py()
+    from gguf import GGMLQuantizationType as Q, quants
+    return np.asarray(quants.dequantize(np.asarray(raw), Q[type_name]), dtype=np.float32)
+
+
+# ModelOpt-converted files store their 4-bit tensors as ggml NVFP4 (type 40) plus a `.scale` sidecar
+# holding the conversion's per-tensor weight_scale_2 (shape {1}), or one value per expert for the routed
+# experts (shape {n_expert}).  Neither form is runnable as-is: the engine has no NVFP4 dot product, and
+# the dequantized values are off by that scale (0.0625x-4x on this file).  The packer folds the scale in
+# and lands every NVFP4 tensor in a form the engine already runs: BF16-projection tensors as BF16 (the
+# --compat-bf16 lists), shared-expert gate/up as resident F16 (the dense-projection path), and routed
+# gate/up requantized to Q4_K in experts.bin.  NVFP4 and Q4_K are both 0.5625 bytes per value, so the
+# expert blobs keep their size; only the layout's type fields change.
+NVFP4 = "NVFP4"
+Q4_K_TYPE = 12
+
+
+def nvfp4_scaled_values(items, name: str, t, mm, g) -> np.ndarray:
+    """NVFP4 tensor `name` dequantized as flat F32 with its `.scale` sidecar folded in."""
+    values = dequantize(tensor_bytes(mm, g, t), t.type_name).ravel()
+    sname = name[:-len(".weight")] + ".scale" if name.endswith(".weight") else name + ".scale"
+    ent = items.get(sname)
+    if ent is None:
+        raise ValueError("%s is NVFP4 but %s is missing; its scale cannot be folded in" % (name, sname))
+    sg, st, smm, _ = ent
+    scale = dequantize(tensor_bytes(smm, sg, st), st.type_name).ravel()
+    if scale.size == 1:
+        return values * float(scale[0])
+    if values.size % scale.size:
+        raise ValueError("%s: %d values do not split into %d expert scales" % (name, values.size, scale.size))
+    return (values.reshape(scale.size, -1) * scale.reshape(-1, 1)).reshape(-1)
+
+
+def q4k_bytes(values: np.ndarray) -> bytes:
+    """Flat F32 values (count a multiple of 256) -> block_q4_K bytes.  gguf-py ships no Q4_K quantizer,
+    so this is the plain ggml layout: fp16 d/dmin, the 12 packed sub-scales, then 128 nibble bytes."""
+    x = np.ascontiguousarray(values, dtype=np.float32).reshape(-1, 256)
+    nb = x.shape[0]
+    sub = x.reshape(nb, 8, 32)
+    lo = sub.min(-1)
+    hi = sub.max(-1)
+    shift = np.maximum(0.0, -lo)
+    scale = (hi + shift) / 15.0
+    max_scale = scale.max(-1)
+    max_min = shift.max(-1)
+    d16 = (max_scale / 63.0).astype(np.float16)
+    dmin16 = (max_min / 63.0).astype(np.float16)
+    d = d16.astype(np.float32)
+    dmin = dmin16.astype(np.float32)
+    d_safe = np.where(d > 0, d, 1.0)
+    dmin_safe = np.where(dmin > 0, dmin, 1.0)
+    sc = np.clip(np.rint(scale / d_safe[:, None]), 0, 63).astype(np.uint8)
+    m = np.clip(np.rint(shift / dmin_safe[:, None]), 0, 63).astype(np.uint8)
+    sc = np.where(d[:, None] > 0, sc, 0).astype(np.uint8)
+    m = np.where(dmin[:, None] > 0, m, 0).astype(np.uint8)
+    denom = d[:, None] * sc
+    numer = sub + (dmin[:, None] * m)[:, :, None]
+    q = np.zeros_like(numer)
+    nz = denom > 0
+    q[nz] = np.clip(np.rint(numer[nz] / denom[nz][:, None]), 0, 15)
+    q = q.astype(np.uint8).reshape(nb, 256)
+
+    scales = np.zeros((nb, 12), dtype=np.uint8)
+    for j in range(8):
+        ls, lm = sc[:, j], m[:, j]
+        if j < 4:
+            scales[:, j] = ls
+            scales[:, j + 4] = lm
+        else:
+            scales[:, j + 4] = (ls & 0x0F) | ((lm & 0x0F) << 4)
+            scales[:, j - 4] |= ((ls >> 4) << 6)
+            scales[:, j] |= ((lm >> 4) << 6)
+
+    g = q.reshape(nb, 4, 2, 32)
+    qs = (g[:, :, 0, :] | (g[:, :, 1, :] << 4)).astype(np.uint8).reshape(nb, 128)
+
+    out = np.empty((nb, 144), dtype=np.uint8)
+    out[:, 0:2] = np.ascontiguousarray(d16).view(np.uint8).reshape(nb, 2)
+    out[:, 2:4] = np.ascontiguousarray(dmin16).view(np.uint8).reshape(nb, 2)
+    out[:, 4:16] = scales
+    out[:, 16:144] = qs
+    return out.tobytes()
 
 
 class Model:
@@ -320,6 +416,12 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False, arch: st
         for name, (g, t, mm, _) in items.items():
             if is_expert(t.name) or t.name in NOT_IN_PACK:
                 continue
+            # an NVFP4 tensor's `.scale` sidecar is folded into its values below; the sidecar itself
+            # is not a tensor the engine reads, so it earns no row of its own
+            if t.name.endswith(".scale"):
+                wname = t.name[:-len(".scale")] + ".weight"
+                if wname in items and items[wname][1].type_name == NVFP4:
+                    continue
             if block_count is not None and name.startswith("blk."):
                 il = name.split(".")[1]
                 if il.isdigit() and int(il) >= block_count:
@@ -334,9 +436,23 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False, arch: st
             ne0, ne1 = index_shape(t.shape)
             convert = compat_bf16 and needs_bf16(t.name, t.type_name, arch) and t.type_name != "BF16"
             to_f16 = dense_source_f16(t.name, t.type_name)
-            if t.type_name in FLOAT or convert:
+            # an NVFP4 shared-expert projection cannot be served natively (no NVFP4 dot in the engine);
+            # it takes the resident-F16 dense form, exactly like a BF16 source tensor does
+            nvfp4_dense = (t.type_name == NVFP4 and name.startswith("blk.")
+                           and name.endswith(DENSE_PROJECTIONS))
+            if t.type_name in FLOAT or convert or nvfp4_dense:
                 raw = tensor_bytes(mm, g, t).tobytes()
-                if to_f16:
+                if nvfp4_dense:
+                    values = nvfp4_scaled_values(items, t.name, t, mm, g)
+                    if not np.isfinite(values).all():
+                        raise ValueError(f"{t.name}: non-finite NVFP4 values")
+                    narrowed = values.astype(np.float16)
+                    if not np.isfinite(narrowed).all():
+                        raise ValueError(f"{t.name}: NVFP4 values outside the F16 range")
+                    raw = narrowed.tobytes()
+                    kind = "5"
+                    dense_f16.append({"name": t.name, "source_type": "NVFP4 (scale folded)", "bytes": len(raw)})
+                elif to_f16:
                     # BF16 bits -> F32 -> F16 (round to nearest even).  Exact for every normal F16 range
                     # value; a magnitude below F16's smallest subnormal becomes 0, and above 65504 raises.
                     bits = np.frombuffer(raw, dtype=np.uint16)
@@ -349,10 +465,32 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False, arch: st
                     raw = narrowed.tobytes()
                     kind = "5"
                     dense_f16.append({"name": t.name, "source_type": "BF16", "bytes": len(raw)})
+                elif t.name == "blk.1.ple_conv1d.weight" and t.type_name in ("BF16", "F32"):
+                    # the engine's PLE block reads this one tensor as F16 bits (PleWeights::conv1d_f16);
+                    # a BF16 source copied through would be reinterpreted as F16 and scramble layer 1
+                    if t.type_name == "BF16":
+                        bits = np.frombuffer(raw, dtype=np.uint16)
+                        values = (bits.astype(np.uint32) << 16).view(np.float32)
+                    else:
+                        values = np.frombuffer(raw, dtype=np.float32)
+                    if not np.isfinite(values).all():
+                        raise ValueError(f"{t.name}: non-finite values")
+                    narrowed = values.astype(np.float16)
+                    if not np.isfinite(narrowed).all():
+                        raise ValueError(f"{t.name}: values outside the F16 range")
+                    raw = narrowed.tobytes()
+                    kind = "5"
+                    dense_f16.append({"name": t.name, "source_type": t.type_name + " (engine reads ple_conv1d as F16)",
+                                      "bytes": len(raw)})
                 elif convert:
-                    raw = bf16_bytes(np.frombuffer(raw, dtype=np.uint8), t.type_name)
+                    if t.type_name == NVFP4:
+                        raw = bf16_bytes_from_values(nvfp4_scaled_values(items, t.name, t, mm, g))
+                        source_type = "NVFP4 (scale folded)"
+                    else:
+                        raw = bf16_bytes(np.frombuffer(raw, dtype=np.uint8), t.type_name)
+                        source_type = t.type_name
                     kind = "4"
-                    converted.append({"name": t.name, "source_type": t.type_name, "bytes": len(raw)})
+                    converted.append({"name": t.name, "source_type": source_type, "bytes": len(raw)})
                 else:
                     kind = {"BF16": "4", "F16": "5", "F32": "2"}[t.type_name]
                 if not convert and arch == "qwen4exp" and t.type_name == "F32" and t.name.endswith(ROUTERS):
@@ -368,6 +506,10 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False, arch: st
                 pad = (-len(raw)) % ALIGN
                 fo.write(b"\0" * pad)
                 at += len(raw) + pad
+            elif t.type_name == NVFP4:
+                print("%s is NVFP4: not a dense projection, not on the BF16 list and not a routed expert, "
+                      "so no pack form covers it; refusing to write a native row the engine cannot serve" % t.name)
+                return 1
             elif arch in ("glm5-next", "glm5next") and not name.endswith(GLM5NEXT_NATIVE_OK):
                 print("%s is %s: not on the BF16 upgrade list nor the glm5-next native set "
                       "(GLM5NEXT_NATIVE_OK); refusing to pack it silently" % (t.name, t.type_name))
@@ -390,7 +532,7 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False, arch: st
         print("compat-bf16: %d tensors, %.2f GiB; expert and PLE table bytes unchanged"
               % (len(converted), sum(t["bytes"] for t in converted) / 2**30))
     if dense_f16:
-        print("dense BF16 -> F16: %d tensors, %.2f GiB (the engine's resident-F16 projection path)"
+        print("dense -> F16: %d tensors, %.2f GiB (the engine's resident-F16 projection path)"
               % (len(dense_f16), sum(t["bytes"] for t in dense_f16) / 2**30))
     return 0
 
@@ -469,7 +611,8 @@ def main() -> int:
                     help="dequantize small non-native projections to BF16 for ordinary Qwen4Exp GGUFs "
                          "(rounds weights; leaves experts and the PLE table unchanged)")
     ap.add_argument("--experts-bin", action="store_true",
-                    help="also write experts.bin (the engine otherwise reads the experts from the GGUF itself)")
+                    help="also write experts.bin (the engine otherwise reads the experts from the GGUF itself; "
+                         "for NVFP4 gate/up it holds the Q4_K requantization the engine otherwise makes per stage)")
     a = ap.parse_args()
     if a.compat_bf16 and a.base:
         ap.error("--compat-bf16 cannot reuse --base dense weights")
@@ -555,14 +698,36 @@ def main() -> int:
         print("the routers disagree on the expert count; a per-layer pruned model cannot be packed")
         return 1
     layout, offset = [], 0
+    nvfp4_expert_layers = 0
     for l in moe_layers:
         ts = [T["blk.%d.ffn_%s_exps.weight" % (l, r)] for r in ROLES]
-        per = [t.expected_bytes() // n_expert for t in ts]
+        per_src = [t.expected_bytes() // n_expert for t in ts]
+        per, tys = [], []
+        for t in ts[:2]:
+            if t.type_name == NVFP4:
+                # requantized to Q4_K in experts.bin below (scale folded in); 144 B per 256 values is
+                # the same 0.5625 B/value NVFP4 occupies, so the blob size does not move
+                elems = t.elements // n_expert
+                if elems % 256:
+                    print("%s: %d values per expert is not a multiple of 256; cannot requantize NVFP4 to Q4_K"
+                          % (t.name, elems))
+                    return 1
+                per.append(elems // 256 * 144)
+                # with --experts-bin the blob in the file is Q4_K; without it the engine converts the
+                # GGUF's NVFP4 slices to Q4_K as it stages them (same byte count), so the layout names
+                # the source type and no 18 GiB experts.bin duplicate is written
+                tys.append(Q4_K_TYPE if a.experts_bin else t.type_id)
+                nvfp4_expert_layers += 1
+            else:
+                per.append(t.expected_bytes() // n_expert)
+                tys.append(t.type_id)
+        per.append(per_src[2])
+        tys.append(ts[2].type_id)
         # Gate and up may differ in type: a mixed-quant model (Apex-35B keeps IQ3_S gate with Q5_K up and
         # down in its last MoE layer) is legal.  The blob is still [gate rows | up rows | down rows], and the
         # engine reads the up rows with up_type and its own row stride (native_experts.txt v5).
         blob = per[0] + per[1] + per[2]
-        layout.append((l, ts[0].type_id, ts[1].type_id, ts[2].type_id, offset, blob, ts))
+        layout.append((l, tys[0], tys[1], tys[2], offset, blob, ts))
         offset += blob * n_expert
     with open(out / "native_experts.txt", "w", encoding="utf-8", newline="\n") as fo:
         straddle = any(len({w[3] for w in (model.where[t.name] for t in ts)}) != 1
@@ -597,24 +762,40 @@ def main() -> int:
                 names = [s.name for s in shards]
                 fo.write("%d %s %d %d %d %d %d %s\n"
                          % (l, tys, off, blob, *offs, " ".join(names)))
-    if a.skip_experts or not a.experts_bin:
+    # NVFP4 gate/up experts are converted to Q4_K by the engine as it stages them from the GGUF, so
+    # experts.bin is written only when asked for (--experts-bin: the requantized copy, for the mmap path)
+    write_experts_bin = a.experts_bin
+    if a.skip_experts or not write_experts_bin:
         if (out / "experts.bin").exists() and not a.experts_bin:
             print("note: %s/experts.bin exists; the engine reads it instead of the GGUF" % out)
+        elif nvfp4_expert_layers:
+            print("NVFP4 experts: left in the GGUF (the engine converts them to Q4_K as it stages them; "
+                  "no experts.bin written)")
         return 0
     path = out / "experts.bin"
-    if path.exists() and path.stat().st_size == offset:
+    # a requantized blob is the same size as the NVFP4 one it replaces, so a stale experts.bin from an
+    # older pack of this file has exactly the right size and exactly the wrong bytes: never keep it
+    if path.exists() and path.stat().st_size == offset and not nvfp4_expert_layers:
         print("experts.bin exists with the right size; not rewritten")
         return 0
     with open(path, "wb") as fo:
         for l, gt, ut, dt, off, blob, ts in layout:
-            parts = [model.bytes(t.name).reshape(n_expert, -1) for t in ts]
+            parts = []
+            for role, t in enumerate(ts):
+                if role < 2 and t.type_name == NVFP4:
+                    tg, _, tmm, _ = model.where[t.name]
+                    enc = q4k_bytes(nvfp4_scaled_values(model.where, t.name, t, tmm, tg))
+                    parts.append(np.frombuffer(enc, dtype=np.uint8).reshape(n_expert, -1))
+                else:
+                    parts.append(model.bytes(t.name).reshape(n_expert, -1))
             chunk = np.concatenate(parts, axis=1)          # (n_expert, blob): gate | up | down per expert
             assert chunk.shape == (n_expert, blob)
             fo.write(chunk.tobytes())
             if l % 8 == 0:
                 print("  layer %2d  %-8s/%-7s blob %8d  at %.2f GiB" % (l, ts[0].type_name, ts[2].type_name, blob,
                                                                         off / 2**30), flush=True)
-    print("experts.bin: %d layers, %.2f GiB" % (n_layers, offset / 2**30))
+    print("experts.bin: %d layers, %.2f GiB%s" % (n_layers, offset / 2**30,
+          "; NVFP4 gate/up requantized to Q4_K with .scale folded in" if nvfp4_expert_layers else ""))
     return 0
 
 

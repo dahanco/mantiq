@@ -703,6 +703,15 @@ CALL_END = "</tool_call>"
 FUNC_START = "<function="                       # Qwen's form: <function=NAME><parameter=P>V</parameter>...</function>
 ARG_KEY, ARG_KEY_END = "<arg_key>", "</arg_key>"   # GLM's form: NAME<arg_key>K</arg_key><arg_value>V</arg_value>...
 ARG_VAL, ARG_VAL_END = "<arg_value>", "</arg_value>"
+_SHORT_OPEN = re.compile(r"<([A-Za-z_][A-Za-z0-9_.-]*)>")   # Qwen4's shorthand: <P>V</P> for a declared parameter
+_FUNC_NAME = re.compile(r"<function=([^\s<>/]+)")          # the name token after `<function=` (a `>` may never come)
+
+
+def _bool_text(value: str):
+    """A boolean parameter's text as a bool: `true`/`false` in any case (a model writes `True` and the JSON
+    decoding that follows would otherwise hand the client the string, which boolean parameters reject)."""
+    lv = value.strip().lower()
+    return (lv == "true") if lv in ("true", "false") else None
 
 
 def _arg_value(value: str, declared) -> object:
@@ -710,6 +719,10 @@ def _arg_value(value: str, declared) -> object:
     parses (numbers, booleans, objects, arrays), else as written."""
     if declared == "string":
         return value
+    if declared == "boolean":
+        b = _bool_text(value)
+        if b is not None:
+            return b
     try:
         return json.loads(value)
     except ValueError:
@@ -720,8 +733,78 @@ def call_name(body: str) -> str:
     """The tool name of a call body (the text between <tool_call> and </tool_call>), in either form."""
     body = body.strip()
     if body.startswith(FUNC_START):
-        return body[len(FUNC_START):].split(">", 1)[0]
+        return body[len(FUNC_START):].split(">", 1)[0].strip()
     return body.split("<", 1)[0].strip()
+
+
+def _qwen_name(raw: str) -> str:
+    """A Qwen function name as written between `<function=` and `>`: trimmed, or "" when it cannot be a name (empty,
+    or it swallowed the next tag because the `>` after the name was never written: `edit<parameter=path`)."""
+    name = raw.strip()
+    if not name or any(c in name for c in "<>\n\r\t "):
+        return ""
+    return name
+
+
+def _resolve_param(pname: str, props: dict) -> str:
+    """The declared parameter `pname` is, or an obvious alias of it: a model that writes `old_string` for a schema's
+    `oldString` (or `filePath` for `path`, `command` for `code`) means that parameter, and sending the alias on
+    loses the call at the client ("oldString: Missing key").  An exact declared name always wins; with no declared
+    match the name is returned as written."""
+    if not props or pname in props:
+        return pname
+    def norm(s: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", s.lower())
+    n = norm(pname)
+    matches = [k for k in props if norm(k) == n]
+    if len(matches) == 1:
+        return matches[0]
+    if n in ("filepath", "filename", "file") and "path" in props:
+        return "path"
+    if n in ("command", "shell", "cmd", "script", "code"):
+        for cand in ("command", "code", "cmd", "shell", "script"):
+            if cand in props:
+                return cand
+    if n in ("code", "query", "search", "text", "keyword", "pattern") and "pattern" in props:
+        return "pattern"                        # a grep called with its search text in `code`/`query`/...
+    if n in ("skillid", "skillname", "skill") and "id" in props:
+        return "id"                             # a skill call with its id in `skill_id`/`skill`
+    if n in ("oldtext", "oldstringtext") and "oldString" in props:
+        return "oldString"                      # an edit called with `oldText` for `oldString`
+    if n in ("newtext", "newstringtext") and "newString" in props:
+        return "newString"
+    return pname
+
+
+def _edit1(a: str, b: str) -> bool:
+    """True when `a` and `b` are within one edit (a substitution, insertion or deletion) of each other."""
+    if a == b:
+        return True
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1:
+        return False
+    if la == lb:
+        return sum(x != y for x, y in zip(a, b)) <= 1
+    if la > lb:                                     # b is the shorter: one character of a is extra
+        a, b, la, lb = b, a, lb, la
+    i = j = 0
+    while i < la and j < lb:
+        if a[i] == b[j]:
+            i += 1
+        j += 1
+        if j - i > 1:
+            return False
+    return i == la
+
+
+def _schema_tool_name(name: str, schema) -> str:
+    """`name` in the schema's own case when the two differ only by case (`Edit` for `edit`): clients dispatch on the
+    exact declared name, so the model's casing must not lose the call either."""
+    want = (schema or {}).get("name") if isinstance(schema, dict) else None
+    if not want:
+        return name
+    want = str(want)
+    return want if name.casefold() == want.casefold() or _edit1(name.casefold(), want.casefold()) else name
 
 
 class MalformedToolCall(ValueError):
@@ -759,35 +842,74 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
             end = rest.find(ARG_VAL_END)
             value = rest[:end] if end >= 0 else rest
             rest = rest[end + len(ARG_VAL_END):] if end >= 0 else ""
+            key = _resolve_param(key, props)
             args[key] = _arg_value(value, (props.get(key) or {}).get("type"))
-        return ToolCall(name=name, arguments=args)
+        return ToolCall(name=_schema_tool_name(name, schema), arguments=args)
     if ">" not in body:
         raise MalformedToolCall(body)
-    name = body[len(FUNC_START):body.index(">")]
-    rest = body[body.index(">") + 1:]
+    name = _qwen_name(body[len(FUNC_START):body.index(">")])
+    if name:
+        name = _schema_tool_name(name, schema)
+        rest = body[body.index(">") + 1:]
+    else:
+        # The `>` after the name was never written (`<function=read\n</parameter>\n<parameter=path>...`): the
+        # name is the token after `=`, and the parameters still follow intact - read them from the first one.
+        m = _FUNC_NAME.match(body)
+        p = body.find("<parameter=", len(FUNC_START)) if m else -1
+        if not m or p < 0:
+            raise MalformedToolCall(body)            # no name, or nothing salvageable after it
+        name = _schema_tool_name(m.group(1), schema)
+        rest = body[p:]
     args = {}
-    while "<parameter=" in rest:
-        rest = rest[rest.index("<parameter=") + len("<parameter="):]
-        close = rest.find(">")
-        if close < 0 or "<" in rest[:close]:     # an unclosed <parameter= tag: malformed, as the other cases (#706)
-            raise MalformedToolCall(body)
-        pname = rest[:close]
-        rest = rest[close + 1:]
-        end = rest.find("</parameter>")
-        value = rest[:end] if end >= 0 else rest
-        rest = rest[end + len("</parameter>"):] if end >= 0 else ""
+    while True:
+        rest = rest.lstrip()
+        if not rest or rest.startswith("</function>") or rest.startswith("</tool_call>"):
+            break                                   # the call ended (or the body did)
+        if rest.startswith("<parameter="):
+            rest = rest[len("<parameter="):]
+            close = rest.find(">")
+            if close < 0 or "<" in rest[:close]:     # an unclosed <parameter= tag: malformed (#706)
+                raise MalformedToolCall(body)
+            pname = rest[:close]
+            key = _resolve_param(pname, props)
+            rest = rest[close + 1:]
+            # the value ends at </parameter>; a model that closes with the parameter's own name
+            # (`<parameter=oldString>...</oldString>`) is read the same way
+            ends = [(rest.find(tag), len(tag)) for tag in ("</parameter>", "</" + pname + ">")]
+            ends = [(i, n) for i, n in ends if i >= 0]
+            if ends:
+                end, size = min(ends)
+                value, rest = rest[:end], rest[end + size:]
+            else:
+                value, rest = rest, ""
+        else:
+            # <NAME>value</NAME> for a parameter the schema declares: the model's shorthand for
+            # <parameter=NAME>value</parameter> (Qwen4 wrote it for every parameter after the first)
+            m = _SHORT_OPEN.match(rest)
+            pname = m.group(1) if m else ""
+            key = _resolve_param(pname, props) if pname else ""
+            if not pname or key not in props:
+                raise MalformedToolCall(body)        # unknown markup: never send a half-parsed call
+            rest = rest[m.end():]
+            close_tag = "</" + pname + ">"
+            end = rest.find(close_tag)
+            if end < 0:
+                raise MalformedToolCall(body)        # an unclosed shorthand value
+            value, rest = rest[:end], rest[end + len(close_tag):]
         if value.startswith("\n"):
             value = value[1:]
         if value.endswith("\n"):
             value = value[:-1]
-        declared = (props.get(pname) or {}).get("type")
+        declared = (props.get(key) or {}).get("type")
         if declared == "string":
-            args[pname] = value
+            args[key] = value
+        elif declared == "boolean" and _bool_text(value) is not None:
+            args[key] = _bool_text(value)
         else:
             try:
-                args[pname] = json.loads(value)
+                args[key] = json.loads(value)
             except ValueError:
-                args[pname] = value
+                args[key] = value
     return ToolCall(name=name, arguments=args)
 
 
@@ -1196,10 +1318,34 @@ class OutputParser:
         self.sfirst = True
         self.sval_started = False
         self.sdeclared = {}
+        self.skey = ""               # the parameter whose value is being streamed (for its declared type)
         self.glm = False             # the call is in GLM's form (NAME<arg_key>..), not Qwen's (<function=NAME>..)
         self.vend = "</parameter>"   # what ends the value being streamed
+        self.vend_alt = None         # ... and the parameter's own close tag (`</oldString>` after `<parameter=oldString>`)
+
+    def _schema_for(self, name: str):
+        """The declared schema for `name`: exact, or the one declared tool _tool_name resolves it to."""
+        return self.schemas.get(self._tool_name(name))
+
+    def _tool_name(self, name: str) -> str:
+        """`name` in its declared form: exact, else the unique declared name differing only by case, else (outside
+        strict validation) the unique declared name within one edit - a weak model's `ggrep` for `grep`, written
+        again and again, is that tool and nothing else; an undeclared name the client would reject anyway is the
+        only thing this can change."""
+        if name in self.schemas:
+            return name
+        folded = [k for k in self.schemas if isinstance(k, str) and k.casefold() == name.casefold()]
+        if len(folded) == 1:
+            return folded[0]
+        if not self.strict_tools:
+            close = [k for k in self.schemas
+                     if isinstance(k, str) and len(k) >= 3 and _edit1(name.casefold(), k.casefold())]
+            if len(close) == 1:
+                return close[0]
+        return name
 
     def _start_call(self, name: str, out: list, args) -> None:
+        name = self._tool_name(name)
         self.scall = ToolCall(name=name, arguments={})
         if self.dsml is not None and "::" in name:
             self.scall.namespace = name.split("::", 1)[0]
@@ -1224,9 +1370,19 @@ class OutputParser:
                 if lead.startswith(FUNC_START):
                     a = rest.find(FUNC_START)
                     b = rest.find(">", a + len(FUNC_START))
-                    if b < 0:
-                        return out
-                    self._start_call(rest[a + len(FUNC_START):b], out, args)
+                    name = _qwen_name(rest[a + len(FUNC_START):b]) if b >= 0 else ""
+                    if not name:
+                        # the `>` after the name was never written: salvage the name token and resume at the
+                        # first `<parameter=` (the parameters still follow intact), or wait for more text
+                        m = _FUNC_NAME.match(rest[a:])
+                        p = rest.find("<parameter=", a) if m else -1
+                        if not m or p < 0:
+                            return out
+                        self._start_call(m.group(1), out, args)
+                        self.sp += p
+                        self.ss = "between"
+                        continue
+                    self._start_call(name, out, args)
                     self.sp += b + 1
                     self.ss = "between"
                 else:
@@ -1250,6 +1406,8 @@ class OutputParser:
                 if not after[v0:].startswith(ARG_VAL):
                     return out
                 pname = stripped[len(ARG_KEY):k1].strip()
+                pname = _resolve_param(pname, self.sdeclared)
+                self.skey = pname
                 args(("" if self.sfirst else ",") + json.dumps(pname) + ":")
                 self.sfirst = False
                 self.sp += (len(rest) - len(stripped)) + k1 + len(ARG_KEY_END) + v0 + len(ARG_VAL)
@@ -1268,10 +1426,13 @@ class OutputParser:
                     if b < 0:
                         return out
                     pname = stripped[11:b]
-                    args(("" if self.sfirst else ",") + json.dumps(pname) + ":")
+                    key = _resolve_param(pname, self.sdeclared)
+                    self.skey = key
+                    args(("" if self.sfirst else ",") + json.dumps(key) + ":")
                     self.sfirst = False
                     self.sp += b + 1
-                    if self.sdeclared.get(pname) == "string":
+                    self.vend, self.vend_alt = "</parameter>", "</" + pname + ">"
+                    if self.sdeclared.get(key) == "string":
                         args('"')
                         self.ss, self.sval_started = "str", False
                     else:
@@ -1281,7 +1442,21 @@ class OutputParser:
                     self.sp += len("</function>")
                     self.ss = "done"
                 else:
-                    return out          # a tag still arriving (or trailing text): wait
+                    m = _SHORT_OPEN.match(stripped)     # <NAME> for a parameter the schema declares
+                    pname = m.group(1) if m else ""
+                    key = _resolve_param(pname, self.sdeclared) if pname else ""
+                    if not pname or key not in self.sdeclared:
+                        return out          # a tag still arriving (or trailing text): wait
+                    self.skey = key
+                    args(("" if self.sfirst else ",") + json.dumps(key) + ":")
+                    self.sfirst = False
+                    self.sp += m.end()
+                    self.vend, self.vend_alt = "</" + pname + ">", None
+                    if self.sdeclared.get(key) == "string":
+                        args('"')
+                        self.ss, self.sval_started = "str", False
+                    else:
+                        self.ss = "raw"
             elif self.ss == "str":
                 if not self.sval_started:
                     if not rest:
@@ -1290,16 +1465,16 @@ class OutputParser:
                         self.sp += 1
                         rest = rest[1:]
                     self.sval_started = True
-                end = rest.find(self.vend)
+                end, size = self._value_end(rest)
                 if end >= 0:
                     value = rest[:end]
                     if value.endswith("\n") and not self.glm:
                         value = value[:-1]
                     args(json.dumps(value)[1:-1] + '"')
-                    self.sp += end + len(self.vend)
+                    self.sp += end + size
                     self.ss = "between"
                     continue
-                safe = len(rest) - self._hold(rest, (self.vend,))
+                safe = len(rest) - self._hold(rest, self._value_tags())
                 if safe > 0 and rest[safe - 1] == "\n" and not self.glm:   # may be the newline before </parameter>
                     safe -= 1
                 if safe > 0:
@@ -1310,10 +1485,10 @@ class OutputParser:
                 # DsmlRewriter's value: JSON string content between quotes as it is written (its closing quote comes
                 # with the end tag), or a string="false" value whole.  A value that is not complete yet is a string's:
                 # its pieces go out as they are (issue #403); one that arrives complete takes the raw path.
-                end = rest.find(self.vend)
+                end, size = self._value_end(rest)
                 if end >= 0 and self.sval_started:
                     args(rest[:end])                 # (its last piece and the closing quote)
-                    self.sp += end + len(self.vend)
+                    self.sp += end + size
                     self.ss = "between"
                     continue
                 if end >= 0:
@@ -1326,7 +1501,7 @@ class OutputParser:
                 self.sval_started = True
                 return out
             elif self.ss == "raw":
-                end = rest.find(self.vend)
+                end, size = self._value_end(rest)
                 if end < 0:
                     return out
                 value = rest[:end]
@@ -1339,11 +1514,28 @@ class OutputParser:
                     v = json.loads(value)
                 except ValueError:
                     v = value
+                    if self.sdeclared.get(self.skey) == "boolean":
+                        b = _bool_text(value)
+                        if b is not None:
+                            v = b
                 args(json.dumps(v, ensure_ascii=False))
-                self.sp += end + len(self.vend)
+                self.sp += end + size
                 self.ss = "between"
             else:
                 return out
+
+    def _value_tags(self) -> tuple[str, ...]:
+        """The tags that end the value being streamed."""
+        return (self.vend, self.vend_alt) if self.vend_alt else (self.vend,)
+
+    def _value_end(self, rest: str) -> tuple[int, int]:
+        """Where the value being streamed ends: (index, tag length) of the earliest end tag, or (-1, 0)."""
+        best = (-1, 0)
+        for tag in self._value_tags():
+            i = rest.find(tag)
+            if i >= 0 and (best[0] < 0 or i < best[0]):
+                best = (i, len(tag))
+        return best
 
     def _close_scan(self) -> list[Event]:
         """A streamed call that ended without a clean </function>: close its JSON so clients can still parse it."""
@@ -1488,7 +1680,7 @@ class OutputParser:
                 body = self.buf[:i]
                 self.buf = self.buf[i + len(CALL_END):]
                 try:
-                    call = parse_tool_call(body, self.schemas.get(call_name(body)))
+                    call = parse_tool_call(body, self._schema_for(call_name(body)))
                 except MalformedToolCall as e:
                     # a call that does not parse never fails the whole answer (#613: 24K tokens lost to one): one
                     # already announced goes out as written so far, marked incomplete (as one the output ended

@@ -236,6 +236,12 @@ bool native_fmt(int gu_type, int up_type, int d_type, int64_t n_embd, int64_t n_
               std::to_string(d_type) + " is not a ggml type";
         return false;
     }
+    // ModelOpt NVFP4 gate/up (type 40) has no dot product here; the GGUF staging paths convert each slice to
+    // Q4_K (with its .scale sidecar folded in) as they assemble it, so the blob - and every kernel - sees Q4_K.
+    // Both are 0.5625 bytes per value, so the row sizes below are the GGUF slice sizes either way.
+    int gu_src = -1, up_src = -1;
+    if (gu_type == 40) { gu_src = 40; gu_type = 12; }
+    if (up_type == 40) { up_src = 40; up_type = 12; }
     init_once();
     const ggml_type_traits_cpu* tg = traits(gu_type);
     const ggml_type_traits_cpu* tu = traits(up_type);
@@ -268,6 +274,8 @@ bool native_fmt(int gu_type, int up_type, int d_type, int64_t n_embd, int64_t n_
     f.gu_type = gu_type;
     f.up_type = up_type;
     f.d_type = d_type;
+    f.gu_src = gu_src;
+    f.up_src = up_src;
     f.gu_act = (int) tg->vec_dot_type;
     f.up_act = (int) tu->vec_dot_type;
     f.d_act = (int) td->vec_dot_type;

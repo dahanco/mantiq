@@ -1,4 +1,10 @@
-"""Bounded background Responses execution and credential-scoped SSE replay."""
+"""Bounded background Responses execution and credential-scoped SSE replay.
+
+Dispatch is by priority, then submission order: a job's priority (Responses
+service_tier, stamped server-side - see serve/sessioncache.tier_priority)
+puts priority work ahead of neutral work ahead of flex work, and equal
+priorities keep the FIFO order they had. The default priority 0 is the
+plain queue this was before tiers existed."""
 from collections import Counter, OrderedDict, deque
 from contextlib import contextmanager
 import copy
@@ -20,6 +26,7 @@ class BackgroundJobs:
         self._cv = threading.Condition(threading.RLock())
         self._workers, self._closed, self._metrics = [], False, Counter()
         self._readers = Counter()
+        self._seq = 0
 
     def _sweep(self):
         now = time.monotonic()
@@ -44,7 +51,7 @@ class BackgroundJobs:
         job["next"] += 1
         self._cv.notify_all()
 
-    def submit(self, owner, initial, inputs, work):
+    def submit(self, owner, initial, inputs, work, priority=0):
         size = len(json.dumps({"response": initial, "input": inputs}, ensure_ascii=False).encode())
         if size > self.limits["JOB_INPUT_BYTES"]:
             raise JobError(413, "background request exceeds the input snapshot limit")
@@ -58,6 +65,7 @@ class BackgroundJobs:
             if active >= self.limits["JOB_ENTRIES"] or owned >= self.limits["JOB_OWNER_ENTRIES"]:
                 raise JobError(429, "background queue is at capacity")
             job = {"owner": owner, "response": copy.deepcopy(initial), "input": inputs, "work": work,
+                   "priority": int(priority or 0), "seq": self._seq,
                    "events": deque(), "bytes": 0, "next": 0, "cancel": threading.Event(),
                    "cancel_requested": False, "done": False, "ended": None,
                    "deadline": time.monotonic() + self.limits["JOB_TIMEOUT_S"]}
@@ -65,6 +73,7 @@ class BackgroundJobs:
             while len(self._jobs) >= self.limits["JOB_ENTRIES"]:
                 victim = next(k for k, value in self._jobs.items() if value["done"])
                 del self._jobs[victim]
+            self._seq += 1
             self._jobs[key] = job
             self._queue.append(key)
             self._metrics["submitted"] += 1
@@ -133,7 +142,12 @@ class BackgroundJobs:
                 self._cv.wait_for(lambda: self._closed or self._queue)
                 if self._closed and not self._queue:
                     return
-                key = self._queue.popleft()
+                self._queue = deque(k for k in self._queue
+                                    if k in self._jobs and not self._jobs[k]["done"])
+                if not self._queue:
+                    continue
+                key = min(self._queue, key=lambda k: (-self._jobs[k].get("priority", 0), self._jobs[k].get("seq", 0)))
+                self._queue.remove(key)
                 job = self._jobs.get(key)
                 if job is None or job["done"]:
                     continue
@@ -269,5 +283,7 @@ class BackgroundJobs:
             return {**dict(self._metrics), "records": len(self._jobs),
                     "running": sum(j["response"]["status"] == "in_progress" for j in self._jobs.values()),
                     "queued": sum(j["response"]["status"] == "queued" for j in self._jobs.values()),
+                    "priority_queued": sum(not j["done"] and j.get("priority", 0) > 0 for j in self._jobs.values()),
+                    "sheddable_queued": sum(not j["done"] and j.get("priority", 0) < 0 for j in self._jobs.values()),
                     "readers": sum(self._readers.values()),
                     "event_bytes": sum(j["bytes"] for j in self._jobs.values())}

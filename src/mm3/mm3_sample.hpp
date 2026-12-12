@@ -29,6 +29,8 @@ struct Req {
     std::string file;       // GENI: the pictures
     std::vector<int> ids;
     int rid = -1;           // rid=N: the request's id (--parallel: every line it causes carries it)
+    std::vector<unsigned long long> keep;   // keep=<hash>,...: paused sessions' seams slot choice spares
+    int minreuse = 0;                       // minreuse=N: shared starts under N tokens count as none
 };
 
 inline bool penalised(const Req& r) {

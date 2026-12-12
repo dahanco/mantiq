@@ -577,6 +577,13 @@ private:
     void assemble_part(int64_t layer, int64_t expert, int part, uint8_t* dst) const;
     bool read_part_direct(int64_t layer, int64_t expert, int part, uint8_t* dst) const;
     bool direct_ = false;                  ///< every map has its O_DIRECT descriptor and stagers exist
+    std::vector<float> scales_;            ///< NVFP4 .scale sidecars folded in at stage time: per (layer, role 0/1)
+                                           ///< n_expert values; empty when no layer's gate/up is NVFP4
+    float scale_of(int64_t layer, int role, int64_t expert) const {
+        if (scales_.empty() || role < 0 || role > 1) return 1.0f;
+        const size_t i = ((size_t) layer * 2 + (size_t) role) * (size_t) n_expert_ + (size_t) expert;
+        return i < scales_.size() ? scales_[i] : 1.0f;
+    }
     std::vector<Map> maps_;
     std::vector<int> map_of_;              ///< per (layer, role): which map holds that role's experts (3 x n_layers)
     int64_t n_layers_ = 0, n_expert_ = 0;

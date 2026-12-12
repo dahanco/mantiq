@@ -26,7 +26,9 @@ inline constexpr size_t kNativeHBytes = 4096;
 /// `up_type` the UP's - a mixed-quant model (native_experts.txt v5) may differ there; when they are equal (v3/v4)
 /// `up_row == gu_row` and the layout is the single-type one.
 struct NativeFmt {
-    int gu_type = -1, up_type = -1, d_type = -1;   ///< ggml types of gate, up and down
+    int gu_type = -1, up_type = -1, d_type = -1;   ///< ggml types of gate, up and down (the blob's own types)
+    int gu_src = -1, up_src = -1;   ///< source GGUF type when a GGUF slice is converted into the blob at stage time
+                                    ///< (40 NVFP4 -> gu_type/up_type Q4_K, .scale folded in); -1 = the type itself
     int gu_act = -1, up_act = -1, d_act = -1;      ///< their vec_dot_type (the activation formats)
     int64_t n_embd = 0, n_ff = 0;
     size_t gu_row = 0, up_row = 0, d_row = 0;      ///< bytes per weight row

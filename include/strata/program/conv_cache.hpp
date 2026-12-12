@@ -26,8 +26,47 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace strata::program::conv_cache {
+
+/// Word-wise FNV-1a over a token prefix: the identity a checkpoint is protected by (the serve layer's
+/// `keep=` key carries these hashes for the paused sessions it wants kept). Word-wise, not byte-wise,
+/// so the Python side computes the same value in one pass over the ids without a byte loop.
+template <typename T>
+inline uint64_t token_hash(const T* ids, size_t n) {
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= (uint64_t) (uint32_t) ids[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+template <typename T>
+inline uint64_t token_hash(const std::vector<T>& ids) {
+    return token_hash(ids.data(), ids.size());
+}
+
+/// True when any prefix of `ids` hashes (token_hash) into the keep set: a conversation slot/sequence
+/// whose cached tokens start with a paused session's seam prompt. One rolling pass over the ids.
+template <typename T>
+inline bool prefix_hash_in(const T* ids, size_t n, const uint64_t* keep, size_t nkeep) {
+    if (keep == nullptr || nkeep == 0) return false;
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= (uint64_t) (uint32_t) ids[i];
+        h *= 1099511628211ull;
+        for (size_t j = 0; j < nkeep; ++j)
+            if (h == keep[j]) return true;
+    }
+    return false;
+}
+
+template <typename T>
+inline bool prefix_hash_in(const std::vector<T>& ids, const uint64_t* keep, size_t nkeep) {
+    return prefix_hash_in(ids.data(), ids.size(), keep, nkeep);
+}
 
 /// The index in `stamps` of the chain item to drop once the chain holds more than `cap` items.  `stamps`
 /// are the items' last-use stamps; the caller owns the chain and erases the returned index.  Pure and
@@ -36,6 +75,29 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap) {
     if (cap < 2 || n < 2) return 0;   // no room for root and leaf: the pin is off, the oldest leaves
     size_t v = 1;                     // the root (0) is pinned; least recent use among the rest
     for (size_t i = 2; i < n; ++i)
+        if (stamps[i] < stamps[v]) v = i;
+    return v;
+}
+
+/// As above, with per-item token hashes and a protected set (the serve layer's `keep=` hashes: the
+/// seam checkpoints of sessions paused on a tool call). A protected item is skipped while any
+/// unprotected candidate remains; if every candidate is protected the plain policy applies, so
+/// eviction always makes progress. With no protected set this is exactly the overload above.
+inline size_t eviction_victim(const uint64_t* stamps, const uint64_t* hashes,
+                              const uint64_t* keep, size_t nkeep, size_t n, int64_t cap) {
+    if (keep == nullptr || nkeep == 0 || hashes == nullptr) return eviction_victim(stamps, n, cap);
+    const auto protected_item = [&](size_t i) {
+        for (size_t j = 0; j < nkeep; ++j)
+            if (hashes[i] == keep[j]) return true;
+        return false;
+    };
+    const size_t first = (cap >= 2 && n >= 2) ? 1 : 0;   // the root stays pinned, as above
+    size_t v = SIZE_MAX;
+    for (size_t i = first; i < n; ++i)
+        if (!protected_item(i) && (v == SIZE_MAX || stamps[i] < stamps[v])) v = i;
+    if (v != SIZE_MAX) return v;
+    v = first;                                            // all candidates protected: plain LRU
+    for (size_t i = first + 1; i < n; ++i)
         if (stamps[i] < stamps[v]) v = i;
     return v;
 }

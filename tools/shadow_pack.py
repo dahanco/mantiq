@@ -18,7 +18,9 @@ answer quality. Build takes several minutes and writes about half the size of th
 """
 import argparse
 import ctypes
+import multiprocessing as mp
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -37,7 +39,7 @@ import gguf  # noqa: E402
 DEFAULT_DLL = r"C:\tmp3\ik_bin\ggml.dll"
 BLOCK_BYTES = {gguf.GGMLQuantizationType.Q2_K: 84, gguf.GGMLQuantizationType.Q3_K: 110,
                gguf.GGMLQuantizationType.Q4_K: 144, gguf.GGMLQuantizationType.Q5_K: 176,
-               gguf.GGMLQuantizationType.Q6_K: 210}
+               gguf.GGMLQuantizationType.Q6_K: 210, gguf.GGMLQuantizationType.NVFP4: 36}
 TARGET = gguf.GGMLQuantizationType.Q2_K
 TARGET_TYPE = 10        # GGML_TYPE_Q2_K
 QK = 256                # elements per K-quant block
@@ -85,6 +87,58 @@ def read_manifest(pack):
         import re
         n_expert = int(re.search(r"\d+", header[at + 10:]).group())
     return max(layers) + 1, n_expert
+
+
+def _build_layer(job):
+    """One layer's shadow blobs to its temp file: (layer, gguf, dll, n_expert, tmp_path) -> (layer, bytes)."""
+    layer, gguf_path, dll_path, n_expert, tmp_path = job
+    r = gguf.GGUFReader(str(gguf_path))
+    tensors = {t.name: t for t in r.tensors}
+    lib = ggml_lib(dll_path)
+    names = [f"blk.{layer}.ffn_{role}_exps.weight" for role in ("gate", "up", "down")]
+    ts = [tensors.get(n) for n in names]
+    if any(t is None for t in ts):
+        raise RuntimeError(f"layer {layer}: missing {[n for n, t in zip(names, ts) if t is None]}")
+    src_types = [t.tensor_type for t in ts]
+    if src_types[0] != src_types[1]:
+        raise RuntimeError(f"layer {layer}: gate/up have different types {src_types[:2]}")
+    arrays = [np.asarray(t.data) for t in ts]
+    if arrays[0].shape[1] != GU_ROWS or arrays[2].shape[1] != DOWN_ROWS:
+        raise RuntimeError(f"layer {layer}: unexpected expert shapes {[a.shape for a in arrays]}")
+    gu_row = ggml_row_bytes(2048)
+    d_row = ggml_row_bytes(512)
+    blob = GU_ROWS * gu_row * 2 + DOWN_ROWS * d_row
+    written = 0
+    with open(tmp_path, "wb") as f:
+        for e0 in range(0, n_expert, EXPERTS_PER_CHUNK):
+            e1 = min(n_expert, e0 + EXPERTS_PER_CHUNK)
+            n = e1 - e0
+            parts = []
+            for role in range(3):
+                qtype = gguf.GGMLQuantizationType(int(src_types[role]))
+                bb = BLOCK_BYTES.get(qtype)
+                if bb is None:
+                    raise RuntimeError(f"layer {layer}: unsupported source type {src_types[role]}")
+                raw = arrays[role][e0:e1].reshape(-1, bb)
+                floats = gguf.quants.dequantize(raw, qtype).astype(np.float32)
+                if role < 2 and int(src_types[role]) == int(gguf.GGMLQuantizationType.NVFP4):
+                    sname = f"blk.{layer}.ffn_{'gate' if role == 0 else 'up'}_exps.scale"
+                    st = tensors.get(sname)
+                    if st is None:
+                        raise RuntimeError(f"layer {layer}: NVFP4 but {sname} is missing")
+                    sc = np.asarray(st.data, dtype=np.float32).ravel()
+                    if sc.size != 1 and sc.size < e1:
+                        raise RuntimeError(f"layer {layer}: {sname} has {sc.size} values for {n_expert} experts")
+                    floats = floats.reshape(n, GU_ROWS, -1)
+                    floats = floats * (float(sc[0]) if sc.size == 1 else sc[e0:e1].reshape(n, 1, 1))
+                    floats = floats.reshape(-1, 2048)
+                q = quantize(lib, floats, 2048 if role < 2 else 512)
+                parts.append(q.reshape(n, GU_ROWS if role < 2 else DOWN_ROWS, -1))
+            for i in range(n):
+                for p in parts:
+                    f.write(p[i].tobytes())
+            written += n * blob
+    return layer, written
 
 
 def build(args):
@@ -136,6 +190,19 @@ def build(args):
                         raise RuntimeError(f"layer {layer}: unsupported source type {src_types[role]}")
                     raw = arrays[role][e0:e1].reshape(-1, bb)
                     floats = gguf.quants.dequantize(raw, qtype).astype(np.float32)
+                    if role < 2 and int(src_types[role]) == int(gguf.GGMLQuantizationType.NVFP4):
+                        # ModelOpt NVFP4: the .scale sidecar is a per-expert multiplier the dequantizer
+                        # does not apply (same folding iq_pack.py does for the dense tensors)
+                        sname = f"blk.{layer}.ffn_{'gate' if role == 0 else 'up'}_exps.scale"
+                        st = tensors.get(sname)
+                        if st is None:
+                            raise RuntimeError(f"layer {layer}: NVFP4 but {sname} is missing")
+                        sc = np.asarray(st.data, dtype=np.float32).ravel()
+                        if sc.size != 1 and sc.size < e1:
+                            raise RuntimeError(f"layer {layer}: {sname} has {sc.size} values for {n_expert} experts")
+                        floats = floats.reshape(n, GU_ROWS, -1)
+                        floats = floats * (float(sc[0]) if sc.size == 1 else sc[e0:e1].reshape(n, 1, 1))
+                        floats = floats.reshape(-1, 2048)
                     q = quantize(lib, floats, 2048 if role < 2 else 512)
                     parts.append(q.reshape(n, GU_ROWS if role < 2 else DOWN_ROWS, -1))
                 for i in range(n):

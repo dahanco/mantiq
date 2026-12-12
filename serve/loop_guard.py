@@ -69,6 +69,9 @@ PENALTY_MIN_N = 256     # its window (penalty_last_n): 2 x the period, at least 
 PENALTY_EXTRA = 512     # it applies to the next 2 x period + this many tokens, then the request's own sampling again
 PENALTY_N_MAX = 4096    # (the engines count at most this many: server.PENALTY_WINDOW_MAX)
 DEGENERATE_ANSWER_RUN = 6  # the same answer token this many times in a row is a husk ("N N N ..."), held then stopped
+NEAR_MIN_CHARS = 40        # a repeated prose sentence at least this long counts for the near-repeat guard (below)
+NEAR_REPS_THINK = 4        # ... this many times in the thinking (counting the first) ...
+NEAR_REPS_ANSWER = 3       # ... or this many in the answer, and the guard acts as it does on an exact loop
 
 PENALTY, CLOSE_THINKING, STOP = "penalty", "close_thinking", "stop"
 
@@ -263,7 +266,9 @@ class LoopGuard:
 # penalty, once a call.  Outside tool calls nothing changes.
 _TOOL_OPEN = re.compile(r"<tool_call>|<｜DSML｜\s*(?:tool_)?calls[^>]*>")
 _TOOL_CLOSE = re.compile(r"</tool_call>|</｜DSML｜\s*(?:tool_)?calls\s*>")
+_NEAR_BOUNDARY = re.compile(r"[.!?][ \t\r\n]+(?=[A-Z0-9\"'(\[])")   # a sentence end the near-repeat guard cuts at
 _TAIL = 48              # the text kept to find a marker split across tokens
+NEAR_BUF_MAX = 8000     # the near-repeat guard's rolling text (one long sentence is far shorter)
 
 
 class ToolSafeGuard(LoopGuard):
@@ -279,11 +284,19 @@ class ToolSafeGuard(LoopGuard):
         self.call_n = 0                         # the tokens written in the tool call now
         self.since_tool = 1 << 60               # the tokens written since the last one in a tool call
         self.tail = ""
+        self._last_piece = ""                   # token t's text (the near-repeat guard reads it after the exact check)
+        self._near_buf = ""                     # the current sentence/line being accumulated outside tool calls
+        self._near_pending = False              # a `.!?`/newline has arrived: a boundary may now be complete
+        self._near_phase = None                 # "thinking"/"answer": the phase _near_buf and its counts belong to
+        self._near_counts = {"thinking": {}, "answer": {}}
+        self._near_hits = {"thinking": 0, "answer": 0}
 
     def _follow(self, t: int) -> bool:
         """Read token t's text for the markers; True when it is in a tool call (or ends one)."""
         was = self.in_tool
-        buf = self.tail + (self.piece(t) or "")
+        piece_text = self.piece(t) or ""
+        self._last_piece = piece_text
+        buf = self.tail + piece_text
         while True:
             m = (_TOOL_CLOSE if self.in_tool else _TOOL_OPEN).search(buf)
             if m is None:
@@ -295,6 +308,77 @@ class ToolSafeGuard(LoopGuard):
         self.tail = buf[-_TAIL:]
         return was or self.in_tool
 
+    @staticmethod
+    def _take_unit(buf: str):
+        """The first complete sentence/line in `buf` and the rest: a line, or a sentence ending at `.!?` followed by
+        the next sentence's start.  (None, buf) while the current unit is still arriving."""
+        nl = buf.find("\n")
+        m = _NEAR_BOUNDARY.search(buf)
+        sent_end = m.start() + 1 if m else -1
+        if nl >= 0 and (sent_end < 0 or nl <= sent_end):
+            return buf[:nl], buf[nl + 1:]
+        if m:
+            return buf[:sent_end], buf[m.end():]
+        return None, buf
+
+    def _near_seen(self, unit: str, phase: str, written) -> Action | None:
+        """One completed prose unit outside a tool call: the same long sentence again and again (not back to back,
+        so the exact detector cannot see it) is a loop all the same - act on it as on one: the short penalty, then
+        closing the thinking / ending the answer.  Short units and code-shaped lines never count."""
+        key = " ".join(unit.split()).lower().strip().strip(".!?")
+        if len(key) < NEAR_MIN_CHARS or len(key.split()) < 6:
+            return None
+        if sum(c.isalpha() for c in key) < 0.55 * len(key):
+            return None
+        if key.startswith(("<", "ctx.", "const ", "function", "return ", "import ",
+                           "if (", "for (", "while (")) or "();" in key or "=>" in key or " = " in key:
+            return None
+        counts = self._near_counts[phase]
+        n = counts.get(key, 0) + 1
+        counts[key] = n
+        if n < (NEAR_REPS_THINK if phase == "thinking" else NEAR_REPS_ANSWER):
+            return None
+        self._near_hits[phase] += 1
+        self.hits[phase] += 1
+        if phase == "thinking":
+            kind = PENALTY if self._near_hits[phase] <= THINK_PENALTIES else CLOSE_THINKING
+        else:
+            kind = PENALTY if self._near_hits[phase] == 1 and sum(self._near_hits.values()) < STOP_AFTER else STOP
+        act = Action(kind, max(8, len(unit) // 4), float(n), 0, phase,
+                     written if written is not None else 0)
+        self.events.append(act)
+        return act
+
+    def _near_push(self, t: int, written) -> Action | None:
+        """Feed token t's text to the near-repeat check (outside tool calls only; the caller handles those)."""
+        if t == self.think_end or not self._last_piece:
+            return None
+        phase = "thinking" if self.in_think else "answer"
+        if phase != self._near_phase:                       # thinking closed (or opened): start counting again
+            self._near_phase, self._near_buf, self._near_pending = phase, "", False
+            self._near_counts[phase] = {}
+        self._near_buf += self._last_piece
+        if len(self._near_buf) > NEAR_BUF_MAX:
+            self._near_buf = self._near_buf[-NEAR_BUF_MAX // 2:]
+        if any(c in self._last_piece for c in ".!?\n"):
+            self._near_pending = True
+        if not self._near_pending:
+            return None
+        while True:
+            unit, rest = self._take_unit(self._near_buf)
+            if unit is None:
+                self._near_pending = any(c in self._near_buf for c in ".!?\n")
+                return None
+            self._near_buf = rest
+            act = self._near_seen(unit, phase, written)
+            if act is not None:
+                return act
+
+    def _near_clear(self) -> None:
+        """Start the near-repeat count over (an action was taken, or the phase changed under the server)."""
+        self._near_buf, self._near_phase, self._near_pending = "", None, False
+        self._near_counts = {"thinking": {}, "answer": {}}
+
     def push(self, t: int, written: int | None = None) -> Action | None:
         if self.piece is None:
             return super().push(t, written)
@@ -302,20 +386,38 @@ class ToolSafeGuard(LoopGuard):
         self.since_tool = 0 if inside else self.since_tool + 1
         self.call_n += self.in_tool
         act = super().push(t, written)
-        if act is None or (not inside and self.since_tool >= act.drop):
-            return act                          # (no loop, or one wholly outside the tool calls: as ever)
+        if inside:
+            self._near_buf, self._near_pending = "", False   # tool-call text never feeds the near-repeat count
+        if act is None:
+            return None if inside else self._near_push(t, written)
+        if not inside and self.since_tool >= act.drop:
+            return act                          # (a loop wholly outside the tool calls: as ever)
         self.events.pop()                       # a loop that touches a tool call: not counted, nothing dropped
         self.hits[act.where] -= 1
-        if not self.in_tool or self.tool_penalised or self.call_n < act.period + act.drop:
+        if not self.in_tool or self.call_n < act.period + act.drop:
             return None                         # (a loop of whole calls, or one this call began with: nothing)
+        if self.tool_penalised:
+            # The short penalty did not break it: the call is stuck, writing the same block again and again until
+            # the token limit (Qwen4 filled an edit's arguments like that to 8192 tokens).  End the answer there:
+            # tokens are never dropped inside a call (that would hand the client broken JSON), so what was written
+            # stays, but the server reports the answer as cut short ("length"), not as a finished call - a client
+            # runs an incomplete call's arguments at its peril; OpenCode, for one, refuses it and asks again.
+            act = Action(STOP, act.period, act.copies, 0, "tool call", act.at)
+            self.events.append(act)
+            return act
         self.tool_penalised = True              # (inside one call's text: only the penalty, the tokens stay)
         act = act._replace(kind=PENALTY, drop=0, where="tool call")
         self.events.append(act)
         return act
 
     def resume(self, kept: list[int], act: Action) -> None:
+        self._near_clear()
         self.since_tool = max(0, self.since_tool - act.drop)
         super().resume(kept, act)
+
+    def thinking_closed(self, kept: list[int]) -> None:
+        self._near_clear()
+        super().thinking_closed(kept)
 
 
 # ------------------------------------------------------------------------------------------------ across turns

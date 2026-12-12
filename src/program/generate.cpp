@@ -940,6 +940,7 @@ struct ConvCheckpoint {
     std::vector<ImgKey> imgs;     ///< the images among them
     std::vector<uint8_t> gdn, ple, tails;
     uint64_t used = 0;            ///< last-use stamp for the retention policy (conv_cache.hpp)
+    uint64_t hash = 0;            ///< token_hash(ids): the identity the serve layer's keep= protects
     std::vector<ConvCheckpoint> stage_parts;   ///< a layer split's later stages: their sessions' running state
 };
 
@@ -1462,8 +1463,11 @@ static int glm_pack_generate(const Options& o) {
         // never supersede it - it goes only as the least recently used (#179)
         bool prefix = false;
         uint64_t img = kNoImages;               // img_hash() of the pictures in `tokens`
+        uint64_t hash = 0;                      // token_hash(tokens): the identity the serve layer's keep= spares
     };
     std::vector<Slot> slots;
+    std::vector<uint64_t> req_keep;   // keep=<hash>,... of the current request: paused sessions' seams, skipped by eviction
+    int64_t req_minreuse = 0;         // minreuse=N: checkpoint mounts shorter than N tokens are not restored (the snapshot is exempt)
     uint64_t slot_clock = 0, slot_seq = 0;
     bool snap_in_slot = false;   // the model's snapshot is one of the slots, unchanged since
     const auto env_num = [](const char* k, double d) { const char* v = getenv(k); return v ? std::atof(v) : d; };
@@ -1602,6 +1606,7 @@ static int glm_pack_generate(const Options& o) {
             // .meta has no flag for it, its tokens tell (no user turn)
             slots.back().prefix = strata::core::is_system_prefix(slots.back().tokens, 154827);
             slots.back().img = fd.img;
+            slots.back().hash = strata::program::conv_cache::token_hash(slots.back().tokens);
         }
         if (slot_keep) {
             std::ostringstream m;
@@ -1627,7 +1632,16 @@ static int glm_pack_generate(const Options& o) {
         slots.erase(slots.begin() + (long) i);
     };
     const auto slot_lru = [&](size_t keep) {   // the least recently used slot other than `keep`
+        const auto spared = [&](const Slot& s) {   // a paused session's seam (the serve layer's keep=)
+            if (!s.hash) return false;
+            for (const uint64_t h : req_keep)
+                if (s.hash == h) return true;
+            return false;
+        };
         size_t lru = SIZE_MAX;
+        for (size_t i = 0; i < slots.size(); ++i)
+            if (i != keep && !spared(slots[i]) && (lru == SIZE_MAX || slots[i].used < slots[lru].used)) lru = i;
+        if (lru != SIZE_MAX) return lru;   // every candidate spared: the plain LRU still leaves
         for (size_t i = 0; i < slots.size(); ++i)
             if (i != keep && (lru == SIZE_MAX || slots[i].used < slots[lru].used)) lru = i;
         return lru;
@@ -1657,6 +1671,7 @@ static int glm_pack_generate(const Options& o) {
             slots.push_back({snap_tokens, "", bytes, ++slot_clock});
             slots.back().data = buf;
             slots.back().img = snap_img_hash;
+            slots.back().hash = strata::program::conv_cache::token_hash(slots.back().tokens);
             snap_in_slot = true;
             uint64_t total = 0;
             for (const auto& s : slots) total += s.bytes;
@@ -1699,6 +1714,7 @@ static int glm_pack_generate(const Options& o) {
         }
         slots.push_back({snap_tokens, path, bytes, ++slot_clock});
         slots.back().img = snap_img_hash;
+        slots.back().hash = strata::program::conv_cache::token_hash(slots.back().tokens);
         snap_in_slot = true;
         uint64_t total = 0;
         for (const auto& s : slots) total += s.bytes;
@@ -1785,6 +1801,7 @@ static int glm_pack_generate(const Options& o) {
     struct Ckpt {
         std::vector<int32_t> tokens;   // the conversation's first tokens the checkpoint holds the state after (empty: free)
         uint64_t used = 0;
+        uint64_t hash = 0;             // token_hash(tokens), for the serve layer's keep=
     };
     std::vector<Ckpt> ckpts;   // the bound context's (several conversations: each context's in turn, see bind_ctx)
     uint64_t ckpt_clock = 0;
@@ -1868,10 +1885,21 @@ static int glm_pack_generate(const Options& o) {
     // the state now (after prompt[0, p)) into a free or the least recently used checkpoint
     const auto ckpt_keep = [&](const std::vector<int32_t>& prompt, size_t p, bool from_snapshot = false) {
         if ((int) ckpts.size() < ckpt_max) ckpts.emplace_back();
-        size_t c = 0;
-        for (size_t i = 0; i < ckpts.size(); ++i) {
+        size_t c = SIZE_MAX;
+        for (size_t i = 0; i < ckpts.size(); ++i)
             if (ckpts[i].tokens.empty()) { c = i; break; }
-            if (ckpts[i].used < ckpts[c].used) c = i;
+        if (c == SIZE_MAX) {   // full: the least recently used checkpoint the serve layer did not spare (keep=)
+            const auto spared = [&](const Ckpt& k) {
+                if (k.tokens.empty() || !k.hash) return false;
+                for (const uint64_t h : req_keep)
+                    if (k.hash == h) return true;
+                return false;
+            };
+            for (size_t i = 0; i < ckpts.size(); ++i)
+                if (!spared(ckpts[i]) && (c == SIZE_MAX || ckpts[i].used < ckpts[c].used)) c = i;
+            if (c == SIZE_MAX)   // every checkpoint spared: the plain LRU
+                for (size_t i = 0; i < ckpts.size(); ++i)
+                    if (c == SIZE_MAX || ckpts[i].used < ckpts[c].used) c = i;
         }
         std::string e;
         ckpts[c].tokens.clear();
@@ -1881,6 +1909,7 @@ static int glm_pack_generate(const Options& o) {
             return;
         }
         ckpts[c].tokens.assign(prompt.begin(), prompt.begin() + (long) p);
+        ckpts[c].hash = strata::program::conv_cache::token_hash(ckpts[c].tokens);
         ckpts[c].used = ++ckpt_clock;
     };
     // A route that found a non-finite score (or an expert id out of range) means a NaN or an infinity in the state the
@@ -1946,7 +1975,8 @@ static int glm_pack_generate(const Options& o) {
                     std::equal(t.begin(), t.end(), prompt.begin()))
                     ck = c;
             }
-        const size_t ck_len = ck >= 0 ? ckpts[(size_t) ck].tokens.size() : 0;
+        size_t ck_len = ck >= 0 ? ckpts[(size_t) ck].tokens.size() : 0;
+        if (ck >= 0 && (int64_t) ck_len < req_minreuse) { ck = -1; ck_len = 0; }   // minreuse
         bool from_ckpt = false;
         if (snap_ok && snap_tokens.size() >= ck_len && model.snapshot_restore()) reuse = snap_tokens.size();
         if (reuse == 0 && ck >= 0) {
@@ -4387,6 +4417,8 @@ static int glm_pack_generate(const Options& o) {
             req_spec_n_min = -1;
             req_spec_cum = -1.0;
             req_bias.clear();
+            req_keep.clear();
+            req_minreuse = 0;
             std::string bias_err;
             int pen_n = 0;
             float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
@@ -4416,6 +4448,14 @@ static int glm_pack_generate(const Options& o) {
                 else if (k == "miss_skip_w") { req_msw = std::atof(v.c_str()); }
                 else if (k == "miss_skip_from") { req_msf = std::atoi(v.c_str()); }
                 else if (k == "rid") { req_rid = std::atoi(v.c_str()); }
+                else if (k == "keep") {   // keep=<hash>,...: paused sessions' seam checkpoints eviction spares
+                    for (size_t at = 0; at < v.size();) {
+                        const size_t comma = v.find(',', at);
+                        req_keep.push_back(std::strtoull(v.c_str() + at, nullptr, 10));
+                        if (comma == std::string::npos) break;
+                        at = comma + 1;
+                    }
+                }
                 else if (k == "spec") { req_spec = std::atoi(v.c_str()); }
                 else if (k == "spec_min_p") { req_spec_min_p = std::atof(v.c_str()); }
                 else if (k == "spec_n_min") { req_spec_n_min = std::atoi(v.c_str()); }
@@ -4440,6 +4480,7 @@ static int glm_pack_generate(const Options& o) {
                 }
                 // the penalties (#273), llama.cpp's: over the last penalty_last_n tokens the request's state was fed
                 // (its prompt, then what it wrote).  They do not choose between greedy and sampled
+                else if (k == "minreuse") { req_minreuse = std::atoll(v.c_str()); }
                 else if (k == "penalty_last_n") { pen_n = std::atoi(v.c_str()); }
                 else if (k == "penalty_repeat") { pen_repeat = std::strtof(v.c_str(), nullptr); }
                 else if (k == "penalty_freq") { pen_freq = std::strtof(v.c_str(), nullptr); }
@@ -7498,6 +7539,8 @@ int main(int argc, char** argv) {
         bool live_ok = false;
         std::vector<ConvCheckpoint> checks;
         uint64_t check_clock = 0;   // the checkpoints' LRU clock; creation and every use advance it
+        std::vector<uint64_t> req_keep;   // keep=<hash>,... of the current request: seam checkpoints of paused sessions, skipped by eviction
+        int64_t req_minreuse = 0;         // minreuse=N: checkpoint mounts shorter than N tokens are not restored (live continuation exempt)
         bool cvec_cached = true;   // the control vector's state the live session and the checkpoints were read with
         int64_t pp_total = 0, pp_from = 0, pp_next_check = 0;
         Clock::time_point pp_t0 = Clock::now();
@@ -7521,6 +7564,7 @@ int main(int argc, char** argv) {
                 if ((int64_t) c.ids.size() == L) { c.used = ++check_clock; return true; }
             ConvCheckpoint c;
             c.ids.assign(cur.begin(), cur.begin() + L);
+            c.hash = strata::program::conv_cache::token_hash(c.ids);
             c.imgs = imgs_below(req_imgs, L);
             if (parts != nullptr) {
                 if (parts->size() != stages.size() + 1) return false;
@@ -7540,11 +7584,15 @@ int main(int argc, char** argv) {
             c.used = ++check_clock;
             checks.push_back(std::move(c));
             while ((int) checks.size() > o.prompt_cache) {
-                std::vector<uint64_t> stamps;
+                std::vector<uint64_t> stamps, hashes;
                 stamps.reserve(checks.size());
-                for (const ConvCheckpoint& k : checks) stamps.push_back(k.used);
-                const size_t victim = strata::program::conv_cache::eviction_victim(stamps.data(), stamps.size(),
-                                                                                   o.prompt_cache);
+                hashes.reserve(checks.size());
+                for (const ConvCheckpoint& k : checks) {
+                    stamps.push_back(k.used);
+                    hashes.push_back(k.hash);
+                }
+                const size_t victim = strata::program::conv_cache::eviction_victim(
+                    stamps.data(), hashes.data(), req_keep.data(), req_keep.size(), stamps.size(), o.prompt_cache);
                 checks.erase(checks.begin() + (std::ptrdiff_t) victim);
             }
             return true;
@@ -8082,6 +8130,8 @@ int main(int argc, char** argv) {
             // tokens the answer starts (the next token is ID, the template's </think>)
             int64_t req_think_budget = 0, req_think_end = -1;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
+            req_keep.clear();   // keep=<hash>,...: paused sessions' seams this request's evictions spare
+            req_minreuse = 0;
             // tuning keys (setup's calibration measures settings without restarting the engine): the PCIe share of
             // the missed experts and the draft-probability floor, for this request only
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
@@ -8111,6 +8161,16 @@ int main(int argc, char** argv) {
                     else if (key == "spec_min_p") req_spec_min_p = std::clamp((double) fv, 0.0, 1.0);
                     else if (key == "think_budget") req_think_budget = std::max(0LL, std::atoll(tok.c_str() + eq + 1));
                     else if (key == "think_end") req_think_end = std::atoll(tok.c_str() + eq + 1);
+                    else if (key == "keep") {
+                        const std::string kv(tok.c_str() + eq + 1);
+                        for (size_t at = 0; at < kv.size();) {
+                            const size_t comma = kv.find(',', at);
+                            req_keep.push_back(std::strtoull(kv.c_str() + at, nullptr, 10));
+                            if (comma == std::string::npos) break;
+                            at = comma + 1;
+                        }
+                    }
+                    else if (key == "minreuse") req_minreuse = std::atoll(tok.c_str() + eq + 1);
                     // unknown keys are skipped: the ids start at the first token without '='
                 }
             }
@@ -8269,6 +8329,7 @@ int main(int argc, char** argv) {
                         from_live = false;
                     }
             }
+            if (!from_live && resume > 0 && resume < req_minreuse) resume = 0;   // minreuse: not worth its restore
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
             // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
             checks.erase(std::remove_if(checks.begin(), checks.end(), [&](const ConvCheckpoint& c) {
@@ -9819,6 +9880,8 @@ int main(int argc, char** argv) {
             // there - the llama.cpp prompt cache's behaviour, which one generation-seam checkpoint cannot give.
             std::vector<ConvCheckpoint> checks;
             uint64_t check_clock = 0;
+            std::vector<uint64_t> req_keep;   // keep=<hash>,... of the current request (see the other serve loop)
+            int64_t req_minreuse = 0;         // minreuse=N (see the other serve loop)
             // FULL CONVERSATION SNAPSHOTS.  The chain above only follows one branch of history: another
             // conversation overwrites the positional K/V, so its checkpoints cannot come back.  A snapshot keeps a
             // conversation's running state and the K/V cells it actually used, so it starts at ~64 MiB (the GDN
@@ -9920,16 +9983,22 @@ int main(int argc, char** argv) {
                     return;
                 }
                 c.ids.assign(hist.begin(), hist.end());
+                c.hash = strata::program::conv_cache::token_hash(c.ids);
                 c.used = ++check_clock;
                 const auto at = std::upper_bound(checks.begin(), checks.end(), p,
                     [](int64_t v, const ConvCheckpoint& q) { return v < (int64_t) q.ids.size(); });
                 checks.insert(at, std::move(c));
                 while ((int64_t) checks.size() > o.prompt_cache) {
-                    std::vector<uint64_t> stamps;
+                    std::vector<uint64_t> stamps, hashes;
                     stamps.reserve(checks.size());
-                    for (const auto& q : checks) stamps.push_back(q.used);
+                    hashes.reserve(checks.size());
+                    for (const auto& q : checks) {
+                        stamps.push_back(q.used);
+                        hashes.push_back(q.hash);
+                    }
                     const size_t victim = strata::program::conv_cache::eviction_victim(
-                        stamps.data(), stamps.size(), o.prompt_cache);
+                        stamps.data(), hashes.data(), req_keep.data(), req_keep.size(), stamps.size(),
+                        o.prompt_cache);
                     checks.erase(checks.begin() + (ptrdiff_t) victim);
                 }
                 std::fprintf(stderr, "mntq repl:   -> checkpoint at %lld (%s), %zu in chain\n",
@@ -10793,6 +10862,8 @@ int main(int argc, char** argv) {
                 unsigned long long req_seed = 0;
                 int req_open = 0;   // `open=<n>`: tokens the template's generation prompt wrote at the prompt's end
                 bool have_keys = false;
+                req_keep.clear();
+                req_minreuse = 0;
                 for (;;) {
                     while (endp != nullptr && *endp == ' ') ++endp;
                     char* const tok0 = endp;
@@ -10813,6 +10884,15 @@ int main(int argc, char** argv) {
                     else if (key == "top_k") req_top_k = std::atoi(val);
                     else if (key == "seed") req_seed = std::strtoull(val, nullptr, 10);
                     else if (key == "open") req_open = std::atoi(val);
+                    else if (key == "keep") {
+                        for (const char* at = val; *at;) {
+                            char* next = nullptr;
+                            req_keep.push_back(std::strtoull(at, &next, 10));
+                            if (next == nullptr || *next != ',') break;
+                            at = next + 1;
+                        }
+                    }
+                    else if (key == "minreuse") req_minreuse = std::atoll(val);
                     // a key this engine does not implement (penalties, the thinking budget, the tuning keys) is
                     // skipped, exactly as the artifact's serve does
                 }
@@ -10873,6 +10953,7 @@ int main(int argc, char** argv) {
                         if (match) { best = s_len; best_snap_i = i; from_snap = true; }
                     }
                     if (from_snap) from_live = false;
+                    if (!from_live && best >= 0 && best < req_minreuse) best = -1;   // minreuse
                     whole_prompt = (best < 0);
                     if (best >= 0) {
                         if (from_snap) {
