@@ -8,7 +8,7 @@ scripts if the checkout moves.
 ## Steps
 
 1. Set `VERSION` and commit it. Both `CMakeLists.txt` and the build stamps read that file.
-2. `release\build_release_182.bat` - configures and builds `build-cuda\Release\mntq.exe` and
+2. `release\build_release_198.bat` (or the matching version script) - configures and builds `build-cuda\Release\mntq.exe` and
    `build-cpu-portable\Release\mntq-cpu.exe` with `STRATA_PORTABLE=ON` (`/MT`).
 3. `powershell -File release\pack-portable-cpu.ps1` and `...\pack-portable-qwen4.ps1` - copy sources, engines, and
    the portable Python into `C:\tmp3\dist\Mantiq-Portable-CPU` and `...\Mantiq-Portable-CUDA` and write the

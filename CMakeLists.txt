@@ -24,7 +24,8 @@ endforeach()
 # STRATA_VERSION lives in a generated header included by the few TUs that report it
 # (src/program/generate.cpp, src/core/glm_fast_path.cu, src/ds4/ds4_model.cu), not in a global
 # compile definition: a VERSION bump then recompiles those TUs and relinks, instead of every TU
-# in every engine (the 1.9.7 bump rebuilt all three portable engines from scratch, ~90 minutes).
+# in every engine (the 1.9.7 bump rebuilt all three portable engines from scratch, ~90 minutes; the 1.9.8
+# bump only recompiled the reporting TUs).
 configure_file(${CMAKE_SOURCE_DIR}/cmake/version.hpp.in ${CMAKE_BINARY_DIR}/generated/strata/core/version.hpp @ONLY)
 include_directories(${CMAKE_BINARY_DIR}/generated)
 # Release strips dead code and debug symbols: /Gw + /Gy put each function and data item in its own section so
