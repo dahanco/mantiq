@@ -26,15 +26,13 @@ foreach ($d in @('third_party\beellama.cpp','third_party\exllamav3')) {
 
 # ---- one engine: the q4_lite build (Qwen4-35B-A3B and qwen35moe, whose baked dimensions are the same -
 # mntq.py picks build/mntq.exe for both when the user adds the model).
-foreach ($pair in @(@('build\mntq.exe', 'build'))) {
-    $engine = Join-Path $src $pair[0]
-    $folder = Join-Path $dst $pair[1]
-    if (-not (Test-Path $engine)) { throw "missing engine: $engine" }
-    New-Item -ItemType Directory -Path $folder -Force | Out-Null
-    Copy-Item $engine (Join-Path $folder 'mntq.exe')
-    foreach ($dll in @('cublas64_13.dll','cublasLt64_13.dll')) {
-        Copy-Item (Join-Path $cudaBin $dll) (Join-Path $folder $dll)
-    }
+$engine = Join-Path $src 'build\mntq.exe'
+$folder = Join-Path $dst 'build'
+if (-not (Test-Path $engine)) { throw "missing engine: $engine" }
+New-Item -ItemType Directory -Path $folder -Force | Out-Null
+Copy-Item $engine (Join-Path $folder 'mntq.exe')
+foreach ($dll in @('cublas64_13.dll','cublasLt64_13.dll')) {
+    Copy-Item (Join-Path $cudaBin $dll) (Join-Path $folder $dll)
 }
 
 # ---- the build stamp.  mntq.py's refresh_engine compares "src" against the packaged source hash and rebuilds when
