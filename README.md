@@ -200,7 +200,9 @@ The setup asks which model you want, downloads it, builds everything once, **sta
 at `http://127.0.0.1:7711`. Windows: `START-MNTQ.bat` instead of `./setup.sh`. Every option (GPUs, context, an existing
 model folder, remote access, ...) is a question the setup asks; Enter takes the recommended answer. A start with no
 terminal of its own opens one (its log stays readable there), and the dashboard opens in a fresh browser - a new window
-with an empty profile, so the page is never a cached copy from an earlier start.
+with an empty profile, so the page is never a cached copy from an earlier start. Starting a model from the Models page
+(Switch to this), changing its engine settings or updating reloads the page that asked for it when the server is back:
+one browser window, not a second one beside it.
 
 **Running Qwen4 in one command.** Download the
 [Qwen4-35B-A3B UD-Q4_K_M](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q4_K_M) GGUF, then add it

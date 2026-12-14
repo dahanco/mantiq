@@ -5197,7 +5197,7 @@ def external_server_command(cfg_path: Path, cfg: dict, a) -> tuple:
         cmd += ["--host", a.host]
     if a.api_key:
         cmd += ["--api-key", a.api_key]
-    if WIN or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+    if opens_browser():
         cmd.append("--open")
     here = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     ctx = arg("-c") or arg("--ctx-size") or arg("--context")
@@ -5311,7 +5311,7 @@ def server_command(cfg_path: Path, a) -> tuple:
         cmd += ["--api-key", a.api_key]
     if a.gpus or a.gpu is not None:                    # this start only, on these cards
         cmd += ["--gpu", str(a.gpus or a.gpu)]
-    if WIN or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+    if opens_browser():
         cmd.append("--open")                           # a desktop: the browser opens when the model is ready
     here = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     ctx = args[args.index("--max-context") + 1] if "--max-context" in args[:-1] else None
@@ -5554,7 +5554,7 @@ def serve_no_model(a, models: int = 0) -> int:
         cmd += ["--host", a.host]
     if a.api_key:
         cmd += ["--api-key", a.api_key]
-    if WIN or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+    if opens_browser():
         cmd.append("--open")                           # a desktop: the browser opens on the Models page
     say()
     say("  " + "-" * 100)
@@ -5708,9 +5708,18 @@ def after_server(rc: int, a) -> int:
         f"  {config.name}'s engine settings changed from the dashboard: starting Mantiq again with them ..."
         if why == "settings" else "  The port changed from the dashboard: starting Mantiq again on it ...")
     sys.stdout.flush()
+    # The page that asked for this start puts itself back when the server is: the Models page reloads into the model
+    # that now runs (models.js, watchRestart), the About page when an update compiled - so this start opens no second
+    # browser window beside it (MNTQ_NO_BROWSER, opens_browser).  A start again on ANOTHER port is the exception: the
+    # Port setting saved one and the page still on the old one cannot follow it, so that start opens the browser.
+    env = dict(os.environ)
+    if rc == UPDATE_EXIT or note_path is not None:
+        env["MNTQ_NO_BROWSER"] = "1"
+    else:
+        env.pop("MNTQ_NO_BROWSER", None)               # (a new port: this start opens the browser, even after one that did not)
     if WIN:
-        return subprocess.call(again)
-    os.execv(sys.executable, again)
+        return subprocess.call(again, env=env)
+    os.execve(sys.executable, again, env)
     return 0
 
 
@@ -9065,6 +9074,15 @@ def opens_dashboard(a) -> bool:
                 getattr(a, "speed_calibration", False) or getattr(a, "import_model", None) or
                 getattr(a, "add_local_model", None) or getattr(a, "add_dense_model", None) or
                 getattr(a, "refresh_profiles", False))
+
+
+def opens_browser() -> bool:
+    """Whether the server this start runs opens the dashboard in a browser.  A desktop, and not a start that takes
+    over from a page already showing Mantiq: `MNTQ_NO_BROWSER` marks the mntq.py that starts again for a switch, a
+    settings change, an update or a deleted last model (after_server), whose page reloads itself when the server is
+    back - one browser window, not a second one beside the page that asked for the start."""
+    return ((WIN or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+            and not os.environ.get("MNTQ_NO_BROWSER"))
 
 
 def _console_window() -> bool:
