@@ -38,12 +38,12 @@ dashboard, and an OpenAI-compatible API &mdash; all in one process, on one machi
 > ## ⚡ Try Mantiq right now &mdash; Windows prebuilt, zero build steps
 > Download, unzip, double-click `START-MNTQ.bat`. The first launch asks which model to fetch &mdash; no compiler, no CUDA toolkit, no Python install, nothing added to `PATH`.
 >
-> | Package | Get it (latest: v2.0.0) | Runs on |
+> | Package | Get it (latest: v2.0.1) | Runs on |
 > | --- | --- | --- |
 > | 🚀 **CUDA** &mdash; full speed | **[Mantiq-Portable-CUDA.zip](https://github.com/dahanco/mantiq/releases/latest/download/Mantiq-Portable-CUDA.zip)** (~580 MB; one engine in `build`, so Qwen4-35B-A3B and qwen35moe are included) | NVIDIA GPU, compute capability 7.5+, CUDA 13-capable driver |
 > | 💻 **CPU** &mdash; any 64-bit PC | **[Mantiq-Portable-CPU.zip](https://github.com/dahanco/mantiq/releases/latest/download/Mantiq-Portable-CPU.zip)** (~120 MB; runs Qwen4-35B-A3B natively) | AVX2 CPU, no GPU needed |
 >
-> Both ship the engine, Python and the dashboard; **models download on first start**. [All releases](https://github.com/dahanco/mantiq/releases) · [v2.0.0 checksums](https://github.com/dahanco/mantiq/releases/tag/v2.0.0)
+> Both ship the engine, Python and the dashboard; **models download on first start**. [All releases](https://github.com/dahanco/mantiq/releases) · [v2.0.1 checksums](https://github.com/dahanco/mantiq/releases/tag/v2.0.1)
 
 ## Measured speed: decode, same model, same PC
 
@@ -199,8 +199,9 @@ git clone https://github.com/dahanco/mantiq.git && cd mantiq
 The setup asks which model you want, downloads it, builds everything once, **starts the model**, and leaves a dashboard
 at `http://127.0.0.1:7711`. Windows: `START-MNTQ.bat` instead of `./setup.sh`. Every option (GPUs, context, an existing
 model folder, remote access, ...) is a question the setup asks; Enter takes the recommended answer. A start with no
-terminal of its own opens one (its log stays readable there), and the dashboard opens in a fresh browser - a new window
-with an empty profile, so the page is never a cached copy from an earlier start. Starting a model from the Models page
+terminal of its own opens one (its log stays readable there), and the dashboard opens in a new browser window on
+Mantiq's own profile - the page is served uncached on every start, while your chats and settings are kept between
+starts. Starting a model from the Models page
 (Switch to this), changing its engine settings or updating reloads the page that asked for it when the server is back:
 one browser window, not a second one beside it.
 

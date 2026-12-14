@@ -172,6 +172,12 @@ bool GlmMetal::Impl::borrow_ple_table() {
         cands.push_back(pth);
     }
     std::sort(cands.begin(), cands.end());
+    // a dedicated *PLE* sidecar (the `--no-ple` releases ship one) outranks unrelated model files
+    std::stable_partition(cands.begin(), cands.end(), [](const std::filesystem::path& p) {
+        std::string n = p.filename().string();
+        for (char& c : n) c = (char) std::tolower((unsigned char) c);
+        return n.find("ple") != std::string::npos;
+    });
     uint64_t need_rows = 0;
     for (size_t i = 0; i < g.ple_head_offsets.size() && i < g.ple_head_vocab.size(); ++i)
         need_rows = std::max(need_rows, g.ple_head_offsets[i] + g.ple_head_vocab[i]);

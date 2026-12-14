@@ -7435,13 +7435,63 @@ def validate_server_config(config_path, engine: str = "mock") -> tuple[list[str]
     return errors, warnings
 
 
+def dashboard_profile(exe) -> Path:
+    """The stable per-browser profile directory the dashboard window runs in (its chats and settings live in
+    that profile's IndexedDB/localStorage, so the profile must survive between starts or every start would
+    open with an empty chat list).  `MNTQ_DASHBOARD_PROFILE` overrides the location."""
+    override = os.environ.get("MNTQ_DASHBOARD_PROFILE", "").strip()
+    if override:
+        return Path(override).expanduser()
+    browser = "edge" if Path(exe).name.lower().startswith("msedge") else "chrome"
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        return base / "Mantiq" / "dashboard-profiles" / browser
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "Mantiq" / "dashboard-profiles" / browser
+    xdg = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(xdg) / "mntq" / "dashboard-profiles" / browser
+
+
+def _migrate_dashboard_profile(url: str, profile: Path) -> None:
+    """Carry the chats over into a brand-new stable profile from the newest throwaway one (the profile
+    earlier starts used: a fresh temp directory each time, whose IndexedDB no browser opens again once the
+    next start creates another).  Best effort only - the copied IndexedDB may miss a still-open browser's
+    newest writes, and a copy that cannot be read is simply skipped."""
+    if (profile / "Default").is_dir():
+        return
+    try:
+        parts = urlsplit(url)
+        origin = (f"{parts.scheme}_{parts.hostname}_"
+                  f"{parts.port or (443 if parts.scheme == 'https' else 80)}.indexeddb.leveldb")
+    except ValueError:
+        return
+    cands = sorted((p for p in Path(tempfile.gettempdir()).glob("mantiq-dashboard-*") if p.is_dir()),
+                   key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
+    for cand in cands:
+        src_db = cand / "Default" / "IndexedDB" / origin
+        if not src_db.is_dir():
+            continue
+        try:
+            dst_db = profile / "Default" / "IndexedDB" / origin
+            dst_db.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(src_db, dst_db, dirs_exist_ok=True)
+            src_ls = cand / "Default" / "Local Storage" / "leveldb"
+            if src_ls.is_dir():
+                shutil.copytree(src_ls, profile / "Default" / "Local Storage" / "leveldb", dirs_exist_ok=True)
+        except OSError:
+            continue
+        print(f"[mntq] dashboard chats carried over from {cand.name} into {profile}", flush=True)
+        return
+
+
 def open_dashboard(url: str) -> None:
-    """Open the dashboard in a browser, fresh - Mantiq's default opening behaviour.  On Windows, Chrome or Edge
-    gets a window with a throwaway profile: the page, its scripts and its styles are read again from the server on
-    every start, the way Ctrl+Shift+R forces them past a tab's cache, and the next start begins from an empty one
-    whatever the last one left.  Anything the page keeps in localStorage starts at its defaults there (the theme,
-    the colour scheme); the settings that matter are the server's.  Neither browser: the default one, a new window.
-    The first browser found is used and the call returns at once - nothing here waits for it to close."""
+    """Open the dashboard in a browser, in its own window - Mantiq's default opening behaviour.  On Windows,
+    Chrome or Edge gets a window on Mantiq's own stable profile (`dashboard_profile`): the page is served
+    `no-store` and its scripts/styles `no-cache`, so every start reads them fresh from the server (the way
+    Ctrl+Shift+R forces them past a tab's cache), while the chats and settings the page keeps in
+    IndexedDB/localStorage survive between starts.  `MNTQ_FRESH_BROWSER=1` restores the old throwaway
+    profile for one start.  Neither browser: the default one, a new window.  The first browser found is
+    used and the call returns at once - nothing here waits for it to close."""
     if sys.platform == "win32":
         exe = next((p for p in (
             r"%ProgramFiles%\Google\Chrome\Application\chrome.exe",
@@ -7452,7 +7502,12 @@ def open_dashboard(url: str) -> None:
             r"%LocalAppData%\Microsoft\Edge\Application\msedge.exe",
         ) if Path(os.path.expandvars(p)).is_file()), None)
         if exe is not None:
-            profile = Path(tempfile.mkdtemp(prefix="mantiq-dashboard-"))   # (a new one every start: no cache to reuse)
+            fresh = os.environ.get("MNTQ_FRESH_BROWSER") == "1"
+            profile = (Path(tempfile.mkdtemp(prefix="mantiq-dashboard-")) if fresh
+                       else dashboard_profile(exe))
+            if not fresh:
+                _migrate_dashboard_profile(url, profile)
+            profile.mkdir(parents=True, exist_ok=True)
             for old in Path(tempfile.gettempdir()).glob("mantiq-dashboard-*"):
                 try:                                    # (a profile a browser left behind a day ago: nothing uses it now)
                     if old.is_dir() and old != profile and time.time() - old.stat().st_mtime > 86400:

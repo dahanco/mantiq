@@ -7948,18 +7948,101 @@ def gguf_has_tensor(src, needle: str) -> bool:
         return False
 
 
-def qwen4_ple_gguf(src: Path, files: list) -> Path | None:
+def gguf_tensor(src, needle: str):
+    """The TensorInfo of a GGUF's tensor named exactly `needle` (else the first containing it), or None."""
+    if str(ROOT / "tools") not in sys.path:
+        sys.path.insert(0, str(ROOT / "tools"))
+    import gguf_reader as G
+    try:
+        hits = G.GGUFFile(Path(src)).find(needle)
+    except (OSError, ValueError, KeyError):
+        return None
+    return next((t for t in hits if t.name == needle), hits[0] if hits else None)
+
+
+# The per_layer_token_embd.weight row types the native CUDA/HIP engine's PLE table reads
+# (src/kernels/ngram.cpp PleTable::open). The ggml lanes (CPU/Metal/Vulkan) dequantize the
+# table with ggml's generic to_float, so they accept any quantized type - the type filter
+# below applies to the native lanes only.
+PLE_TABLE_TYPES = ("IQ4_NL", "Q8_0", "BF16")
+
+
+def qwen4_ple_gguf(src: Path, files: list, types: tuple | None = PLE_TABLE_TYPES) -> Path | None:
     """The GGUF that holds qwen4exp's per_layer_token_embd.weight when the model's own file does not.  The official
-    Qwen4 split keeps the table in its last shard; a REAP/pruned repack drops it entirely, so a *PLE*.gguf beside the
-    model is preferred and then any other .gguf beside it that carries the tensor.  None when none is found."""
-    if any(gguf_has_tensor(f, "per_layer_token_embd.weight") for f in files):
-        return files[-1]
+    Qwen4 split keeps the table in its last shard; a REAP/pruned repack - and the `--no-ple` mixed-precision
+    releases (Yanyun233's v4/v4.2 Pi-Agent GGUFs) - drop it from the model file entirely, so a dedicated
+    *PLE*.gguf sidecar beside the model is preferred, then the model's own shards, then any other .gguf
+    beside it.  A candidate counts only when its table fits this model's PLE geometry (the head dim and the
+    head_offsets/head_vocab_sizes layout, when the candidate carries them) and - on the native lanes, where
+    `types` is PLE_TABLE_TYPES - its table is stored in a type the engine reads: a sibling whose table is
+    Q5_0 (a full model of another quant kept in the same folder) must not be borrowed for the CUDA engine,
+    which refuses it at start.  None when no usable table is found."""
+    meta = gguf_metadata(src)
+    head_dim = int(meta.get("qwen4exp.embedding_length_per_layer_input") or 0)
+    off, siz = meta.get("qwen4exp.ple.head_offsets"), meta.get("qwen4exp.ple.head_vocab_sizes")
+    need_rows = max((o + s for o, s in zip(off or [], siz or [])), default=0)
+
+    def usable(p: Path) -> bool:
+        t = gguf_tensor(p, "per_layer_token_embd.weight")
+        if t is None or (types and t.type_name not in types):
+            return False
+        if head_dim and (len(t.shape) != 2 or t.shape[0] != head_dim or (need_rows and t.shape[1] < need_rows)):
+            return False
+        dm = gguf_metadata(p)
+        doff, dsiz = dm.get("qwen4exp.ple.head_offsets"), dm.get("qwen4exp.ple.head_vocab_sizes")
+        return not (off and siz and doff and dsiz) or (list(doff) == list(off) and list(dsiz) == list(siz))
+
+    # the model's own shards first (the split's last shard carries the table), then a *PLE* sidecar,
+    # then any other sibling - the sidecar outranks unrelated models only once the model's own files
+    # have been passed over, so a split model never borrows a stranger's table over its own shard's
+    for p in reversed(files):
+        if usable(p):
+            return p
     cands = [p for p in sorted(src.parent.glob("*.gguf")) if p not in files]
     named = [p for p in cands if "ple" in p.name.lower()]
     for p in named + [p for p in cands if p not in named]:
-        if gguf_has_tensor(p, "per_layer_token_embd.weight"):
+        if usable(p):
             return p
     return None
+
+
+def mtp_sidecar(src: Path, files: list) -> Path | None:
+    """A standalone NextN-block GGUF beside a model that ships without one (`mtp-Qwen4-35B-A3B-Q8_0.gguf` beside
+    the `--no-nextn` mixed-precision releases): a `mtp-*.gguf` holding only the draft block (blk.<block_count>),
+    the model's own architecture and geometry, nextn_predict_layers > 0.  A full model file that merely has
+    MTP in its name is not a sidecar - it carries blk.0 tensors.  None when no such file sits beside `src`."""
+    meta = gguf_metadata(src)
+    arch = str(meta.get("general.architecture") or "")
+    blocks = int(meta.get(f"{arch}.block_count") or 0)
+    if not arch or not blocks:
+        return None
+    scored = []
+    for cand in sorted(src.parent.glob("mtp-*.gguf")) + sorted(src.parent.glob("*-mtp-*.gguf")):
+        if cand in files or cand == src:
+            continue
+        dm = gguf_metadata(cand)
+        if str(dm.get("general.architecture") or "") != arch or not int(dm.get(f"{arch}.nextn_predict_layers") or 0):
+            continue
+        if int(dm.get(f"{arch}.embedding_length") or 0) != int(meta.get(f"{arch}.embedding_length") or 0):
+            continue
+        if int(dm.get(f"{arch}.expert_count") or 0) != int(meta.get(f"{arch}.expert_count") or 0):
+            continue
+        if not gguf_has_tensor(cand, f"blk.{blocks}.nextn.eh_proj.weight"):
+            continue
+        if gguf_has_tensor(cand, "blk.0.ffn_gate_exps.weight"):   # a whole model, not the draft block alone
+            continue
+        stem = src.stem.lower()
+        scored.append((len(os.path.commonprefix([stem, cand.stem.lower()])), cand))
+    return max(scored, key=lambda c: c[0])[1] if scored else None
+
+
+def mtp_source(src: Path, files: list) -> Path:
+    """The GGUF holding the NextN block the drafter is built from: the model's own shard that carries it, else
+    the standalone `mtp-*.gguf` sidecar beside it, else the first shard (no drafter anywhere)."""
+    for f in files:
+        if gguf_has_mtp(f):
+            return f
+    return mtp_sidecar(src, files) or files[0]
 
 
 QUANT_IN_NAME = re.compile(r"[iI]?[Qq]\d+(?:_[A-Za-z0-9]+)*")
@@ -8041,7 +8124,7 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp: bool = True) -> Pa
         fail(f"the pack builder did not write {pack / missing[0]}", "the reason is in the messages above")
     if mtp:
         say("  The MTP drafter from the model's NextN block (requantized for the drafts; a few minutes) ...")
-        r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_shard(files)),
+        r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_source(files[0], files)),
                  "--out", str(pack / "mtp")], env=env, check=False)
         if r.returncode != 0 or not (pack / "mtp" / "dense.txt").exists():
             warn("no MTP drafter could be built from this model file: drafting falls back to prompt lookup alone")
@@ -8360,7 +8443,7 @@ def qwen_moe_pack_step(a, d: Path, files: list, llama: Path) -> Path:
     512-expert profile does not fit this file's 256 (qwen_expert_profile supplies the family's 40x256 one instead)."""
     step(6, "the pack (the engine's index of the model file) and the MTP drafter")
     pack = d / "pack"
-    mtp = gguf_has_mtp(mtp_shard(files))
+    mtp = gguf_has_mtp(mtp_source(files[0], files))
     tools = S.source_hash(QWEN_PACK_TOOLS)
     need = list(PACK_FILES) + (["mtp/dense.txt", "mtp/experts.bin"] if mtp else [])
     if not a.repack and read_json(pack / PACK_SOURCES).get("tools") == tools and \
@@ -8380,7 +8463,7 @@ def qwen_moe_pack_step(a, d: Path, files: list, llama: Path) -> Path:
         fail(f"the pack builder did not write {pack / missing[0]}", "the reason is in the messages above")
     if mtp:
         say("  The MTP drafter from the model's NextN block (requantized for the drafts; a few minutes) ...")
-        r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_shard(files)),
+        r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_source(files[0], files)),
                  "--out", str(pack / "mtp")], env=env, check=False)
         if r.returncode != 0 or not (pack / "mtp" / "dense.txt").exists():
             warn("no MTP drafter could be built from this model file: drafting falls back to prompt lookup alone")
@@ -8619,11 +8702,12 @@ def add_model_flow(a) -> Path | None:
         # is never something the user has to make by hand
         _files = gguf_shards(src)
         _pack = ROOT / "models_cfg" / "packs" / name
+        _mtpsrc = mtp_source(src, _files)
         if arch == "qwen4exp" and int(meta.get("qwen4exp.embedding_length") or 0) == 2048 and \
-                gguf_has_mtp(mtp_shard(_files)) and not (_pack / "mtp" / "dense.txt").exists():
-            say("  The MTP drafter from the model's NextN block (requantized for the drafts; about a minute) ...")
+                gguf_has_mtp(_mtpsrc) and not (_pack / "mtp" / "dense.txt").exists():
+            say(f"  The MTP drafter from {_mtpsrc.name}'s NextN block (requantized for the drafts; about a minute) ...")
             _env = dict(os.environ, STRATA_GGUF_PY=str(ROOT / "third_party" / "llama.cpp" / "gguf-py"))
-            _r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_shard(_files)),
+            _r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(_mtpsrc),
                       "--out", str(_pack / "mtp")], env=_env, check=False)
             if _r.returncode == 0 and (_pack / "mtp" / "dense.txt").exists():
                 ok(f"MTP drafter built: {_pack / 'mtp'}")
@@ -8649,11 +8733,11 @@ def add_model_flow(a) -> Path | None:
                 warn("the pack builder did not finish: the CPU engine still runs from the GGUF itself")
         # a CPU-lane config whose pack has no mtp/ yet: build the drafter folder now (the same automatic step
         # as a fresh add), so the folder is never something the user has to make by hand
-        if read_json(cfg_path).get("backend") == "cpu" and gguf_has_mtp(mtp_shard(_files)) and \
+        if read_json(cfg_path).get("backend") == "cpu" and gguf_has_mtp(_mtpsrc) and \
                 not (_pack / "mtp" / "dense.txt").exists():
-            say("  The MTP drafter from the model's NextN block (requantized for the drafts; about a minute) ...")
+            say(f"  The MTP drafter from {_mtpsrc.name}'s NextN block (requantized for the drafts; about a minute) ...")
             _env = dict(os.environ, STRATA_GGUF_PY=str(ROOT / "third_party" / "llama.cpp" / "gguf-py"))
-            _r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_shard(_files)),
+            _r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(_mtpsrc),
                       "--out", str(_pack / "mtp")], env=_env, check=False)
             if _r.returncode == 0 and (_pack / "mtp" / "dense.txt").exists():
                 ok(f"MTP drafter built: {_pack / 'mtp'}")
@@ -8674,6 +8758,26 @@ def add_model_flow(a) -> Path | None:
             cfg_now["args"] = a2
             cfg_path.write_text(json.dumps(cfg_now, indent=1), encoding="utf-8")
             ok(f"{cfg_path.name}: drafting enabled (MTP from the file's NextN block)")
+        # a --ple-gguf written before donor selection checked the table's type points at the first sibling
+        # carrying a table (for the `--no-ple` releases, an unrelated model's Q5_0 table, which the native
+        # engine refuses at start): repoint it at a donor this lane's engine can read
+        cfg_now = read_json(cfg_path)
+        if arch == "qwen4exp" and int(meta.get("qwen4exp.embedding_length") or 0) == 2048 and \
+                "--ple-gguf" in (cfg_now.get("args") or []):
+            _types = None if is_ggml_engine(cfg_now.get("backend")) or is_ggml_engine(built_backend()) \
+                else PLE_TABLE_TYPES
+            _ple = qwen4_ple_gguf(src, _files, _types)
+            _args = list(cfg_now.get("args") or [])
+            _i = _args.index("--ple-gguf")
+            if _ple is not None and _i + 1 < len(_args) and Path(_args[_i + 1]) != _ple:
+                _args[_i + 1] = str(_ple)
+                cfg_now["args"] = _args
+                cfg_path.write_text(json.dumps(cfg_now, indent=1), encoding="utf-8")
+                ok(f"{cfg_path.name}: PLE table now borrowed from {_ple.name}")
+            elif _ple is None:
+                warn(f"{cfg_path.name}: no GGUF beside {src.name} carries a PLE table this engine can read "
+                     f"({'any quantized type' if _types is None else '/'.join(PLE_TABLE_TYPES)}): download "
+                     "Qwen4-35B-A3B-PLE-Q4.gguf into that folder and add the model again")
         # a qwen35moe config written for the canonical engine moves to the q4_lite one (which serves it
         # with the same speed - see the fresh-add exe choice): re-adding the model is enough to merge
         cfg_now = read_json(cfg_path)
@@ -8698,7 +8802,9 @@ def add_model_flow(a) -> Path | None:
     # q4_lite engine wants the 40-block trunk with those tensors split, and its PLE table is in the last shard.
     ggml_lane = is_ggml_engine(a.backend) or is_ggml_engine(built_backend())
     q4lite = (arch == "qwen4exp" and int(meta.get("qwen4exp.embedding_length") or 0) == 2048)
-    ple_gguf = qwen4_ple_gguf(src, files) if q4lite else None
+    # the ggml lanes dequantize the PLE table with ggml's generic kernels (any type); the native CUDA/HIP
+    # engine's PleTable reads only IQ4_NL/Q8_0/BF16 rows, so its donor must be one of those
+    ple_gguf = (qwen4_ple_gguf(src, files, None if ggml_lane else PLE_TABLE_TYPES) if q4lite else None)
     # The engine reads the published file as it is: iq_pack and both loaders make the trunk cuts (split the
     # fused tensors, drop the MTP block) as views over the original shards, so no trunk copy is written any
     # more (tools/qwen4_split_gguf.py still makes one for other tools).  `trunk` below is shard 1 itself.
@@ -8754,9 +8860,10 @@ def add_model_flow(a) -> Path | None:
         # folder exists on every lane): the CPU engine drafts from the file's own NextN block as it runs - it
         # never reads this folder - but the pack is complete and identical either way, and a later switch to the
         # CUDA engine finds its drafter already built.
-        if gguf_has_mtp(mtp_shard(files)) and not (pack / "mtp" / "dense.txt").exists():
-            say("  The MTP drafter from the model's NextN block (requantized for the drafts; about a minute) ...")
-            r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_shard(files)),
+        _mtpsrc = mtp_source(src, files)
+        if gguf_has_mtp(_mtpsrc) and not (pack / "mtp" / "dense.txt").exists():
+            say(f"  The MTP drafter from {_mtpsrc.name}'s NextN block (requantized for the drafts; about a minute) ...")
+            r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(_mtpsrc),
                      "--out", str(pack / "mtp")], env=env_trunk, check=False)
             if r.returncode == 0 and (pack / "mtp" / "dense.txt").exists():
                 ok(f"MTP drafter built: {pack / 'mtp'}")
@@ -8834,16 +8941,19 @@ def add_model_flow(a) -> Path | None:
     else:
         if q4lite:
             if ple_gguf is None:
-                fail(f"{src.name} has no per_layer_token_embd.weight, and no other GGUF beside it carries one",
+                fail(f"{src.name} has no usable per_layer_token_embd.weight table, and no GGUF beside it carries one "
+                     "the engine can read (IQ4_NL, Q8_0 or BF16)",
                      "download Qwen4-35B-A3B-PLE-Q4.gguf (or the model's official last shard) into the same folder "
                      "and add the model again")
             # Qwen4's MTP block (blk.40, nextn.hc_*): built into <pack>/mtp automatically, exactly like every
             # other model's NextN block (tools/mtp_from_gguf.py reads this file's own q4_lite geometry); a file
-            # whose block does not convert falls back to prompt lookup alone, and is told so.
-            mtp = gguf_has_mtp(mtp_shard(files))
+            # whose block does not convert falls back to prompt lookup alone, and is told so.  A `--no-nextn`
+            # file's block lives in the standalone mtp-*.gguf beside it (mtp_source finds it).
+            mtp_src = mtp_source(src, files)
+            mtp = gguf_has_mtp(mtp_src)
             if mtp:
-                say("  The MTP drafter from the model's NextN block (requantized for the drafts; about a minute) ...")
-                r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_shard(files)),
+                say(f"  The MTP drafter from {mtp_src.name}'s NextN block (requantized for the drafts; about a minute) ...")
+                r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_src),
                          "--out", str(pack / "mtp")], env=env, check=False)
                 if r.returncode != 0 or not (pack / "mtp" / "dense.txt").exists():
                     warn("no MTP drafter could be built from this model file: drafting falls back to prompt lookup alone")
@@ -8861,10 +8971,11 @@ def add_model_flow(a) -> Path | None:
                     "--prompt-cache-ram", "2048",
                     "--expert-cache", "auto", "--prefill", "auto", "--stop-eos", "--adapt-every", "16"]
         else:
-            mtp = gguf_has_mtp(mtp_shard(files))
+            mtp_src = mtp_source(src, files)
+            mtp = gguf_has_mtp(mtp_src)
             if mtp:
-                say("  The MTP drafter from the model's NextN block (a few minutes) ...")
-                r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_shard(files)),
+                say(f"  The MTP drafter from {mtp_src.name}'s NextN block (a few minutes) ...")
+                r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_src),
                          "--out", str(pack / "mtp")], env=env, check=False)
                 if r.returncode != 0 or not (pack / "mtp" / "dense.txt").exists():
                     warn("no MTP drafter could be built from this model file: drafting falls back to prompt lookup alone")
@@ -9067,7 +9178,7 @@ def model_option(a) -> str | None:
 
 def opens_dashboard(a) -> bool:
     """Whether this run ends in a dashboard - a model's start, or the Models page when none is set up: the starts
-    that get their own terminal and a fresh browser.  The setup, the checks, the report, the bench and the tuning
+    that get their own terminal and their own browser window.  The setup, the checks, the report, the bench and the tuning
     tools keep the terminal they are run from (and open no browser)."""
     return not (getattr(a, "setup", False) or getattr(a, "check", False) or getattr(a, "no_start", False) or
                 getattr(a, "report", False) or getattr(a, "bench", False) or getattr(a, "calibrate", False) or
@@ -9120,7 +9231,7 @@ def open_start_terminal(a) -> int | None:
     except OSError as e:
         warn(f"Mantiq could not open its own terminal ({e}): it runs in this one")
         return None
-    say("  Mantiq opens in its own terminal window, and the dashboard opens in a fresh browser when the model is ready.")
+    say("  Mantiq opens in its own terminal window, and the dashboard opens in a new browser window when the model is ready.")
     return 0
 
 

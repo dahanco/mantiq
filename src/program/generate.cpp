@@ -647,6 +647,9 @@ std::vector<std::string> model_shards(const std::string& first) {
 /// REAP-pruned quants ship without per_layer_token_embd.weight (llama.cpp refuses them too); the
 /// table is architecture furniture, identical across qwen4exp files, so borrowing a validated
 /// sibling's keeps PLE on instead of failing the load (mirrors the ggml lane's borrow_ple_table).
+/// The table must also be stored in a type PleTable reads (IQ4_NL/Q8_0/BF16): a sibling model of
+/// another quant may carry the same table as Q5_0/Q4_0, which this engine refuses - preferring a
+/// dedicated *PLE* sidecar, then any sibling whose table type is readable.
 std::string find_ple_donor(const std::string& ple_gguf, const std::string& model_meta_file) {
     try {
         strata::GgufFile model(model_meta_file);
@@ -669,10 +672,19 @@ std::string find_ple_donor(const std::string& ple_gguf, const std::string& model
             cands.push_back(p);
         }
         std::sort(cands.begin(), cands.end());
+        std::stable_partition(cands.begin(), cands.end(), [](const std::filesystem::path& p) {
+            std::string n = p.filename().string();
+            for (char& c : n) c = (char) std::tolower((unsigned char) c);
+            return n.find("ple") != std::string::npos;
+        });
         for (const auto& cand : cands) {
             try {
                 strata::GgufFile donor(cand.string());
-                if (!donor.find("per_layer_token_embd.weight")) continue;
+                const strata::TensorInfo* tab = donor.find("per_layer_token_embd.weight");
+                if (!tab) continue;
+                const char* tn = tab->type_name();
+                if (std::strcmp(tn, "IQ4_NL") != 0 && std::strcmp(tn, "Q8_0") != 0 &&
+                    std::strcmp(tn, "BF16") != 0) continue;   // PleTable cannot read this encoding
                 strata::MetaValue doff, dsiz;
                 if (!donor.get_full("qwen4exp.ple.head_offsets", doff) ||
                     !donor.get_full("qwen4exp.ple.head_vocab_sizes", dsiz) ||
@@ -5661,16 +5673,24 @@ int main(int argc, char** argv) {
         pio.max_inflight = (uint32_t) o.ple_inflight;
         pio.cache_rows = (uint64_t) o.ple_row_cache;
         pio.io_thread = !o.ple_sync_submit;
+        std::string ple_opened_as = o.ple_gguf;
         if (!ple_table.open(o.ple_gguf, err, pio)) {
             const std::string orig_err = err;
             std::string donor;
-            if (err.rfind("per_layer_token_embd.weight is not in", 0) == 0)
+            // no table in the given file, or a table in an encoding PleTable cannot read (a sibling
+            // model's Q5_0/Q4_0 table): borrow a validated sibling's instead of failing the load
+            if (err.rfind("per_layer_token_embd.weight is not in", 0) == 0 ||
+                err.rfind("per_layer_token_embd.weight is ", 0) == 0)
                 donor = find_ple_donor(o.ple_gguf, o.native_preset.empty() ? o.ple_gguf : o.native_preset);
             if (!donor.empty() && ple_table.open(donor, err, pio)) {
+                ple_opened_as = donor;
                 std::fprintf(stderr, "mntq generate: PLE table borrowed from %s (the model file has none)\n",
                              donor.c_str());
             } else {
                 std::fprintf(stderr, "mntq generate: %s\n", donor.empty() ? orig_err.c_str() : err.c_str());
+                std::fprintf(stderr, "mntq generate: put Qwen4-35B-A3B-PLE-Q4.gguf (an IQ4_NL table) beside the "
+                                     "model file, or point --ple-gguf at a GGUF whose per_layer_token_embd.weight "
+                                     "is IQ4_NL, Q8_0 or BF16\n");
                 return 1;
             }
         }
@@ -5750,7 +5770,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::fprintf(stderr, "mntq generate: PLE on, table %llu rows of %s\n",
-                     (unsigned long long) ple_table.rows(), o.ple_gguf.c_str());
+                     (unsigned long long) ple_table.rows(), ple_opened_as.c_str());
     } else if (model_is_qwen35moe) {
         std::fprintf(stderr, "mntq generate: PLE off - qwen35moe has no PLE module (no `blk.1.ple_*` tensors)\n");
     } else {
