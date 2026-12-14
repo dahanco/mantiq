@@ -6221,13 +6221,67 @@ int main(int argc, char** argv) {
         // that path dies on an unchecked allocation (`copy_i32_from_mapped launch: out of memory`).
         // Reserve the arena's exact size (bytes_needed at the chunk the repl will ask for) up front.
         const bool q4_own = o.serve && native_pack && !qm_prompt;
-        const int64_t pf_chunk = o.prefill_auto ? 1024 : o.prefill_chunk;
-        const int64_t prefill_mib = (pf_chunk > 0 && !qm_borrow && (q4_own || !borrow))
+        int64_t pf_chunk = o.prefill_auto ? 1024 : o.prefill_chunk;
+        int64_t prefill_mib = (pf_chunk > 0 && !qm_borrow && (q4_own || !borrow))
             ? (int64_t) (strata::prefill::Prefill::bytes_needed(g, ss, pf_chunk) >> 20) + 64
             : 0;
-        const int64_t reserve = ((int64_t) reserve_eff_mib + prefill_mib) << 20;
+        int64_t reserve = ((int64_t) reserve_eff_mib + prefill_mib) << 20;
         int64_t slots = ((int64_t) free_b - reserve) / (int64_t) strata::kernels::cpu::expert_layout().max_blob;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
+        // An explicit --prefill on the qwen4 (non-qm native) path: clamp it to what fits, as the qwen35moe
+        // fit above does for its own path.  Unclamped, an 8192 chunk's arena reserve sized the cache to 0
+        // slots and --spec then refused to start ("needs the device residency table", 2026-12-13).  Clamping
+        // by reserving the arena against the cache is NOT the fix either: it shrinks the cache below the
+        // borrow threshold, the prompt path then allocates its own buffers on top and dies allocating them
+        // (measured: "prefill gemm: cublasCreate failed").  The fit below therefore requires BOTH: the
+        // borrow fit (arena in lent slots with 128 to spare, at most 85% of the cache - the same criteria
+        // as the qwen35moe borrow fit above, for the one-shot path that borrows) and the own-buffers fit
+        // (arena reserved against the cache with 1 GiB for what loads after it, for the serve repl, which
+        // never borrows for qwen4 - see can_borrow there).
+        if (native_pack && !qm_prompt && !o.prefill_auto && o.prefill_chunk > 256) {
+            const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
+            const int64_t before = o.prefill_chunk;
+            // both prompt-path allocations must fit: borrowing (one-shot generate) needs the arena in lent
+            // slots with 128 to spare and at most 85% of the cache; own buffers (the serve repl - it never
+            // borrows for qwen4, see can_borrow there) need the arena + 1 GiB of post-cache allocations
+            // (cuBLAS state, the verify window, token graph) beside a real cache.  Either alone is not
+            // enough: borrow-fit alone picks chunks whose own allocation then OOMs in serve, and
+            // own-fit alone (reserving the arena against the cache) shrinks the cache below the borrow
+            // threshold and flips one-shot into the same failing own allocation.  Both measured 2026-12-13.
+            int64_t full_slots = ((int64_t) free_b - (reserve_eff_mib << 20)) / blob;
+            if (!profile.empty()) full_slots = std::min<int64_t>(full_slots, (int64_t) profile.size());
+            const uint64_t cache_bytes = (uint64_t) std::max<int64_t>(full_slots, 0) * (uint64_t) blob;
+            auto slots_own = [&](int64_t c) -> int64_t {
+                const int64_t mib = (int64_t) (strata::prefill::Prefill::bytes_needed(g, ss, c) >> 20) + 64 + 1024;
+                int64_t sl = ((int64_t) free_b - (((int64_t) reserve_eff_mib + mib) << 20)) / blob;
+                if (!profile.empty()) sl = std::min<int64_t>(sl, (int64_t) profile.size());
+                return sl;
+            };
+            auto fits = [&](int64_t c) -> bool {
+                const uint64_t need = strata::prefill::Prefill::bytes_needed(g, ss, c);
+                const int64_t k = (int64_t) ((need + (uint64_t) blob - 1) / (uint64_t) blob);
+                return k + 128 <= full_slots && need * 100 <= 85 * cache_bytes && slots_own(c) >= 256;
+            };
+            // never above 2048: measured on this 8 GB card, a 4096 arena (own buffers, serve) dies in
+            // cublasCreate and the borrow fit at 4096 leaves the one-shot path allocating its own buffers
+            // instead of borrowing - 2048 is the largest chunk that runs in both paths here
+            if (o.prefill_chunk > 2048) o.prefill_chunk = 2048;
+            while (o.prefill_chunk > 256 && !fits(o.prefill_chunk)) o.prefill_chunk /= 2;
+            const int64_t kept_slots = std::min<int64_t>(full_slots, slots_own(o.prefill_chunk));
+            if (o.prefill_chunk != before) {
+                std::fprintf(stderr, "mntq generate: qwen4 prompt chunk %lld -> %lld tokens so the expert cache "
+                                     "keeps %lld slots (%.2f GiB free)\n",
+                             (long long) before, (long long) o.prefill_chunk,
+                             (long long) kept_slots, (double) free_b / 1073741824.0);
+                pf_chunk = o.prefill_chunk;
+                prefill_mib = (pf_chunk > 0 && !qm_borrow && (q4_own || !borrow))
+                    ? (int64_t) (strata::prefill::Prefill::bytes_needed(g, ss, pf_chunk) >> 20) + 64
+                    : 0;
+                reserve = ((int64_t) reserve_eff_mib + prefill_mib) << 20;
+                slots = ((int64_t) free_b - reserve) / blob;
+                if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
+            }
+        }
         // A serve on a small card (8 GB): with borrowing the cache is meant to lend the prompt path its buffers, but
         // a cache of few slots cannot (lend_slots + 128 slots), and the prompt path then allocates them on top - after
         // the cache took everything above the reserve.  Together with the verify window, that left ~100 MiB free, and
@@ -8602,6 +8656,9 @@ int main(int argc, char** argv) {
             req_sp.penalty_freq = req_penalty_freq;
             req_sp.penalty_present = req_penalty_present;
             req_sp.counter = 0;
+            if (req_sp.greedy && std::getenv("MNTQ_DEBUG_GREEDY") != nullptr)
+                std::fprintf(stderr, "mntq serve: greedy request (temperature=%g): single-token windows\n",
+                             (double) req_temperature);
             ver.set_sampling(req_sp);
             drive.d.pcie_num = std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
             // a layer split: CUDA0's share as asked; a later GPU keeps its own (its link) unless the request sets one
@@ -8764,11 +8821,13 @@ int main(int argc, char** argv) {
                     while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
                 }
                 if (first_window || force_end) T = 1;
+                if (req_sp.greedy) T = 1;   // greedy: single-token windows through the token path - a batched
+                // verify forward flips near-ties vs the prefill/dump head (measured token 1: 's vs me)
                 // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
                 // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
                 bool from_sfx = false;
                 int sfx_match = 0;
-                if (o.suffix_draft > 0 && !first_window && !force_end) {
+                if (o.suffix_draft > 0 && !first_window && !force_end && !req_sp.greedy) {
                     const int k = sfx.propose(S - 1, sbuf.data());
                     sfx_match = sfx.last_match();
                     if (k > 0 && sbuf[0] == drafts[0]) {
@@ -9469,11 +9528,21 @@ int main(int argc, char** argv) {
         vh.blob = thits.blob;
         vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
         vh.n_slots = xcache.slots();
+        // MNTQ_VER_LE=k (diagnostic): run the verifier only up to layer k, so its final_R_all() dump
+        // shows the residual after layer k-1 (layer-wise bisect vs the chunked prefill).  Set before
+        // init (buffers are sized by stage); the drafter bind assumes a full stage and is skipped.
+        const char* vle = std::getenv("MNTQ_VER_LE");
+        static float* ver_hand_out = nullptr;   // diagnostic hand-off sink (leaked on purpose)
+        if (vle != nullptr) {
+            const int64_t hf = strata::core::Verifier::handoff_floats(g) * ver_max_t;
+            if (cudaMalloc((void**) &ver_hand_out, (size_t) hf * sizeof(float)) != cudaSuccess) return 1;
+            ver.set_stage(0, std::atoll(vle), nullptr, ver_hand_out);
+        }
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, ver_max_t, err)) {
             std::fprintf(stderr, "mntq generate: %s\n", err.c_str());
             return 1;
         }
-        const bool use_mtp = !o.mtp.empty();
+        const bool use_mtp = !o.mtp.empty() && vle == nullptr;
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
             std::fprintf(stderr, "mntq generate: %s\n", err.c_str());
             return 1;
@@ -9690,10 +9759,11 @@ int main(int argc, char** argv) {
                 while (T < S_mtp && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T;
             }
             if (first_window) T = 1;
+            if (sp.greedy) T = 1;   // greedy: single-token windows, as in the serve loop above
             bool from_sfx = false;
             int sfx_match = 0;
             int sfx_k = 0;
-            if (o.suffix_draft > 0 && !first_window) {
+            if (o.suffix_draft > 0 && !first_window && !sp.greedy) {
                 const int k = sfx.propose(o.spec - 1, sbuf.data());
                 sfx_match = sfx.last_match();
                 if (k > 0 && (!use_mtp || sbuf[0] == drafts[0])) {
@@ -9974,19 +10044,23 @@ int main(int argc, char** argv) {
             const ConvStateSizes cz0 = conv_state_sizes(g);
             const int64_t check_bytes = (int64_t) (cz0.gdn + cz0.ple + cz0.tail * (size_t) g.n_qsa_layers()) +
                                         (1 << 20);
-            bool snap_on = std::getenv("MNTQ_CONV_SNAPSHOTS") != nullptr && native_serve && stages.empty() &&
-                           o.prompt_cache_ram_mib > 0 && g.n_qsa_layers() > 0 &&
-                           ss.qsa_states[0].kv_mode == 0;
-            // Leave a quarter of the effective budget (at most 2 GiB) for the snapshots, so the chain does not
-            // take all of it.
-            if (snap_on && check_bytes > 0) {
-                const int64_t reserve = std::min<int64_t>(2LL << 30, cache_ram_budget / 4);
-                const int64_t max_chain = (cache_ram_budget - reserve) / check_bytes;
-                if ((int64_t) o.prompt_cache > max_chain)
-                    o.prompt_cache = (int) std::max<int64_t>(0, max_chain);
-            }
-            const int64_t snap_budget = std::max<int64_t>(
-                0, cache_ram_budget - (int64_t) o.prompt_cache * check_bytes);
+            // Conversation snapshots ON by default (MNTQ_CONV_SNAPSHOTS=0 disables): they are the only
+            // reuse that survives a branch switch - ctx_reset clears the checkpoint chain (its K/V
+            // belongs to the sequence being left), so after any divergent request (e.g. a compaction
+            // prompt) the previous conversation could only be re-read from token 0.  A snapshot carries
+            // its own K/V copy, so restoring it needs no re-read of the shared prefix.
+            bool snap_on = [&] {
+                const char* v = std::getenv("MNTQ_CONV_SNAPSHOTS");
+                if (v != nullptr && v[0] == '0') return false;
+                return native_serve && stages.empty() && o.prompt_cache_ram_mib > 0 &&
+                       g.n_qsa_layers() > 0 && ss.qsa_states[0].kv_mode == 0;
+            }();
+            // The snapshots get the full prompt-cache RAM budget: the checkpoint chain is count-capped
+            // (o.prompt_cache), not byte-capped, and its checkpoints die at every branch switch anyway -
+            // subtracting their worst-case size here (the old formula) starved the snapshots to ~1 GiB,
+            // so a divergent request's own snapshots evicted the working conversation's and the next
+            // turn re-read from token 0.
+            const int64_t snap_budget = std::max<int64_t>(0, cache_ram_budget);
             snap_on = snap_on && snap_budget > 0;
             if (snap_on)
                 std::fprintf(stderr, "mntq serve: conversation snapshots: %.1f GiB for growing states (%d checkpoints)\n",
@@ -10028,30 +10102,41 @@ int main(int argc, char** argv) {
                 q4pf.reset();
                 q4pf_borrowed = false;
                 hist.clear();
-                checks.clear();   // every snapshot belongs to the sequence that no longer exists
+                // The checkpoint chain survives: a checkpoint is only ever restored when its token
+                // prefix matches the request exactly (the search below verifies every id), and the
+                // K/V cells below its cut then hold exactly those tokens' KV whoever wrote them - so
+                // a post-compaction turn can restore the last pre-divergence checkpoint instead of
+                // re-reading from token 0.  (Snapshots above carry their own KV and also survive.)
                 p = 0;
                 x = 0;
                 fresh = true;
                 return true;
             };
-            // Snapshot the running state at the current position (`hist.size() == p`) unless an equal-length
-            // snapshot already exists.  Sorted by length so the chain stays a chain; eviction pins the root and
-            // drops the least recently used leaf (conv_cache.hpp).  Only the GDN recurrence, the QSA tails and
-            // the PLE history are copied - the positional K/V under the cut stays put and the tail overwrites it.
-            auto save_check = [&](const char* why) {
-                if (o.prompt_cache <= 0 || !native_serve || !stages.empty() || p < 1 || (size_t) p != hist.size())
+            // Snapshot the running state at the current position (`hist.size() == p`) unless an equal
+            // snapshot (same length AND same tokens - the chain now survives branch switches, so a
+            // same-length checkpoint from the other branch must not suppress this one) already exists.
+            // Sorted by length so the chain stays a chain; eviction pins the root and drops the least
+            // recently used leaf (conv_cache.hpp).  Only the GDN recurrence, the QSA tails and the PLE
+            // history are copied - the positional K/V under the cut stays put and the tail overwrites it.
+            // save_check_ids: same, for an explicit token prefix - the chunked read calls it at chunk
+            // boundaries mid-read (hist does not name the in-flight prefix there), so a checkpoint exists
+            // near the start of the prompt for a later divergent continuation to restore from.
+            auto save_check_ids = [&](const std::vector<int64_t>& ids_all, const char* why) {
+                const int64_t at_pos = (int64_t) ids_all.size();
+                if (o.prompt_cache <= 0 || !native_serve || !stages.empty() || at_pos < 1)
                     return;
+                const uint64_t hh = strata::program::conv_cache::token_hash(ids_all);
                 for (auto& c : checks)
-                    if ((int64_t) c.ids.size() == p) { c.used = ++check_clock; return; }
+                    if ((int64_t) c.ids.size() == at_pos && c.hash == hh) { c.used = ++check_clock; return; }
                 ConvCheckpoint c;
                 if (cudaDeviceSynchronize() != cudaSuccess || !checkpoint_save(c, ss, g)) {
-                    std::fprintf(stderr, "mntq repl: checkpoint at %lld NOT saved\n", (long long) p);
+                    std::fprintf(stderr, "mntq repl: checkpoint at %lld NOT saved\n", (long long) at_pos);
                     return;
                 }
-                c.ids.assign(hist.begin(), hist.end());
+                c.ids.assign(ids_all.begin(), ids_all.end());
                 c.hash = strata::program::conv_cache::token_hash(c.ids);
                 c.used = ++check_clock;
-                const auto at = std::upper_bound(checks.begin(), checks.end(), p,
+                const auto at = std::upper_bound(checks.begin(), checks.end(), at_pos,
                     [](int64_t v, const ConvCheckpoint& q) { return v < (int64_t) q.ids.size(); });
                 checks.insert(at, std::move(c));
                 while ((int64_t) checks.size() > o.prompt_cache) {
@@ -10062,13 +10147,40 @@ int main(int argc, char** argv) {
                         stamps.push_back(q.used);
                         hashes.push_back(q.hash);
                     }
-                    const size_t victim = strata::program::conv_cache::eviction_victim(
-                        stamps.data(), hashes.data(), req_keep.data(), req_keep.size(), stamps.size(),
-                        o.prompt_cache);
+                    // Protect the shortest checkpoint of each conversation root (first 64 ids): it is
+                    // the one a post-compaction continuation can still restore (the compacted prompt
+                    // shares only the early prefix with the pre-compaction conversation), so a long
+                    // divergent read's own chunk checkpoints must not evict it en masse.  Candidates:
+                    // non-shortest, non-keep-protected, LRU first; else the stock policy.
+                    auto root_hash = [](const ConvCheckpoint& q) {
+                        const size_t m = std::min<size_t>(q.ids.size(), 64);
+                        return fnv1a(q.ids.data(), m * sizeof(int32_t));
+                    };
+                    size_t victim = checks.size();
+                    for (size_t i = 0; i < checks.size(); ++i) {
+                        bool shortest = true;
+                        for (size_t j = 0; j < checks.size() && shortest; ++j)
+                            if (j != i && root_hash(checks[j]) == root_hash(checks[i]) &&
+                                checks[j].ids.size() < checks[i].ids.size())
+                                shortest = false;
+                        bool kept = false;
+                        for (uint64_t kh : req_keep)
+                            if (hashes[i] == kh) kept = true;
+                        if (!shortest && !kept && (victim == checks.size() || stamps[i] < stamps[victim]))
+                            victim = i;
+                    }
+                    if (victim == checks.size())
+                        victim = strata::program::conv_cache::eviction_victim(
+                            stamps.data(), hashes.data(), req_keep.data(), req_keep.size(), stamps.size(),
+                            o.prompt_cache);
                     checks.erase(checks.begin() + (ptrdiff_t) victim);
                 }
                 std::fprintf(stderr, "mntq repl:   -> checkpoint at %lld (%s), %zu in chain\n",
-                             (long long) p, why, checks.size());
+                             (long long) at_pos, why, checks.size());
+            };
+            auto save_check = [&](const char* why) {
+                if (p < 1 || (size_t) p != hist.size()) return;
+                save_check_ids(hist, why);
             };
             // The K/V arrays of a state and the bytes per (cell, head) row: fp16, INT8, Q4 or hybrid.
             auto snap_kv_arrays = [&](strata::core::QsaState& st) {
@@ -10103,26 +10215,52 @@ int main(int argc, char** argv) {
                 for (int64_t i = 0; i < g.n_qsa_layers(); ++i)
                     for (const auto& [pool, w] : snap_kv_arrays(ss.qsa_states[i]))
                         kv_bytes += pages * qsnap.n_head_kv * qsnap.page_size * w;
-                const int64_t pooled_bytes = (L / qsnap.idx_block) * qsnap.idx_dim * 4;
+                const int64_t pooled_bytes = (L / qsnap.idx_block) * qsnap.idx_dim * 4 * g.n_qsa_layers();
                 const int64_t new_bytes = check_bytes + kv_bytes + pooled_bytes;
                 // Make room BEFORE allocating: the peak must stay inside the budget.
                 while (!snaps.empty()) {
                     int64_t total = new_bytes;
                     for (const auto& q : snaps) total += snap_bytes_of(q);
                     if (total <= snap_budget) break;
-                    size_t v = 0;
-                    for (size_t i = 1; i < snaps.size(); ++i)
-                        if (snaps[i].used < snaps[v].used) v = i;
+                    // Victim: the least recently used snapshot that is NOT the shortest of its
+                    // conversation root (first 64 ids).  The shortest snapshot is the one a
+                    // post-compaction continuation can still restore (its prompt shares only the
+                    // early prefix with the pre-compaction conversation), so a divergent request's
+                    // own large snapshots must not evict it - they evict longer same-root snapshots
+                    // and, failing those, the LRU snapshot overall.
+                    auto root_hash = [](const ConvSnapshot& q) {
+                        const size_t m = std::min<size_t>(q.ids.size(), 64);
+                        return fnv1a(q.ids.data(), m * sizeof(int32_t));
+                    };
+                    size_t v = snaps.size();
+                    for (size_t i = 0; i < snaps.size(); ++i) {
+                        bool shortest = true;
+                        for (size_t j = 0; j < snaps.size() && shortest; ++j)
+                            if (j != i && root_hash(snaps[j]) == root_hash(snaps[i]) &&
+                                snaps[j].ids.size() < snaps[i].ids.size())
+                                shortest = false;
+                        if (!shortest && (v == snaps.size() || snaps[i].used < snaps[v].used)) v = i;
+                    }
+                    if (v == snaps.size()) {
+                        v = 0;
+                        for (size_t i = 1; i < snaps.size(); ++i)
+                            if (snaps[i].used < snaps[v].used) v = i;
+                    }
                     snaps.erase(snaps.begin() + (ptrdiff_t) v);
                 }
                 ConvSnapshot s;
+                if (std::getenv("MNTQ_SNAP_DEBUG") != nullptr)
+                    std::fprintf(stderr, "mntq snapdbg: entry L=%lld pages=%lld kv=%lld pooled=%lld\n",
+                                 (long long) p, (long long) pages, (long long) kv_bytes, (long long) pooled_bytes);
                 if (!checkpoint_save(s.base, ss, g)) {
                     std::fprintf(stderr, "mntq repl: conversation snapshot at %lld NOT saved\n", (long long) p);
                     return;
                 }
                 s.ids.resize(hist.size());
                 for (size_t i = 0; i < hist.size(); ++i) s.ids[i] = (int32_t) hist[i];
+                if (std::getenv("MNTQ_SNAP_DEBUG") != nullptr) std::fprintf(stderr, "mntq snapdbg: base saved\n");
                 s.kv.resize((size_t) kv_bytes);
+                if (std::getenv("MNTQ_SNAP_DEBUG") != nullptr) std::fprintf(stderr, "mntq snapdbg: kv resized\n");
                 size_t at = 0;
                 for (int64_t i = 0; i < g.n_qsa_layers(); ++i)
                     for (const auto& [pool, w] : snap_kv_arrays(ss.qsa_states[i])) {
@@ -10134,6 +10272,8 @@ int main(int argc, char** argv) {
                         }
                         at += bytes;
                     }
+                if (std::getenv("MNTQ_SNAP_DEBUG") != nullptr)
+                    std::fprintf(stderr, "mntq snapdbg: kv copied at=%zu\n", at);
                 s.pooled.resize((size_t) pooled_bytes);
                 at = 0;
                 for (int64_t i = 0; i < g.n_qsa_layers(); ++i) {
@@ -10315,19 +10455,44 @@ int main(int argc, char** argv) {
                     }
                     refill_lent();   // the module could not be set up: give the slots back before the windows
                 }
+                // MNTQ_DUMP_R_FILE (diagnostic): append final residuals every 64th position, both read paths,
+                // so chunked-vs-window divergence can be profiled per position (records: int64 pos + row).
+                auto dump_r_rows = [&](const float* R, int64_t T, int64_t p0) {
+                    static const char* df = std::getenv("MNTQ_DUMP_R_FILE");
+                    if (df == nullptr) return;
+                    const int64_t stride = (int64_t) (g.residual_streams() * g.n_embd);
+                    std::vector<float> row((size_t) stride);
+                    if (std::FILE* f = std::fopen(df, "ab")) {
+                        for (int64_t t = 0; t < T; ++t) {
+                            const int64_t pos = p0 + t;
+                            if (pos % 64 != 0 && pos >= 256) continue;
+                            if (cudaMemcpy(row.data(), R + (size_t) t * (size_t) stride,
+                                           (size_t) stride * sizeof(float),
+                                           cudaMemcpyDeviceToHost) != cudaSuccess)
+                                break;
+                            std::fwrite(&pos, sizeof pos, 1, f);
+                            std::fwrite(row.data(), sizeof(float), row.size(), f);
+                        }
+                        std::fclose(f);
+                    }
+                };
                 // ---- qwen4exp: the generic chunked Prefill, the same read the command line uses (the verify
-                // windows cost ~10 ms a token at 4K; the chunked path measured 0.7 ms).  This is the default
-                // prompt method, as in RustingStrata's prefill (chunked batched prefill; the decode-window read
-                // only below the short threshold or when the module cannot be set up): at 4K the windows measured
-                // 38.5 s against the chunked path's 5.75 s.  The read must still start with a full chunk (the
-                // padding rows past its picks, below), and the module's chunk floor is 256 tokens, so a segment
-                // under that stays on the windows.  MNTQ_SERVE_PREFILL=0 restores the windows for every segment
-                // (the A/B arm).  The module allocates its OWN buffers here, never the cache tail: over borrowed
+                // windows cost ~10 ms a token at 4K; the chunked path measured 0.7 ms).  It is the serve
+                // default (see q4_prefill_on below).  The read must still start with a
+                // full chunk (the padding rows past its picks, below), and the module's chunk floor is 256
+                // tokens, so a segment under that stays on the windows.  The module allocates its OWN buffers here, never the cache tail: over borrowed
                 // slots the second and later reads of a process degenerate (`N N N` from token 2 after a reset,
                 // and on deltas after a dozen decode tokens) with finite, sane-scale state - every carved buffer
                 // zeroed and residency audited clean, the read's residual bit-identical to the own-buffers run,
                 // yet the reply loops.  Own buffers (the command line's fallback when nothing lends) are clean
                 // in every arm measured; until the borrowed-region interaction is found, they are the serve path.
+                // ON by default (the chunked read).  It was briefly default-off (2026-12-13) when its
+                // output diverged from the token path's (token-2 logit gap -0.28 vs window +0.75 on the
+                // captured 9,523-token prompt, greedy confabulating missing definitions); the cause was
+                // a hardcoded 24-head Q layout in the prefill QSA section - this geometry has 16 Q
+                // heads, so split_q/rope/gate_attn scrambled Q for every token after the first in each
+                // chunk.  Fixed to the geometry's head counts; chunked now matches the window read
+                // (gap +0.74).  MNTQ_SERVE_PREFILL=0 restores the window read for every segment.
                 static const bool q4_prefill_on = [] {
                     const char* v = std::getenv("MNTQ_SERVE_PREFILL");
                     return v == nullptr || std::atoi(v) != 0;   // on unless MNTQ_SERVE_PREFILL=0
@@ -10340,6 +10505,14 @@ int main(int argc, char** argv) {
                 // A module left from an earlier read sat over slots the refill gave back to the experts, so its
                 // buffers are gone.  Rebuild it for every read; the carve then matches THIS read's size (a delta
                 // can be shorter than the prompt before it).
+                // MNTQ_SERVE_PREFILL_TAIL=N (diagnostic): the chunk path reads all but the last N tokens and
+                // the verify windows below read the tail - bisects whether the chunked read's exported state
+                // (KV/GDN/PLE/indexer) or its numerics carry the serve-vs-dump divergence.
+                static const int64_t prefill_tail = [] {
+                    const char* v = std::getenv("MNTQ_SERVE_PREFILL_TAIL");
+                    return v != nullptr ? std::atoll(v) : 0;
+                }();
+                int64_t window_from = 0;   // tokens the chunk path already read (tail mode)
                 if (q4pf != nullptr && !read_fresh) { q4pf.reset(); q4pf_borrowed = false; }
                 const bool q4_fits = q4pf == nullptr || (int64_t) t.size() - 1 >= q4pf->chunk();
                 if (!qm_prompt && q4_prefill_on && chunk_ok && q4_fits && o.prefill_chunk > 0 &&
@@ -10450,6 +10623,17 @@ int main(int argc, char** argv) {
                                 if (!ee.empty() || (!batched && !mtp.prefill(R_rows, nxt.data(), T, p0, ee)))
                                     return false;
                             }
+                            dump_r_rows(R_rows, T, p0);
+                            // Checkpoint at this chunk boundary (see save_check_ids): a later divergent
+                            // continuation (e.g. after a compaction) can restore the shared prefix here
+                            // instead of re-reading from token 0.  hist still names the pre-turn prefix.
+                            {
+                                std::vector<int64_t> ids_all = hist;
+                                const int64_t upto = (p0 + T) - base0;
+                                if (upto > 0 && upto <= (int64_t) t.size())
+                                    ids_all.insert(ids_all.end(), t.begin(), t.begin() + (ptrdiff_t) upto);
+                                save_check_ids(ids_all, "chunk");
+                            }
                             if (!dump_prompt_rows(R_rows, T, p0, ee)) return false;
                             if (o.serve) {
                                 const int64_t done = std::min(pp_total, p0 + T + 1);
@@ -10464,7 +10648,12 @@ int main(int argc, char** argv) {
                             return true;
                         };
                         q4pf->should_stop = [&] { return stop_req.load(); };
-                        const bool ran = q4pf->run(t.data(), (int64_t) t.size() - 1, base0, e);
+                        const int64_t full_n = (int64_t) t.size() - 1;
+                        const int64_t chunk_n =
+                            prefill_tail > 0 ? std::max<int64_t>(0, full_n - prefill_tail) : full_n;
+                        const bool tail_ok = chunk_n == full_n || chunk_n >= q4pf->chunk();
+                        const bool ran = tail_ok && q4pf->run(t.data(), chunk_n, base0, e);
+                        if (ran && chunk_n < full_n) window_from = chunk_n;
                         if (ran) {
                             const strata::prefill::PrefillStats& qs = q4pf->stats();
                             std::fprintf(stderr, "mntq repl: qwen4 chunk read %lld tokens in %.1f ms (%.1f tok/s), "
@@ -10474,17 +10663,22 @@ int main(int argc, char** argv) {
                                          qs.ms_ple, (long long) qs.experts_streamed);
                         }
                         refill_q4();
-                        if (ran) {
+                        if (ran && chunk_n == full_n) {
                             if (native_serve)
                                 for (size_t q = 0; q + 1 < t.size(); ++q) hist.push_back(t[q]);
                             p = base0 + (int64_t) t.size() - 1;
                             x = (int32_t) t.back();
                             return true;
                         }
-                        if (stop_req.load()) { e = "cancelled"; return false; }
-                        std::fprintf(stderr, "mntq repl: the chunk prompt read failed (%s); reading the prompt "
-                                             "through verify windows\n", e.c_str());
-                        e.clear();
+                        if (!ran && tail_ok) {
+                            if (stop_req.load()) { e = "cancelled"; return false; }
+                            std::fprintf(stderr, "mntq repl: the chunk prompt read failed (%s); reading the prompt "
+                                                 "through verify windows\n", e.c_str());
+                            e.clear();
+                            window_from = 0;
+                        }
+                        // ran && chunk_n < full_n: tail mode - the windows below read the rest from
+                        // window_from.  !tail_ok: too little left for the module, windows read it all.
                     }
                     refill_q4();
                 }
@@ -10496,7 +10690,7 @@ int main(int argc, char** argv) {
                 std::vector<int32_t> rin((size_t) pw), rout((size_t) pw), rnxt((size_t) pw);
                 const int64_t base = p;
                 ver.set_head_sampling(false);
-                for (int64_t i = 0; i + 1 < (int64_t) t.size();) {
+                for (int64_t i = window_from; i + 1 < (int64_t) t.size();) {
                     if (stop_req.load()) {   // the server's Esc (or a client that went away) while the prompt was read
                         e = "cancelled";
                         ver.set_head_sampling(true);
@@ -10517,6 +10711,79 @@ int main(int argc, char** argv) {
                         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
                         ver.set_head_sampling(true);
                         return false;
+                    }
+                    dump_r_rows(ver.final_R_all(), T, base + i);
+                    // MNTQ_DUMP_QKV_FILE (diagnostic): this window's normed+roped K/V/Q and attention
+                    // output at sampled positions (the stage's last QSA layer - pair with MNTQ_VER_LE=4).
+                    if (static const char* qf = std::getenv("MNTQ_DUMP_QKV_FILE"); qf != nullptr) {
+                        static const int64_t poss[] = {4, 5, 9, 16, 64, 128};
+                        std::vector<float> buf(1024 + (size_t) g.n_head * (size_t) g.head_dim);
+                        if (std::FILE* f = std::fopen(qf, "ab")) {
+                            for (int64_t pp : poss) {
+                                if (pp < base + i || pp >= base + i + T) continue;
+                                const int64_t lt = pp - (base + i);
+                                const int32_t pl = (int32_t) pp;
+                                std::fwrite(&pl, 4, 1, f);
+                                cudaMemcpy(buf.data(), ver.dbg_kcur() + (size_t) lt * 512, 512 * 4, cudaMemcpyDeviceToHost);
+                                cudaMemcpy(buf.data() + 512, ver.dbg_vcur() + (size_t) lt * 512, 512 * 4, cudaMemcpyDeviceToHost);
+                                cudaMemcpy(buf.data() + 1024, ver.dbg_qcur() + (size_t) lt * (size_t) g.n_head * (size_t) g.head_dim, (size_t) g.n_head * (size_t) g.head_dim * 4, cudaMemcpyDeviceToHost);
+                                std::fwrite(buf.data(), 4, buf.size(), f);
+                            }
+                            std::fclose(f);
+                        }
+                        std::vector<float> qbuf(2 * (size_t) g.n_head * (size_t) g.head_dim);
+                        const std::string pf = std::string(qf) + ".qf";
+                        if (std::FILE* f = std::fopen(pf.c_str(), "ab")) {
+                            for (int64_t pp : poss) {
+                                if (pp < base + i || pp >= base + i + T) continue;
+                                const int64_t lt = pp - (base + i);
+                                const int32_t pl = (int32_t) pp;
+                                std::fwrite(&pl, 4, 1, f);
+                                cudaMemcpy(qbuf.data(), ver.dbg_qfull() + (size_t) lt * 2 * (size_t) g.n_head * (size_t) g.head_dim, 2 * (size_t) g.n_head * (size_t) g.head_dim * 4, cudaMemcpyDeviceToHost);
+                                std::fwrite(qbuf.data(), 4, qbuf.size(), f);
+                            }
+                            std::fclose(f);
+                        }
+                        {
+                            const std::string pf2 = std::string(qf) + ".pos";
+                            std::vector<int32_t> pbuf(480);
+                            if (std::FILE* f = std::fopen(pf2.c_str(), "ab")) {
+                                cudaMemcpy(pbuf.data(), ver.dbg_pos(), (size_t) pbuf.size() * 4, cudaMemcpyDeviceToHost);
+                                std::fwrite(pbuf.data(), 4, pbuf.size(), f);
+                                std::fclose(f);
+                            }
+                        }
+                        std::vector<float> abuf((size_t) g.n_head * (size_t) g.head_dim);
+                        const std::string af = std::string(qf) + ".attn";
+                        if (std::FILE* f = std::fopen(af.c_str(), "ab")) {
+                            for (int64_t pp : poss) {
+                                if (pp < base + i || pp >= base + i + T) continue;
+                                const int64_t lt = pp - (base + i);
+                                const int32_t pl = (int32_t) pp;
+                                std::fwrite(&pl, 4, 1, f);
+                                cudaMemcpy(abuf.data(), ver.dbg_attn() + (size_t) lt * (size_t) g.n_head * (size_t) g.head_dim, (size_t) g.n_head * (size_t) g.head_dim * 4, cudaMemcpyDeviceToHost);
+                                std::fwrite(abuf.data(), 4, abuf.size(), f);
+                            }
+                            std::fclose(f);
+                        }
+                    }
+                    // MNTQ_DUMP_HAND_FILE (diagnostic): the stage hand-off rows [R | bo | inj] verbatim,
+                    // so the folded residual can be reconstructed exactly (R += bo * 2*sigmoid(inj/HC)).
+                    if (static const char* hf = std::getenv("MNTQ_DUMP_HAND_FILE"); hf != nullptr && ver_hand_out != nullptr) {
+                        const int64_t hs = strata::core::Verifier::handoff_floats(g);
+                        std::vector<float> row((size_t) hs);
+                        if (std::FILE* f = std::fopen(hf, "ab")) {
+                            for (int64_t t = 0; t < T; ++t) {
+                                const int64_t pos = base + i + t;
+                                if (pos % 64 != 0 && pos >= 256) continue;
+                                if (cudaMemcpy(row.data(), ver_hand_out + (size_t) t * (size_t) hs,
+                                               (size_t) hs * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+                                    break;
+                                std::fwrite(&pos, sizeof pos, 1, f);
+                                std::fwrite(row.data(), sizeof(float), row.size(), f);
+                            }
+                            std::fclose(f);
+                        }
                     }
                     i += T;
                 }
@@ -10937,6 +11204,8 @@ int main(int argc, char** argv) {
                 int req_top_k = 20;
                 unsigned long long req_seed = 0;
                 int req_open = 0;   // `open=<n>`: tokens the template's generation prompt wrote at the prompt's end
+                int64_t req_think_budget = 0;   // `think_budget=<n> think_end=<id>`: the frontend's thinking cap
+                int32_t req_think_end = -1;
                 bool have_keys = false;
                 req_keep.clear();
                 req_minreuse = 0;
@@ -10969,7 +11238,9 @@ int main(int argc, char** argv) {
                         }
                     }
                     else if (key == "minreuse") req_minreuse = std::atoll(val);
-                    // a key this engine does not implement (penalties, the thinking budget, the tuning keys) is
+                    else if (key == "think_budget") req_think_budget = std::max<int64_t>(0, std::atoll(val));
+                    else if (key == "think_end") req_think_end = (int32_t) std::atoll(val);
+                    // a key this engine does not implement (penalties, the tuning keys) is
                     // skipped, exactly as the artifact's serve does
                 }
                 std::vector<int64_t> ids;
@@ -10978,6 +11249,7 @@ int main(int argc, char** argv) {
                     turn_failed("bad token list: " + (perr.empty() ? std::string("max_new") : perr));
                     continue;
                 }
+                const bool req_greedy = have_keys && req_temperature <= 0.0f;
                 if (have_keys) {   // this request's own sampler; the verifier applies it OUTSIDE the captured graph
                     strata::kernels::SamplerParams rsp;
                     rsp.greedy = req_temperature <= 0.0f;
@@ -11074,7 +11346,8 @@ int main(int argc, char** argv) {
                             reused = p;
                             turn.assign(ids.begin() + (ptrdiff_t) p, ids.end());
                             s.used = ++snap_clock;
-                            checks.clear();   // the chain belongs to the branch we are leaving
+                            // Checkpoint chain retained (see ctx_reset): prefix-verified restores stay
+                            // safe after a snapshot restore overwrote the pool with the same prefix's KV.
                             std::fprintf(stderr, "mntq repl:   -> conversation snapshot restore at pp=%lld, "
                                                  "tail %lld tokens\n", (long long) p, (long long) turn.size());
                         } else if (from_live) {
@@ -11203,6 +11476,26 @@ int main(int argc, char** argv) {
                 // and re-reads one token instead of falling back to the last periodic chunk - measured at 80 to
                 // 1104 tokens re-read with `--prompt-cache-every` on and 1 token with it off.  `save_check`
                 // de-duplicates by position, so a prompt whose end is already in the chain costs nothing.
+                // MNTQ_DUMP_KV_FILE (diagnostic): the first QSA layer's page table + K/V pool pages as the
+                // prompt read left them (both read paths) - separates KV-write from attend divergence.
+                if (const char* kf = std::getenv("MNTQ_DUMP_KV_FILE"); kf != nullptr && native_serve && g.n_qsa_layers() > 0) {
+                    cudaDeviceSynchronize();
+                    const auto& st0 = ss.qsa_states[0];
+                    const int64_t pg = 64, per = (int64_t) g.n_head_kv * 4 * (int64_t) g.head_dim;
+                    std::vector<uint16_t> buf((size_t) pg * (size_t) per);
+                    std::vector<int32_t> tab((size_t) pg);
+                    if (st0.k_pool != nullptr && st0.v_pool != nullptr && st0.page_table != nullptr &&
+                        cudaMemcpy(tab.data(), st0.page_table, (size_t) pg * 4, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                        if (std::FILE* f = std::fopen(kf, "wb")) {
+                            std::fwrite(tab.data(), 4, tab.size(), f);
+                            cudaMemcpy(buf.data(), st0.k_pool, buf.size() * 2, cudaMemcpyDeviceToHost);
+                            std::fwrite(buf.data(), 2, buf.size(), f);
+                            cudaMemcpy(buf.data(), st0.v_pool, buf.size() * 2, cudaMemcpyDeviceToHost);
+                            std::fwrite(buf.data(), 2, buf.size(), f);
+                            std::fclose(f);
+                        }
+                    }
+                }
                 if (native_serve && stages.empty()) {
                     save_check("generation");
                     save_snap("generation");
@@ -11212,6 +11505,12 @@ int main(int argc, char** argv) {
                 if (o.suffix_draft > 0)
                     for (size_t i = whole_prompt ? 0 : 1; i < turn.size(); ++i) sfx.append((int32_t) turn[i]);
                 bool fw = true;
+                // The thinking budget (as the non-native loop's force_end): tokens of thinking left; when it
+                // runs out at an emitted token, the next window reads it alone and its output is replaced by
+                // think_end, so the answer/tool call follows in the same decode instead of the request
+                // burning its whole cap inside <think> (finish=length, no tool call, retry/compaction loop).
+                int64_t think_left = req_think_budget > 0 && req_think_end >= 0 ? req_think_budget : 0;
+                bool force_end = false;
                 int64_t n_out = 0;
                 int64_t turn_rounds = 0, turn_drafted = 0, turn_accepted = 0;   // MTP, reported alongside DONE
                 const double mtp_ms0 = mtp.ms_draft;
@@ -11229,7 +11528,12 @@ int main(int argc, char** argv) {
                     int T = S_mtp;
                     bool from_sfx = false;
                     int sfx_match = 0;
-                    if (fw) {
+                    if (fw || req_greedy || force_end) {
+                        // Greedy requests verify one token per window through the token path.  A batched
+                        // verify forward can flip near-ties against the prefill/dump head (measured at
+                        // token 1 on the captured OpenCode prompt: prefill argmax 's vs batched
+                        // verify argmax ' me, a 0.58-nat llama gap), so greedy must not ride MTP or
+                        // suffix-drafted multi-row windows.
                         T = 1;
                     } else if (o.suffix_draft > 0) {
                         const int k = sfx.propose(o.spec - 1, sbuf.data());
@@ -11255,8 +11559,42 @@ int main(int argc, char** argv) {
                         turn_failed(e);
                         return 0;   // the session's state is not trustworthy after a fault: end the process
                     }
+                    // MNTQ_DEBUG_LOGITS=1: the first rounds' head logits (bisects prefill-state divergence
+                    // quantitatively: ids 579/728 are 's / ' me on the captured OpenCode prompt).
+                    static const bool dbg_logits = std::getenv("MNTQ_DEBUG_LOGITS") != nullptr;
+                    if (dbg_logits && n_out < 6) {
+                        static std::vector<float> dbgbuf;
+                        dbgbuf.assign((size_t) T * (size_t) n_vocab, 0.0f);
+                        std::string de;
+                        if (ver.read_head_logits(T, dbgbuf.data(), de)) {
+                            int32_t ti = -1, tj = -1;
+                            float tv = -1e30f, tw = -1e30f;
+                            for (int64_t v = 0; v < n_vocab; ++v) {
+                                const float L = dbgbuf[(size_t) v];
+                                if (L > tv) { tw = tv; tj = ti; tv = L; ti = (int32_t) v; }
+                                else if (L > tw) { tw = L; tj = (int32_t) v; }
+                            }
+                            std::fprintf(stderr,
+                                         "mntq dbglogits: pos=%lld T=%d win0=%d out0=%d L579=%.4f L728=%.4f "
+                                         "top=%d:%.3f/%d:%.3f\n",
+                                         (long long) p, T, window[0], outv[0], (double) dbgbuf[579],
+                                         (double) dbgbuf[728], ti, (double) tv, tj, (double) tw);
+                            std::fflush(stderr);
+                        }
+                    }
                     int a = 0;
                     while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                    if (force_end) {                       // (the budget: the answer starts here, whatever came out)
+                        outv[0] = req_think_end;
+                        force_end = false;
+                        think_left = 0;
+                        a = 0;
+                    } else if (think_left > 0) {           // (the window's tokens count against the budget, in order)
+                        for (int i = 0; i <= a; ++i) {
+                            if (outv[(size_t) i] == req_think_end) { think_left = 0; break; }
+                            if (--think_left == 0) { a = i; force_end = true; break; }   // (kept up to here)
+                        }
+                    }
                     const bool timed = !fw;
                     fw = false;
                     if (timed) { ++turn_rounds; turn_drafted += T - 1; turn_accepted += a; }
@@ -11302,7 +11640,8 @@ int main(int argc, char** argv) {
                     if (n_out >= cap) break;
                     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                     if (timed) policy.observe(from_sfx, T, a, sfx_match, round_ms);
-                    if (use_mtp && !draft_after_commit(T, outv.data(), p0, a, drafts.data(), dprob.data(), e)) {
+                    if (use_mtp && !req_greedy &&
+                        !draft_after_commit(T, outv.data(), p0, a, drafts.data(), dprob.data(), e)) {
                         turn_failed(e);
                         return 0;
                     }

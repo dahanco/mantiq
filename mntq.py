@@ -9056,6 +9056,56 @@ def model_option(a) -> str | None:
     return None
 
 
+def opens_dashboard(a) -> bool:
+    """Whether this run ends in a dashboard - a model's start, or the Models page when none is set up: the starts
+    that get their own terminal and a fresh browser.  The setup, the checks, the report, the bench and the tuning
+    tools keep the terminal they are run from (and open no browser)."""
+    return not (getattr(a, "setup", False) or getattr(a, "check", False) or getattr(a, "no_start", False) or
+                getattr(a, "report", False) or getattr(a, "bench", False) or getattr(a, "calibrate", False) or
+                getattr(a, "speed_calibration", False) or getattr(a, "import_model", None) or
+                getattr(a, "add_local_model", None) or getattr(a, "add_dense_model", None) or
+                getattr(a, "refresh_profiles", False))
+
+
+def _console_window() -> bool:
+    """Windows: whether this process already has a visible console window - a terminal someone can read.  False for
+    a start with none (a shortcut, pythonw) and for a hidden one (a launcher's window that is not shown)."""
+    if not WIN:
+        return False
+    try:
+        import ctypes
+        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+        return bool(hwnd) and bool(ctypes.windll.user32.IsWindowVisible(hwnd))
+    except (AttributeError, OSError):
+        return False
+
+
+def open_start_terminal(a) -> int | None:
+    """A start with no terminal - a shortcut, a launcher that hid the console, a pipe on stdin - opens Mantiq's own
+    window: the engine's loading and the server's lines stay visible there (the browser follows it, fresh, when the
+    model is ready).  None: this start already has a terminal (START-MNTQ.bat, a shell) and runs in it.  It is the
+    same start again, in the new window (`MNTQ_TERMINAL` keeps that one from opening another); this process only
+    says so and leaves.  A service manager, --yes and the tools that open no dashboard are never given a window."""
+    if not WIN or os.environ.get("MNTQ_TERMINAL"):
+        return None
+    if getattr(a, "yes", False) or os.environ.get("INVOCATION_ID") or os.environ.get("NOTIFY_SOCKET"):
+        return None
+    if _console_window():                              # (a terminal is already showing this start: keep it)
+        return None
+    if not opens_dashboard(a):
+        return None
+    try:
+        # `cmd /c start` gives the window the console's own handles.  A child made with CREATE_NEW_CONSOLE instead
+        # keeps the pipes this start was given (a launcher's redirect), so its log would go there, out of sight.
+        subprocess.Popen(["cmd.exe", "/c", "start", "", sys.executable, str(HERE / "mntq.py"), *sys.argv[1:]],
+                         cwd=str(HERE), env=dict(os.environ, MNTQ_TERMINAL="1"))
+    except OSError as e:
+        warn(f"Mantiq could not open its own terminal ({e}): it runs in this one")
+        return None
+    say("  Mantiq opens in its own terminal window, and the dashboard opens in a fresh browser when the model is ready.")
+    return 0
+
+
 def main() -> int:
     N.alias_env(os.environ)   # (MNTQ_* settings under the names the code and the engines read, for all it starts)
     stop_signals()            # (SIGTERM / SIGHUP stop it as Ctrl+C does: the server it runs with it)
@@ -9203,6 +9253,9 @@ def main() -> int:
         say("Starting through ./mntq.sh, which runs Mantiq with its own Python environment (.venv) ...")
         sys.stdout.flush()
         os.execve("/bin/sh", ["/bin/sh", str(HERE / "mntq.sh"), *sys.argv[1:]], dict(os.environ, MNTQ_SH="1"))
+    rc = open_start_terminal(a)                        # a desktop start with no terminal: Mantiq's own window
+    if rc is not None:
+        return rc
     version = mntq_version()
     if a.refresh_profiles:
         return 0 if refresh_qwen_profiles() else 1

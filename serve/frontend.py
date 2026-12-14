@@ -490,6 +490,16 @@ def _json_format_note(req: dict, messages: list[dict]) -> list[dict]:
     return with_system_note(messages, json_instruction(schema if isinstance(schema, dict) else None))
 
 
+def _template_tool(t):
+    """One declared tool in the form the chat template renders: its function dict, without "strict" -
+    llama.cpp's oaicompat parse drops that field before rendering too, so the tools block in the prompt
+    then matches llama.cpp's byte for byte (verified against /apply-template, 2026-12-13)."""
+    fn = t.get("function", t) if isinstance(t, dict) and t.get("type") == "function" else t
+    if isinstance(fn, dict) and "strict" in fn:
+        fn = {k: v for k, v in fn.items() if k != "strict"}
+    return fn
+
+
 def openai_to_messages(req: dict, deepseek: bool = False, string_tool_args: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  `string_tool_args`: keep a
     tool call's arguments as the client's JSON string (llama.cpp's form), for templates that render strings as JSON."""
@@ -538,13 +548,19 @@ def openai_to_messages(req: dict, deepseek: bool = False, string_tool_args: bool
             elif key == "reasoning_effort" and "enable_thinking" not in kwargs:
                 kwargs.update(deepseek_effort_kwargs(value))
         choice = req.get("tool_choice")
-        if tools and choice == "required":
+        if tools and choice in ("required", "any"):
             kwargs["_force_tool"] = ""
         elif tools and isinstance(choice, dict) and choice.get("type") == "function":
             function = dict(choice.get("function") or {})
             if choice.get("namespace") is not None:
                 function["namespace"] = choice["namespace"]
-            kwargs["_force_tool"] = _tool_name_for_encoding(function) if function.get("name") else ""
+            # the flat {"type": "function", "name": X} form (Responses-native, also sent by some Chat
+            # clients) names the tool at the top level; a nameless dict forces nothing (it used to force
+            # *any* tool, unlike the non-DeepSeek branch below)
+            name = function.get("name") or choice.get("name")
+            if name:
+                function["name"] = name
+                kwargs["_force_tool"] = _tool_name_for_encoding(function)
         return _json_format_note(req, messages), tools, kwargs
     messages = []
     for m in req.get("messages", []):
@@ -575,8 +591,7 @@ def openai_to_messages(req: dict, deepseek: bool = False, string_tool_args: bool
         if role == "assistant" and not out["content"] and not out.get("tool_calls") and not out.get("reasoning_content"):
             continue   # an empty turn is not rendered: a history of them teaches the model to answer with nothing
         messages.append(out)
-    tools = stable_tool_order([t.get("function", t) if isinstance(t, dict) and t.get("type") == "function" else t
-                               for t in req.get("tools") or []] or None)
+    tools = stable_tool_order([_template_tool(t) for t in req.get("tools") or []] or None)
     tc = req.get("tool_choice")
     if tc == "none":   # the tools stay declared to the client, but none is offered to the model
         tools = None
@@ -590,11 +605,19 @@ def openai_to_messages(req: dict, deepseek: bool = False, string_tool_args: bool
             kwargs = {"enable_thinking": False}
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
             kwargs.update(effort_kwargs(v))
-    # "required" / a named function: the answer starts with the call (Service.prepare; from Strata #790)
-    if tools and tc == "required":
+    # "required" / a named function: the answer starts with the call (Service.prepare; from Strata #790).
+    # Both Chat forms are accepted - {"type": "function", "function": {"name": X}} and the flat
+    # {"type": "function", "name": X} (which the Responses API uses and some Chat clients send) - and a
+    # named tool that was not declared forces nothing instead of being prefilled into the prompt
+    # (llama.cpp rejects it; silently falling back to "auto" keeps the turn usable for harnesses).
+    declared = {t.get("name") for t in tools or [] if isinstance(t, dict)}
+    if tools and tc in ("required", "any"):
         kwargs["_force_tool"] = ""
-    elif tools and isinstance(tc, dict) and tc.get("type") == "function" and (tc.get("function") or {}).get("name"):
-        kwargs["_force_tool"] = tc["function"]["name"]
+    elif tools and isinstance(tc, dict) and tc.get("type") == "function":
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+        name = fn.get("name") if isinstance(fn, dict) else None
+        if name and name in declared:
+            kwargs["_force_tool"] = name
     return _late_system_to_user(_json_format_note(req, messages)), tools, kwargs
 
 
@@ -662,9 +685,10 @@ def anthropic_to_messages(req: dict, deepseek: bool = False, string_tool_args: b
     elif isinstance(thinking, dict) and thinking.get("budget_tokens"):
         kwargs.update(budget_effort(thinking["budget_tokens"]))
     tc = req.get("tool_choice") if isinstance(req.get("tool_choice"), dict) else {}
-    if tools and tc.get("type") == "any":            # a call is required: the answer starts with it
+    declared = {t.get("name") for t in tools or [] if isinstance(t, dict)}
+    if tools and (tc.get("type") == "any" or req.get("tool_choice") == "any"):   # a call is required: the answer starts with it
         kwargs["_force_tool"] = ""
-    elif tools and tc.get("type") == "tool" and tc.get("name"):
+    elif tools and tc.get("type") == "tool" and tc.get("name") in declared:
         kwargs["_force_tool"] = tc["name"]
     return messages if deepseek else _late_system_to_user(messages), tools, kwargs
 
@@ -804,7 +828,8 @@ def _schema_tool_name(name: str, schema) -> str:
     if not want:
         return name
     want = str(want)
-    return want if name.casefold() == want.casefold() or _edit1(name.casefold(), want.casefold()) else name
+    return want if name.casefold() == want.casefold() or _edit1(name.casefold(), want.casefold()) or \
+        (len(name) >= 3 and want.casefold().startswith(name.casefold())) else name
 
 
 class MalformedToolCall(ValueError):
@@ -1258,7 +1283,11 @@ class OutputParser:
         self.buf = ""
         self._call_resume = 0        # where the CALL_END search in call state resumes (see _feed)
         self.lead = False
-        self.schemas = {} if dsml or minimax else {t.get("name"): t for t in tools or []}
+        # the declared schemas are kept for every form, DSML/MiniMax included: they are what lets a
+        # near-miss tool name (Edit for edit) and a parameter alias (filePath for path) resolve to the
+        # declared tool instead of reaching the harness undeclared (llama.cpp resolves names against
+        # the same list; an empty map here silently disabled both for those templates)
+        self.schemas = {t.get("name"): t for t in tools or [] if isinstance(t, dict) and t.get("name")}
         # stream_tools: a tool call is also reported while it is being written - "tool_start" (its name and id) as
         # soon as the name is known, then "tool_args" pieces of its JSON arguments (string parameters character by
         # character; other types whole, once complete) - before the final "tool_call".  Without it, a client sees
@@ -1329,15 +1358,21 @@ class OutputParser:
 
     def _tool_name(self, name: str) -> str:
         """`name` in its declared form: exact, else the unique declared name differing only by case, else (outside
-        strict validation) the unique declared name within one edit - a weak model's `ggrep` for `grep`, written
-        again and again, is that tool and nothing else; an undeclared name the client would reject anyway is the
-        only thing this can change."""
+        strict validation) the unique declared name it is a prefix of (`exec` for `execute` - a name weak models
+        invent from other harnesses' tool lists, on every run) or within one edit - a weak model's `ggrep` for
+        `grep`, written again and again, is that tool and nothing else; an undeclared name the client would reject
+        anyway is the only thing this can change."""
         if name in self.schemas:
             return name
         folded = [k for k in self.schemas if isinstance(k, str) and k.casefold() == name.casefold()]
         if len(folded) == 1:
             return folded[0]
         if not self.strict_tools:
+            if len(name) >= 3:
+                prefixed = [k for k in self.schemas
+                            if isinstance(k, str) and k.casefold().startswith(name.casefold())]
+                if len(prefixed) == 1:
+                    return prefixed[0]
             close = [k for k in self.schemas
                      if isinstance(k, str) and len(k) >= 3 and _edit1(name.casefold(), k.casefold())]
             if len(close) == 1:

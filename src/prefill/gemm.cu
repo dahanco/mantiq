@@ -4,6 +4,7 @@
 #include "strata/prefill/failure.hpp"
 
 #include <cublas_v2.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
@@ -20,6 +21,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 #include <cstring>
 #include <memory>
 
@@ -439,6 +441,82 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     }
     strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
     f16(X, scratch_, Y, T, N, K, ldy, beta);
+}
+
+namespace {
+
+__global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ w, float* __restrict__ o, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) o[i] = __uint_as_float((uint32_t) w[i] << 16);
+}
+
+__global__ void f16_to_f32_kernel(const uint16_t* __restrict__ w, float* __restrict__ o, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) o[i] = __half2float(__ushort_as_half(w[i]));
+}
+
+void sgemm32(void* handle, const float* W, const float* X, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+             float beta, void* stream) {
+    const float alpha = 1.0f;
+    ck(cublasSgemm((cublasHandle_t) handle, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W, (int) K,
+                   X, (int) K, &beta, Y, (int) ldy),
+       "cublasSgemm");
+    (void) stream;
+}
+
+}  // namespace
+
+void Gemm::native32(const float* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
+                    int64_t ldy, float beta) {
+    if (T <= 0 || N <= 0) return;
+    if (ldy <= 0) ldy = N;
+    float* w32 = (float*) scratch_;
+    const int64_t cap = scratch_elems_ / 2;   // FP32 elements in the FP16 scratch's bytes
+    if (N * K > cap) {
+        const int64_t rows = cap / K;
+        if (rows <= 0) {
+            std::fprintf(stderr, "prefill gemm: FP32 scratch too small for K=%lld\n", (long long) K);
+            strata::prefill::fail("prefill gemm: the FP32 scratch is too small for K=" + std::to_string((long long) K));
+        }
+        for (int64_t r0 = 0; r0 < N; r0 += rows) {
+            const int64_t n = (N - r0 < rows) ? N - r0 : rows;
+            strata::kernels::dequant_f32(ggml_type, W_blocks, r0, n, K, w32, stream_);
+            sgemm32(handle_, w32, X, Y + r0, T, n, K, ldy, beta, stream_);
+        }
+        return;
+    }
+    strata::kernels::dequant_f32(ggml_type, W_blocks, 0, N, K, w32, stream_);
+    sgemm32(handle_, w32, X, Y, T, N, K, ldy, beta, stream_);
+}
+
+void Gemm::bf16f32(const float* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                   float beta) {
+    if (T <= 0 || N <= 0) return;
+    if (ldy <= 0) ldy = N;
+    float* w32 = (float*) scratch_;
+    const int64_t cap = scratch_elems_ / 2;
+    const int64_t rows = std::max<int64_t>(1, cap / K);
+    for (int64_t r0 = 0; r0 < N; r0 += rows) {
+        const int64_t n = (N - r0 < rows) ? N - r0 : rows;
+        const int64_t cnt = n * K;
+        bf16_to_f32_kernel<<<(unsigned) ((cnt + 255) / 256), 256, 0, (cudaStream_t) stream_>>>(W + r0 * K, w32, cnt);
+        sgemm32(handle_, w32, X, Y + r0, T, n, K, ldy, beta, stream_);
+    }
+}
+
+void Gemm::f16f32(const float* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                  float beta) {
+    if (T <= 0 || N <= 0) return;
+    if (ldy <= 0) ldy = N;
+    float* w32 = (float*) scratch_;
+    const int64_t cap = scratch_elems_ / 2;
+    const int64_t rows = std::max<int64_t>(1, cap / K);
+    for (int64_t r0 = 0; r0 < N; r0 += rows) {
+        const int64_t n = (N - r0 < rows) ? N - r0 : rows;
+        const int64_t cnt = n * K;
+        f16_to_f32_kernel<<<(unsigned) ((cnt + 255) / 256), 256, 0, (cudaStream_t) stream_>>>(W + r0 * K, w32, cnt);
+        sgemm32(handle_, w32, X, Y + r0, T, n, K, ldy, beta, stream_);
+    }
 }
 
 }  // namespace strata::prefill

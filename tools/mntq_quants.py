@@ -37,12 +37,14 @@ SEP = " · "
 #   MiniMax-M3.1-Flash: MiniMaxAI's card and generation_config.json (54e4e69) - temperature 1.0, top_p 0.95; no
 #     default effort named, so "auto" (the template's own: the model decides whether to think)
 MODEL_DEFAULTS = {
-    "glm": ({"temperature": 1.0, "top_p": 0.95}, "max"),
-    "deepseek": ({"temperature": 1.0, "top_p": 1.0}, "high"),
-    "minimax": ({"temperature": 1.0, "top_p": 0.95}, "auto"),
+    "glm": ({"temperature": 1.0, "top_p": 0.95, "min_p": 0.05}, "max"),
+    "deepseek": ({"temperature": 1.0, "top_p": 1.0, "min_p": 0.05}, "high"),
+    "minimax": ({"temperature": 1.0, "top_p": 0.95, "min_p": 0.05}, "auto"),
     # CYBER-FROST-3.8-PS: Blackfrost-AI/CYBER-FROST-3.8-BF16 generation_config.json and card - temperature 1.0, top_p
-    # 0.95, top_k 20; thinking on, its template's default effort xhigh
-    "qwen": ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "xhigh"),
+    # 0.95, top_k 20; thinking on, its template's default effort xhigh. min_p 0.05 is llama.cpp's built-in
+    # default sampler floor (and this family's GGUF generation config), named here so a request that leaves
+    # sampling out samples as llama.cpp would on the same GGUF.
+    "qwen": ({"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.05}, "xhigh"),
 }
 
 

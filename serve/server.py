@@ -35,6 +35,7 @@ import math
 import os
 import queue
 import socket
+import shutil
 import re
 import subprocess
 import struct
@@ -610,6 +611,43 @@ def loop_guard_setting(cfg: dict | None, env=None) -> bool:
         return str(v).strip().lower() not in off
     v = (cfg or {}).get("loop_guard")
     return str(v).strip().lower() not in off if isinstance(v, str) else v is not False and v != 0
+
+
+def force_tool_choice_setting(cfg: dict | None, env=None):
+    """An operator-side forced tool choice for every harness (OpenAI Chat, Anthropic Messages and the
+    Responses API alike): the run config's "force_tool_choice" ("required"/"any", or one declared tool's
+    name), with MNTQ_FORCE_TOOL_CHOICE (STRATA_FORCE_TOOL_CHOICE) winning over the config. None (the
+    default, and what "auto"/"none"/"off" say) leaves each client's own tool_choice alone - llama.cpp's
+    behaviour. Applied in Service.prepare, the one funnel all three APIs pass through; a client's
+    explicit choice (including "none", which strips the tools) always wins over this default."""
+    off = ("", "0", "off", "false", "no", "none", "auto")
+    env = os.environ if env is None else env
+    v = env.get("STRATA_FORCE_TOOL_CHOICE", env.get("MNTQ_FORCE_TOOL_CHOICE"))
+    if v is None or not str(v).strip():
+        v = (cfg or {}).get("force_tool_choice")
+    if v is None or v is False or v == 0:
+        return None
+    v = str(v).strip()
+    if v.lower() in off:
+        return None
+    return "required" if v.lower() in ("required", "any", "tool") else v
+
+
+def loop_guard_api_setting(cfg: dict | None, env=None) -> bool:
+    """Whether the loop guard also applies to tool-bearing API requests (harnesses): off by default.
+    llama.cpp has no loop guard - it never rewrites the prompt or slices, penalises and resumes a
+    generation - and those interventions derail tool use in weak models (prompt fields scrubbed,
+    repeats dropped mid-thought with a repetition penalty, thinking force-closed, tool calls blocked
+    silently, turn ends suppressed by keep-going notes the client never sent). The guard stays on for
+    the web chat; agent/API traffic gets a faithful pipe like llama.cpp's. Opt back in with
+    "loop_guard_api": true in the run config or MNTQ_LOOP_GUARD_API=1 (STRATA_ likewise); a request's
+    own "loop_guard": true/false still wins either way (Service._loop_guard_on)."""
+    env = os.environ if env is None else env
+    v = env.get("STRATA_LOOP_GUARD_API", env.get("MNTQ_LOOP_GUARD_API"))
+    if v is not None and str(v).strip():
+        return str(v).strip().lower() in ("1", "true", "yes", "on")
+    v = (cfg or {}).get("loop_guard_api")
+    return v is True or (isinstance(v, str) and v.strip().lower() in ("1", "true", "yes", "on"))
 
 
 def client_stop_strings(req: dict | None) -> list[str]:
@@ -2210,12 +2248,16 @@ class LlamaServerEngine:
         if not self.model_path:
             self.model_path = str(props.get("model_path") or "")
 
-    def _sampling(self, sampling: dict | None, max_new: int) -> dict:
+    @staticmethod
+    def _sampling(sampling: dict | None, max_new: int) -> dict:
         s = sampling or {}
         body = {"prompt": [], "n_predict": int(max_new), "stream": True, "return_tokens": True,
-                "return_progress": True, "cache_prompt": True,
-                # Mantiq: no temperature = greedy; llama-server's default is 0.8
-                "temperature": float(s.get("temperature", 0.0) or 0.0)}
+                "return_progress": True, "cache_prompt": True}
+        # no temperature in the merged sampling: leave llama-server's own default (its GGUF generation
+        # config / built-in 0.8) in place, exactly as a direct llama-server start would - forcing greedy
+        # here made the llama lane sample differently from llama.cpp on the same fields-off request
+        if s.get("temperature") is not None:
+            body["temperature"] = float(s["temperature"])
         for key in ("top_p", "top_k", "min_p", "seed", "presence_penalty", "frequency_penalty"):
             if s.get(key) is not None:
                 body[key] = s[key]
@@ -2223,6 +2265,16 @@ class LlamaServerEngine:
             body["repeat_penalty"] = s["repetition_penalty"]
         if s.get("penalty_last_n") is not None:
             body["repeat_last_n"] = s["penalty_last_n"]
+        # the thinking budget, in llama-server's own terms (its reasoning-budget sampler forces the end
+        # tag at the budget): without this the llama lane had no hard close at all, and a reasoning block
+        # with no sentence boundary after the soft budget ran to max_new and finished as reasoning-only
+        tb, te = s.get("_think_budget"), s.get("_think_end_text")
+        if isinstance(tb, int) and tb > 0 and isinstance(te, str) and te:
+            body["reasoning_budget_tokens"] = tb
+            body["reasoning_budget_end_tags"] = [te]
+            ts = s.get("_think_start_text")
+            if isinstance(ts, str) and ts:
+                body["reasoning_budget_start_tag"] = ts
         return body
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
@@ -2470,6 +2522,11 @@ class Service:
         self.loop_guard = True
         self.loop_guard_counts = {"detected": 0, "penalised": 0, "thinking_closed": 0, "stopped": 0, "tool_repeats": 0,
                                   "tool_blocked": 0, "collapsed": 0, "kept_going": 0}
+        # an operator-forced tool choice for tool-bearing requests whose client asked for none ("auto"):
+        # None (off, llama.cpp's default), "required", or one declared tool's name - force_tool_choice_setting
+        self.force_tool_choice = None
+        # the loop guard on tool-bearing API requests: off by default (loop_guard_api_setting)
+        self.loop_guard_api = False
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
         self.last_request_at = None                      # when a request last started or finished
         self.started_at = time.time()
@@ -2587,9 +2644,15 @@ class Service:
             # it empty, the form the same template writes for a past turn that did not think.
             prompt += "</think>"
         if not changed:
-            return self.tok.encode(prompt + suffix, parse_special=True)
-        prompt, plain = unmark_literals(prompt, self.literals)
-        return self.tok.encode(prompt + suffix, parse_special=True, plain=plain)
+            ids = self.tok.encode(prompt + suffix, parse_special=True)
+        else:
+            prompt, plain = unmark_literals(prompt, self.literals)
+            ids = self.tok.encode(prompt + suffix, parse_special=True, plain=plain)
+        if os.environ.get("STRATA_DEBUG_PROMPT") and kwargs.get("add_generation_prompt", True) is not False:
+            _debug_dump("render", {"chars": len(prompt + suffix), "ids": len(ids),
+                                   "ids_sha": hashlib.sha256(",".join(map(str, ids)).encode()).hexdigest()[:16],
+                                   "prompt": prompt + suffix})
+        return ids
 
     def generation_open(self, ids, messages, tools, kwargs) -> int:
         """How many tokens at the END of `ids` the template's generation prompt wrote (add_generation_prompt): the
@@ -3588,6 +3651,29 @@ class Service:
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
+    @staticmethod
+    def _looks_like_compaction(messages) -> bool:
+        """A request whose job is a summary, not a tool call (a harness's compaction): the operator's
+        forced tool choice must never turn it into a tool call - forced calls in a greeting loop filled
+        the context here, and the summariser then followed suit with another call ("Compaction produced
+        no summary")."""
+        for m in messages or []:
+            if not isinstance(m, dict):
+                continue
+            c = m.get("content")
+            if isinstance(c, str):
+                text = c
+            elif isinstance(c, list):
+                text = " ".join(p.get("text", "") if isinstance(p, dict) else "" for p in c)
+            else:
+                continue
+            low = text.lower()
+            if "compaction" in low or "summarize the conversation" in low or "summarise the conversation" in low or \
+                    "consolidated summary" in low or "required summary template" in low or \
+                    "update the existing checkpoint" in low:
+                return True
+        return False
+
     def prepare(self, messages, tools, kwargs, max_new=None, cancel=None, guard=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  A tool_choice that requires a call ("_force_tool": "" any, else the tool's name)
@@ -3608,7 +3694,31 @@ class Service:
             messages = self._scrub_degenerate(self._collapse(messages) + noted[len(messages):])
         given, force = kwargs, kwargs.get("_force_tool")
         kwargs = {k: v for k, v in kwargs.items() if k != "_force_tool"}
+        if force is None and tools and not self._looks_like_compaction(messages):
+            # the operator's forced tool choice (run config / MNTQ_FORCE_TOOL_CHOICE): a client's own
+            # choice - required, a named function, or "none" (which stripped the tools above, so this
+            # never fires) - always wins; a named forced tool must be one this request declared.
+            # Only mid-loop, though: a tool result is already in the history. A fresh chat's first turn
+            # ("hello") stays free to answer in text - forcing it produced a shell call, then forced
+            # calls all the way down until compaction failed (2026-12-13 12:53 retry).
+            forced = getattr(self, "force_tool_choice", None)
+            if forced and any(isinstance(m, dict) and m.get("role") == "tool" for m in messages):
+                if forced == "required":
+                    force = ""
+                else:
+                    declared = {t.get("name") if isinstance(t, dict) else None for t in tools}
+                    declared |= {((t.get("function") or {}).get("name") if isinstance(t, dict) else None) for t in tools}
+                    if forced in declared:
+                        force = forced
         if force is not None and tools:
+            kwargs["enable_thinking"] = False
+        if self._looks_like_compaction(messages) and "enable_thinking" not in kwargs and \
+                "reasoning_effort" not in kwargs:
+            # a compaction summary is written, not thought out: with the run config's thinking level
+            # (xhigh here - OpenCode sends no effort on these requests) the model can burn the whole
+            # output cap inside <think> and the summary never starts ("Compaction summary reached the
+            # output token limit", seen repeatedly 2026-12-13). Thinking off unless the client
+            # explicitly asked for an effort.
             kwargs["enable_thinking"] = False
         if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
             kwargs = {**kwargs, **(deepseek_effort_kwargs(self.default_effort) if getattr(self.template, "deepseek", False)
@@ -3729,6 +3839,20 @@ class Service:
         if self.engine.max_context <= 0:   # (a reload / /models/load: the start has not reported its context yet)
             raise BadBody(503, "the model is starting; try again in a moment")
         room = self.engine.max_context - CTX_SLACK - len(ids)
+        # A harness that reserves its own safety margin (Pi: 4096 tokens + 15% of the prompt) clamps max_tokens to
+        # whatever little its own estimate leaves - 1, or a few hundred - once its window looks full, even while
+        # this engine still has thousands of tokens free.  Honouring that literally returns a short completion that
+        # stops on "length"; the harness reads it as a failed turn, discards it and asks the exact same thing again:
+        # a loop that never ends.  Its compaction requests are clamped the same way, so the summary that would free
+        # the space can never be written either.  A budget that small is never a real request against a prompt this
+        # long: answer it out of the room this engine actually has instead of truncating.
+        clamped = max_new is not None and 0 < max_new < 1024 and room >= 256 and (
+            max_new <= 8 or len(ids) >= int(self.engine.max_context * 0.84))
+        if clamped:
+            real = int(min(room, 4096))
+            print(f"[mntq] max_tokens={max_new} is a harness clamp (it thinks the window is full); this engine has "
+                  f"{int(room)} tokens of room, answering with up to {real}", flush=True)
+            max_new = real
         if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
             if room < 1:
                 raise ContextOverflow(f"maximum context length is {self.engine.max_context} tokens; prompt "
@@ -3940,6 +4064,8 @@ class Service:
             smp.pop("_think_end", None)
             smp.pop("_think_soft", None)
             smp.pop("_think_stops", None)
+            smp.pop("_think_start_text", None)
+            smp.pop("_think_end_text", None)
         else:
             smp["_think_budget"] = max(1, tb - len(produced))
             if isinstance(smp.get("_think_soft"), int):
@@ -3947,9 +4073,17 @@ class Service:
         return smp
 
     def _loop_guard_on(self, sampling) -> bool:
-        """The loop guard for this request: its own "loop_guard" when it sends one, else the server's."""
+        """The loop guard for this request: its own "loop_guard" when it sends one, else the server's -
+        except on tool-bearing API requests (harnesses), where it stays off unless the operator opted
+        back in (loop_guard_api_setting): no prompt rewriting, no mid-generation slicing/penalties,
+        exactly llama.cpp's faithful pipe. The web chat (no tools of its own, or _api == "web") keeps
+        the server's setting."""
         own = (sampling or {}).get("loop_guard")
-        return own if isinstance(own, bool) else bool(self.loop_guard)
+        if isinstance(own, bool):
+            return own
+        if (sampling or {}).get("tools") and (sampling or {}).get("_api") != "web":
+            return bool(getattr(self, "loop_guard_api", False))
+        return bool(self.loop_guard)
 
     def _guard_piece(self):
         """The text of a token for the loop guard's tool-call markers: incremental (a character split across tokens
@@ -4265,7 +4399,10 @@ class Service:
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
         responses = (sampling or {}).get("_responses") is True
-        single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
+        # one call at most when the client asked for it, on whichever API it arrived: Chat/Responses
+        # "parallel_tool_calls": false, Anthropic "disable_parallel_tool_use": true
+        single_tool = (sampling or {}).get("parallel_tool_calls") is False or \
+            (sampling or {}).get("disable_parallel_tool_use") is True
         def new_parser(in_thinking=None):
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
             # is the answer's, not the reasoning's)
@@ -4391,9 +4528,14 @@ class Service:
                 # limit is the client's cap on the whole output and leaves the budget alone: a chat client's
                 # max_tokens=4096 used to cut the thinking to ~3K tokens and close it while the model was still
                 # reasoning. The forced </think> also consumes one token of max_new, so account for it.
+                # The same clamp applies whenever the budget can never trigger inside max_new at all
+                # (budget >= limit: e.g. the xhigh default 32768 against a client's 8192 cap): the model
+                # would burn the whole cap inside <think> and the request ends mid-reasoning with no
+                # answer or tool call - the compaction/retry loop this prevents.  The reserve keeps room
+                # for the answer/tool call after the forced close.
                 think_budget = self.think_budget
                 soft = None                             # (the budget closed at a sentence's or line's end: _sliced)
-                if budgeted and max_new and int(max_new) <= THINK_TINY_LIMIT:
+                if budgeted and max_new and (int(max_new) <= THINK_TINY_LIMIT or think_budget >= int(max_new)):
                     reserve_floor = max(0, int(os.environ.get("STRATA_GLM_THINK_RESERVE", "1024") or 1024))
                     reserve = max(int(max_new) // 4, min(reserve_floor, max(1, int(max_new) // 2)))
                     think_budget = max(1, min(think_budget, int(max_new) - reserve - 1))
@@ -4406,6 +4548,13 @@ class Service:
                         soft, think_budget = think_budget, think_budget + grace
                 if budgeted:
                     sampling = {**(sampling or {}), "_think_budget": think_budget, "_think_end": self.think_end_id}
+                    # the same budget in the text form the llama lane forwards (its sampler counts from the
+                    # <think> opener and forces the end tag at the budget - the hard close Strata gets natively)
+                    if getattr(self.template, "minimax", False):
+                        sampling["_think_end_text"] = "</mm:think>"
+                    else:
+                        sampling["_think_start_text"] = "<think>"
+                        sampling["_think_end_text"] = "</think>"
                     if soft is not None:
                         sampling["_think_soft"] = soft
                         if getattr(self.template, "deepseek", False):
@@ -4557,7 +4706,8 @@ class Service:
                                 if answered and thinks and self.think_end_id is not None:
                                     ids_k, thinks = [*ids_k, self.think_end_id], False
                                     sampling = {k: v for k, v in (sampling or {}).items()
-                                                if k not in ("_think_budget", "_think_soft", "_think_end", "_think_stops")}
+                                                if k not in ("_think_budget", "_think_soft", "_think_end", "_think_stops",
+                                                             "_think_start_text", "_think_end_text")}
                                 steer = self.tok.encode(loop_guard.keep_steer(kept)) if thinks else []
                                 seg["next"] = list(seg["prompt"]) + seg["ids"] + ids_k + steer
                                 sampling = loop_guard.block_sampling(sampling, kept)
@@ -4840,6 +4990,19 @@ def _timing_line(label: str, ms: float, n: int) -> str:
             f"({per:8.2f} ms per token, {rate:8.2f} tokens per second)")
 
 
+def _debug_dump(kind, obj):
+    """STRATA_DEBUG_PROMPT=1: append one JSON line per capture to $STRATA_DEBUG_PROMPT_FILE (default
+    debug-prompt.jsonl in the cwd): the raw client request ("req") and each rendered prompt with its
+    token ids' hash ("render") - for comparing this server's frontend conversion/rendering against
+    llama.cpp's on the identical request. Off unless the env is set; failures to write are ignored."""
+    path = os.environ.get("STRATA_DEBUG_PROMPT_FILE") or "debug-prompt.jsonl"
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"kind": kind, "t": time.time(), **obj}, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
 def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
     """One compact line per request while diagnosing blank/empty turns. Set STRATA_DEBUG=1 to enable."""
     if not os.environ.get("STRATA_DEBUG"):
@@ -4981,13 +5144,16 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
     an empty delta and a `strata_mcp` field, which only the web app reads."""
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
+    # the model as the client named it (llama.cpp echoes the requested alias; a harness configured with
+    # its own model id should not see a different one stamped on every chunk)
+    model = req.get("model") if isinstance(req.get("model"), str) and req.get("model") else svc.model
 
     def chunk(delta, finish=None):
-        return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": svc.model,
+        return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
                 "system_fingerprint": SYSTEM_FINGERPRINT,
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
 
-    yield chunk({"role": "assistant", "content": None})
+    yield chunk({"role": "assistant", "content": ""})
     calls = 0
     streamed = {}                                  # tool call id -> index, for calls sent piece by piece
     incomplete = False                             # a streamed call the parser marked incomplete (malformed): its
@@ -5025,19 +5191,20 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         elif kind == "event":
             ev: Event = x
             if ev.kind == "reasoning" and ev.text:
-                yield text_chunk({"reasoning_content": ev.text}, ev.logprobs, "reasoning_content")
+                # llama.cpp's delta shape: both keys present, the inactive one empty - strict delta
+                # accumulators in harnesses should not have to default a missing key
+                yield text_chunk({"content": "", "reasoning_content": ev.text}, ev.logprobs, "reasoning_content")
             elif ev.kind == "content" and ev.text:
                 if json_mode:
                     held.append(ev.text)
                     held_lp += ev.logprobs or []
                     continue
-                yield text_chunk({"content": ev.text}, ev.logprobs)
+                yield text_chunk({"content": ev.text, "reasoning_content": ""}, ev.logprobs)
             elif ev.kind == "tool_start":
                 streamed[ev.call.id] = calls
                 calls += 1
-                call = ev.call.to_openai(arguments="")
-                call["function"].pop("arguments", None)      # llama.cpp sends the name first, the arguments after
-                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], **call}]})
+                call = ev.call.to_openai(arguments="")      # llama.cpp sends the name first, arguments after -
+                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], **call}]})   # as "" here, not absent
             elif ev.kind == "tool_args":
                 yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]})
             elif ev.kind == "tool_call" and ev.call.id in streamed:
@@ -5057,12 +5224,14 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             usage = {"prompt_tokens": pt, "completion_tokens": x["completion_tokens"],
                      "total_tokens": pt + x["completion_tokens"],
                      # the part of the prompt the conversation cache already held (OpenAI's field)
-                     "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0}}
+                     "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0},
+                     # the thinking share of the completion (OpenAI's field; the Responses surface had it, Chat did not)
+                     "completion_tokens_details": {"reasoning_tokens": x.get("reasoning_tokens") or 0}}
             # llama.cpp: usage goes in a last chunk with an empty `choices`, and only when the client asks for it
             # (stream_options.include_usage).  Without that ask the web app still gets it on the finish chunk.
             if (req.get("stream_options") or {}).get("include_usage"):
                 yield last
-                last = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": svc.model,
+                last = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
                         "system_fingerprint": SYSTEM_FINGERPRINT, "choices": [], "usage": usage}
             else:
                 last["usage"] = usage
@@ -5236,9 +5405,9 @@ def openai_collect(chunks, logprobs: bool = False) -> dict:
             cur["function"]["arguments"] += fn.get("arguments") or ""
         last = c
     calls = [by_index[i] for i in sorted(by_index)]
-    msg = {"role": "assistant", "content": "".join(content) or None}
-    if "".join(reasoning):
-        msg["reasoning_content"] = "".join(reasoning)
+    # llama.cpp's non-streaming shape: content is "" (not null) for a tool-call-only answer, and
+    # reasoning_content is present (possibly empty) rather than omitted
+    msg = {"role": "assistant", "content": "".join(content), "reasoning_content": "".join(reasoning)}
     if calls:
         msg["tool_calls"] = calls
     if mcp:
@@ -5258,13 +5427,22 @@ def openai_collect(chunks, logprobs: bool = False) -> dict:
 # ------------------------------------------------------------------------------------------------ Anthropic
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel):
     mid = "msg_" + uuid.uuid4().hex[:24]
+    model = req.get("model") if isinstance(req.get("model"), str) and req.get("model") else svc.model
     yield "message_start", {"type": "message_start", "message": {
-        "id": mid, "type": "message", "role": "assistant", "model": svc.model, "content": [],
+        "id": mid, "type": "message", "role": "assistant", "model": model, "content": [],
         "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": len(ids), "output_tokens": 0}}}
     index, open_kind, used_tool = -1, None, False
 
     def close():
         return ("content_block_stop", {"type": "content_block_stop", "index": index})
+
+    def close_events():
+        # a thinking block ends with its signature delta before the stop (Anthropic's event order;
+        # the signature itself is empty - this server has no Anthropic signature to send)
+        if open_kind == "thinking":
+            yield ("content_block_delta", {"type": "content_block_delta", "index": index,
+                                           "delta": {"type": "signature_delta", "signature": ""}})
+        yield close()
 
     streamed = set()
     incomplete = False                             # a streamed call marked incomplete: stop_reason must not be tool_use
@@ -5281,6 +5459,9 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             if ev.kind == "tool_call" and ev.call.id in streamed:
                 incomplete = incomplete or not ev.complete
                 continue
+            if ev.kind == "tool_incomplete":      # a call cut off before even its name (strict parsing)
+                incomplete = True
+                continue
             want = {"reasoning": "thinking", "content": "text", "tool_call": "tool_use", "tool_start": "tool_use"}[ev.kind]
             if ev.kind not in ("tool_call", "tool_start") and not ev.text:
                 continue
@@ -5289,7 +5470,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                 used_tool = True
             if open_kind != want or want == "tool_use":
                 if open_kind is not None:
-                    yield close()
+                    yield from close_events()
                 index += 1
                 open_kind = want
                 block = {"thinking": {"type": "thinking", "thinking": "", "signature": ""},
@@ -5312,10 +5493,10 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                     "type": "input_json_delta", "partial_json": json.dumps(ev.call.arguments, ensure_ascii=False)}}
         else:
             if open_kind is not None:
-                yield close()
+                yield from close_events()
             stop = "max_tokens" if incomplete else ("tool_use" if used_tool and x["finish"] == "stop" else \
                 "stop_sequence" if x.get("stop_sequence") else \
-                {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}[x["finish"]])
+                {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}.get(x["finish"], "end_turn"))
             # the final counts, Anthropic's way: input_tokens leaves out what the conversation cache already held,
             # which is cache_read_input_tokens (message_start could only say the whole prompt)
             reused = min(x.get("reused") or 0, len(ids))
@@ -5342,6 +5523,8 @@ def anthropic_collect(events) -> dict:
                 b["text"] += d["text"]
             elif d["type"] == "thinking_delta":
                 b["thinking"] += d["thinking"]
+            elif d["type"] == "signature_delta":
+                b["signature"] = d.get("signature", "")   # the block's closing signature: kept, not JSON
             else:                                  # input_json_delta pieces: parsed when complete
                 b["_json"] = b.get("_json", "") + d["partial_json"]
         elif name == "content_block_stop" and blocks and "_json" in blocks[-1]:
@@ -6028,6 +6211,7 @@ def make_handler(svc: Service):
                 body = (ROOT / "serve" / "web" / "index.html").read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")   # (a start shows the page shipped with it: never a cached one)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -6117,7 +6301,9 @@ def make_handler(svc: Service):
                                               ["text", "image", "video"] if isinstance(svc.vision, Vision) else
                                               ["text", "image"],
                                               "output_modalities": ["text"]}}
-                    self._json(200, {"object": "list", "data": [model] if loaded or svc.unloaded else []})
+                    # the model is listed even while it (re)starts - llama.cpp lists it throughout, and a
+                    # harness doing discovery at startup must not conclude there are no models at all
+                    self._json(200, {"object": "list", "data": [model]})
             elif path == "/props":
                 if self._authorized():
                     self._props()
@@ -6312,6 +6498,13 @@ def make_handler(svc: Service):
             params = {names.get(k, k): v for k, v in defaults.items()
                       if k in ("temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty",
                                "presence_penalty", "frequency_penalty", "penalty_last_n")}
+            # llama.cpp's /props always carries the full sampler defaults (its built-in floor under the
+            # GGUF's generation config); fill the same fields here so a harness reading props sees the
+            # same shape - values a config or the Chat settings named still win, penalties off by default
+            for k, v in (("temperature", 0.8), ("top_p", 0.95), ("top_k", 40), ("min_p", 0.05),
+                         ("repeat_penalty", 1.0), ("repeat_last_n", 64),
+                         ("presence_penalty", 0.0), ("frequency_penalty", 0.0)):
+                params.setdefault(k, v)
             params["n_predict"] = svc.shared.get("max_tokens", -1)
             props = {"default_generation_settings": {"n_ctx": svc.engine.max_context, "params": params},
                      "total_slots": max(1, int(getattr(svc.engine, "multi", 0) or 0)), "model_alias": svc.model, "chat_template": svc.template.source,
@@ -6558,7 +6751,8 @@ def make_handler(svc: Service):
                 config = {**req, **{k: effective[k] for k in ("temperature", "top_p") if k in effective}}
                 run = svc.run(ids, thinking, tools, max_new, sampling, cancel)
                 save = (lambda out: svc.responses.put(owner, out, history)) if req.get("store") and persist else None
-                events = response_events(svc.model, config, run, len(ids), persist=save, response_id=response_id,
+                events = response_events(req.get("model") if isinstance(req.get("model"), str) and req.get("model")
+                                         else svc.model, config, run, len(ids), persist=save, response_id=response_id,
                                          validation=validation, cancel=cancel)
                 yield from events
             finally:
@@ -6575,6 +6769,8 @@ def make_handler(svc: Service):
             req["_session"] = svc.session_identity(self.headers, req)
             req["_priority"] = sessioncache.tier_priority(req.get("service_tier"))
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
+            if os.environ.get("STRATA_DEBUG_PROMPT"):
+                _debug_dump("req", {"req": req})
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False),
                                                      string_tool_args=getattr(svc.template, "string_tool_args", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
@@ -6896,8 +7092,10 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
     presence_penalty, repetition_penalty, frequency_penalty, penalty_last_n, seed.  The request's own fields
     always win - an explicit temperature=0 still means greedy, a field set to null falls back to the default.
     A bad value refuses to start the server (a typo'd config should not quietly change sampling); unknown keys
-    are named at startup and ignored."""
-    out = {}
+    are named at startup and ignored. The model's own defaults (mntq_quants.model_defaults, its publisher's
+    generation config - the same values llama.cpp seeds from the GGUF) sit underneath: a sampling block that
+    names only some fields, or an empty one, no longer drops the rest to bare engine defaults."""
+    out = dict(mntq_quants.model_defaults(cfg)[0])
     for key, value in (cfg.get("sampling") or {}).items():
         if value is None:
             continue
@@ -7237,6 +7435,41 @@ def validate_server_config(config_path, engine: str = "mock") -> tuple[list[str]
     return errors, warnings
 
 
+def open_dashboard(url: str) -> None:
+    """Open the dashboard in a browser, fresh - Mantiq's default opening behaviour.  On Windows, Chrome or Edge
+    gets a window with a throwaway profile: the page, its scripts and its styles are read again from the server on
+    every start, the way Ctrl+Shift+R forces them past a tab's cache, and the next start begins from an empty one
+    whatever the last one left.  Anything the page keeps in localStorage starts at its defaults there (the theme,
+    the colour scheme); the settings that matter are the server's.  Neither browser: the default one, a new window.
+    The first browser found is used and the call returns at once - nothing here waits for it to close."""
+    if sys.platform == "win32":
+        exe = next((p for p in (
+            r"%ProgramFiles%\Google\Chrome\Application\chrome.exe",
+            r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe",
+            r"%LocalAppData%\Google\Chrome\Application\chrome.exe",
+            r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe",
+            r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe",
+            r"%LocalAppData%\Microsoft\Edge\Application\msedge.exe",
+        ) if Path(os.path.expandvars(p)).is_file()), None)
+        if exe is not None:
+            profile = Path(tempfile.mkdtemp(prefix="mantiq-dashboard-"))   # (a new one every start: no cache to reuse)
+            for old in Path(tempfile.gettempdir()).glob("mantiq-dashboard-*"):
+                try:                                    # (a profile a browser left behind a day ago: nothing uses it now)
+                    if old.is_dir() and old != profile and time.time() - old.stat().st_mtime > 86400:
+                        shutil.rmtree(old, ignore_errors=True)
+                except OSError:
+                    pass
+            try:
+                subprocess.Popen([os.path.expandvars(exe), f"--user-data-dir={profile}", "--new-window", "--no-first-run",
+                                  "--no-default-browser-check", url],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
+            except OSError:
+                pass                                     # (no permission, a broken install: the default browser below)
+    import webbrowser
+    webbrowser.open_new(url)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", choices=["mock", "mntq", "strata", "llama"], default="mock")   # (strata: the old name, kept for older scripts; llama: the bundled llama-server behind this server)
@@ -7449,6 +7682,12 @@ def main() -> int:
     svc.loop_guard = loop_guard_setting(cfg)            # (MNTQ_LOOP_GUARD=0 or "loop_guard": false: off)
     if not svc.loop_guard:
         print("[mntq] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
+    svc.force_tool_choice = force_tool_choice_setting(cfg)   # ("force_tool_choice": "required"/a tool name, MNTQ_FORCE_TOOL_CHOICE)
+    if svc.force_tool_choice:
+        print(f"[mntq] forced tool choice for tool-bearing requests that ask for none: {svc.force_tool_choice}", flush=True)
+    svc.loop_guard_api = loop_guard_api_setting(cfg)   # ("loop_guard_api": true / MNTQ_LOOP_GUARD_API=1: guard tool-bearing API requests too)
+    if svc.loop_guard_api:
+        print("[mntq] loop guard: also on tool-bearing API requests (loop_guard_api)", flush=True)
     svc.api_key = a.api_key or cfg.get("api_key", "")
     try:
         svc.cors_origins = parse_cors_origins(cfg.get("cors_origins"))
@@ -7529,10 +7768,9 @@ def main() -> int:
                   "-Direction Inbound -Protocol TCP -LocalPort " + str(a.port) + " -Action Allow -Profile Private\n"
                   "       (and set this network to Private in Windows' network settings)", flush=True)
     if a.open:
-        import webbrowser
         # (no run config: no model is set up yet - the browser opens on the Models page, where one is added)
         page = "/#models" if not a.config else "/"
-        webbrowser.open(f"http://{'127.0.0.1' if a.host in ('0.0.0.0', '') else a.host}:{a.port}{page}")
+        open_dashboard(f"http://{'127.0.0.1' if a.host in ('0.0.0.0', '') else a.host}:{a.port}{page}")
     # SIGTERM (llama-swap's cmdStop, systemd), SIGHUP (the terminal closed), Ctrl+C, Windows' Ctrl+Break and - with
     # --parent-pipe - the end of mntq.py (watch_parent) end the server alike: the engine gets QUIT and time to keep its
     # conversation.  A second signal while that runs (systemd signals the whole group, then the supervisor again) is

@@ -118,6 +118,13 @@ public:
 
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
+    /// Diagnostic (MNTQ_DUMP_QKV_FILE): the last run's window-local Q/K/V/attn buffers (last stage's).
+    const float* dbg_kcur() const { return next_ ? next_->dbg_kcur() : kcur_; }
+    const float* dbg_vcur() const { return next_ ? next_->dbg_vcur() : vcur_; }
+    const float* dbg_qcur() const { return next_ ? next_->dbg_qcur() : qcur_; }
+    const float* dbg_attn() const { return next_ ? next_->dbg_attn() : attn_; }
+    const float* dbg_qfull() const { return next_ ? next_->dbg_qfull() : qfull_; }
+    const int32_t* dbg_pos() const { return next_ ? next_->dbg_pos() : pos_; }
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
     /// The last window's head logits, rows [0, rows) (n_vocab floats each, raw: before any sampling), copied to
     /// `host`; valid until the next `run` (--dump-logits, issue #658).

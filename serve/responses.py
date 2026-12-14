@@ -137,9 +137,11 @@ def normalize_request(req):
     if top is not None and (type(top) is not int or not 0 <= top <= 20):
         raise ValueError("top_logprobs must be an integer from 0 to 20")
     if include not in (None, []):
-        no_reasoning = isinstance(req.get("reasoning"), dict) and req["reasoning"].get("effort") == "none"
-        if include != ["reasoning.encrypted_content"] or not no_reasoning:
-            raise ValueError("encrypted reasoning projection is only accepted with reasoning.effort=none; encryption is unavailable "
+        if include == ["reasoning.encrypted_content"]:
+            include = []          # accepted and dropped, whatever the effort: Codex sends this by default
+            # together with an effort, and no encrypted content is ever returned or replayed here
+        else:
+            raise ValueError("unsupported include values for this server "
                              f"(this request's include: {str(include)[:80]})")
     if req.get("service_tier", "auto") not in ("auto", "default", "flex", "priority"):
         # flex/priority are accepted as queue priorities (serve/sessioncache.tier_priority): on this
@@ -149,8 +151,8 @@ def normalize_request(req):
     if reasoning is not None:
         if not isinstance(reasoning, dict) or set(reasoning) - {"effort", "summary"}:
             raise ValueError("reasoning: only effort is supported")
-        if reasoning.get("summary") is not None:
-            raise ValueError("reasoning.summary is not supported; reasoning is returned as reasoning_text")
+        # reasoning.summary (Codex sends "auto" by default) is accepted and ignored: the reasoning is
+        # returned as reasoning_text deltas, never as summary parts - rejecting it 400'd every Codex turn
     metadata = req.get("metadata")
     if metadata is not None and (not isinstance(metadata, dict) or len(metadata) > 16 or any(
             not isinstance(k, str) or len(k) > 64 or not isinstance(v, str) or len(v) > 512
@@ -319,9 +321,11 @@ def response_events(model, req, run, prompt_tokens=0, persist=None, response_id=
     def check_call(call):
         if choice == "none":
             raise ValueError("tool_choice=none: the model generated a function call")
-        if call.name not in names:
-            raise ValueError(f"the model generated an undeclared function: {call.name}")
-        if isinstance(choice, dict) and call.name != choice["name"]:
+        # an undeclared function name is passed through, as llama.cpp and the Chat surface do: the client
+        # (Codex/OpenCode) answers it with its own unknown-tool error and the turn continues, instead of
+        # the whole response failing here over one hallucinated name
+        effective = call.name.rsplit("::", 1)[-1] if getattr(call, "namespace", None) else call.name
+        if isinstance(choice, dict) and effective != choice["name"] and call.name != choice["name"]:
             raise ValueError(f"tool_choice requires {choice['name']}, but the model called {call.name}")
         if req.get("parallel_tool_calls") is False and calls and call.id not in calls:
             raise ValueError("parallel_tool_calls=false: generation produced more than one function call")
@@ -368,7 +372,9 @@ def response_events(model, req, run, prompt_tokens=0, persist=None, response_id=
             yield event("response.content_part.done", **fields, content_index=0, part=part)
         elif item["type"] == "reasoning":
             yield event("response.reasoning_text.done", **fields, content_index=0, text=item["content"][0]["text"])
-        elif status == "completed":
+        elif item["type"] == "function_call":
+            # also on an incomplete call: SDKs awaiting arguments.done must not hang when the call is
+            # cut off (the item's own status below still says "incomplete")
             yield event("response.function_call_arguments.done", **fields, arguments=item["arguments"])
         item["status"] = status
         yield event("response.output_item.done", output_index=index, item=item)

@@ -37,6 +37,18 @@ public:
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                 int64_t ldy = 0, float beta = 0.0f);
 
+    /// FP32-exact variants (STRATA_PREFILL_FP32): weights dequantized/converted to FP32 in the scratch
+    /// (half the FP16 scratch's element count), activations FP32, SGEMM.  No activation or weight
+    /// rounding - the token path's arithmetic is Q8_1 activations over exact dequantized weights, and
+    /// llama.cpp's batched path quantizes activations to Q8_0; the FP16/BF16 GEMM path's double
+    /// rounding (weights AND activations) is what diverges from both.
+    void native32(const float* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
+                  int64_t ldy = 0, float beta = 0.0f);
+    void bf16f32(const float* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
+                 float beta = 0.0f);
+    void f16f32(const float* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
+                float beta = 0.0f);
+
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
 

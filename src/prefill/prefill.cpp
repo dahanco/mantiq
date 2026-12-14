@@ -116,6 +116,38 @@ inline bool gr_unfused() {
     return v;
 }
 
+// STRATA_PREFILL_FP32=1: dense projections in FP32-exact arithmetic (weights dequantized to FP32,
+// FP32 activations, SGEMM) instead of the FP16/BF16-activation GEMMs.  Measured motivation: the
+// chunked read's final residuals diverge from the verify-window read's by ~15% RMS within the first
+// tokens (logit gap -0.28 vs window +0.75 nats on the captured prompt) - the double rounding of
+// weights AND activations in every projection, compounding through 48 layers and the recurrent
+// state.  The token path (Q8_1 activations over exact dequantized weights) matches llama.cpp.
+inline bool prefill_fp32() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_PREFILL_FP32"); return e && e[0] == '1'; }();
+    return v;
+}
+inline bool fp32_native_on() {
+    static const bool v = [] {
+        const char* a = std::getenv("STRATA_PREFILL_FP32_NATIVE");
+        return prefill_fp32() || (a && a[0] == '1');
+    }();
+    return v;
+}
+inline bool fp32_bf16_on() {
+    static const bool v = [] {
+        const char* a = std::getenv("STRATA_PREFILL_FP32_BF16");
+        return prefill_fp32() || (a && a[0] == '1');
+    }();
+    return v;
+}
+inline bool fp32_hc_on() {
+    static const bool v = [] {
+        const char* a = std::getenv("STRATA_PREFILL_FP32_HC");
+        return a == nullptr || a[0] != '0';   // follows fp32_bf16_on unless explicitly 0
+    }();
+    return v && fp32_bf16_on();
+}
+
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 // Either cudaMalloc (owned, freed with the object) or a bump allocation from a borrowed region; with no base and
@@ -442,7 +474,7 @@ uint64_t gdn_set_bytes(size_t T) {
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const strata::kernels::QsaShapes& s) {
     Alloc a; a.count_only = true; bool ok = true;
-    a.take<float>(T * 512, ok); a.take<float>(T * 512, ok); a.take<float>(T * 12288, ok); a.take<float>(T * ZV, ok);
+    a.take<float>(T * s.n_head_kv * s.head_dim, ok); a.take<float>(T * s.n_head_kv * s.head_dim, ok); a.take<float>(T * 2 * s.n_head * s.head_dim, ok); a.take<float>(T * ZV, ok);
     a.take<float>(T * 128, ok); a.take<float>(T * 512, ok); a.take<float>(T * ZV, ok); a.take<uint16_t>(T * ZV, ok);
     a.take<int32_t>(T * (size_t) cap, ok);
     a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
@@ -678,7 +710,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     core::SessionState& ss = *m.ss;
     bool ok = true;
     m.emb = o.take<float>(T * N, ok); m.R = o.take<float>(T * D, ok);
-    m.xn = gr_unfused() ? o.take<float>(T * D, ok) : nullptr;   // F-1: not needed (gr_mix_r reads R)
+    m.xn = (gr_unfused() || prefill_fp32()) ? o.take<float>(T * D, ok) : nullptr;   // F-1 / FP32: FP32 normed rows
     m.grs = o.take<float>(T * HC, ok);
     m.xn16 = o.take<uint16_t>(T * D, ok); m.lo = o.take<float>(T * LR, ok); m.lo16 = o.take<uint16_t>(T * LR, ok);
     m.gated = o.take<float>(T * D, ok); m.inj = o.take<float>(T * HC, ok);
@@ -704,7 +736,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.y = a.take<float>(T * ZV, ok); m.y_h = a.take<uint16_t>(T * ZV, ok);
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
-        m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * 12288, ok);
+        m.Kc = b.take<float>(T * g.n_head_kv * g.head_dim, ok); m.Vc = b.take<float>(T * g.n_head_kv * g.head_dim, ok); m.Qf = b.take<float>(T * 2 * g.n_head * g.head_dim, ok);
         m.q = b.take<float>(T * ZV, ok); m.idx_raw = b.take<float>(T * 128, ok); m.q_idx = b.take<float>(T * 512, ok);
         m.attn = b.take<float>(T * ZV, ok); m.attn_h = b.take<uint16_t>(T * ZV, ok);
         m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
@@ -998,6 +1030,24 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
                std::string& err, int64_t ldy = 0) {
     if (w->kind != core::WeightKind::Bf16InF32 || !w->data) { err = "prefill: " + name + " is not a resident BF16 tensor"; return false; }
     gm.bf16(X, (const uint16_t*) w->data, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy);
+    return true;
+}
+
+// FP32-exact counterparts (STRATA_PREFILL_FP32): FP32 activations in, weights converted to FP32.
+bool native_proj32(Gemm& gm, const core::WeightRef* w, const float* X, float* Y, int64_t T, const std::string& name,
+                   std::string& err, int64_t ldy = 0) {
+    if (w->kind == core::WeightKind::F16InF32 && w->data != nullptr) {
+        gm.f16f32(X, (const uint16_t*) w->data, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy);
+        return true;
+    }
+    if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
+    gm.native32(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy);
+    return true;
+}
+bool bf16_proj32(Gemm& gm, const core::WeightRef* w, const float* X, float* Y, int64_t T, const std::string& name,
+                 std::string& err, int64_t ldy = 0) {
+    if (w->kind != core::WeightKind::Bf16InF32 || !w->data) { err = "prefill: " + name + " is not a resident BF16 tensor"; return false; }
+    gm.bf16f32(X, (const uint16_t*) w->data, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy);
     return true;
 }
 
@@ -1460,14 +1510,21 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                       *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
                 if (!wn || !wd || !wu || !wi) return false;
                 pt.mark(kPfHc, cs);
-                if (gr_unfused()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs);
+                if (gr_unfused() || prefill_fp32()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs);
                 else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs);
                 normed = false;
-                if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
+                if (fp32_hc_on() && m.xn) {
+                    if (!bf16_proj32(m.gemm, wd, m.xn, m.lo, T, sd, err)) return false;
+                } else if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
                 gr_silu(m.lo, m.lo16, T, m.cs);
-                if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err)) return false;
-                if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
-                if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
+                if (fp32_hc_on() && m.xn) {
+                    h2f(m.lo16, m.lo, T * LR, m.cs);   // FP32 silu output, back in m.lo (dead after gr_silu)
+                    if (!bf16_proj32(m.gemm, wu, m.lo, m.gated, T, su, err)) return false;
+                } else if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err)) return false;
+                if (fp32_hc_on() && m.xn) {
+                    if (!bf16_proj32(m.gemm, wi, m.xn, m.inj, T, si, err)) return false;
+                } else if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
+                if (gr_unfused() || prefill_fp32()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
                 else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
 
                 if (half == 0 && !core::is_qsa_layer(g, l)) {
@@ -1481,10 +1538,20 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     pt.mark(kPfGdn, cs);
                     float* state = ss.gdn_state + (size_t) gdn_index * gdn_floats;
                     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                    if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
-                    if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
-                    if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV)) return false;
-                    if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
+                    if (fp32_native_on()) {
+                        if (!native_proj32(m.gemm, wqkv, m.mixed, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
+                        if (!native_proj32(m.gemm, wg, m.mixed, m.z, T, v.name("attn_gate.weight"), err)) return false;
+                    } else {
+                        if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
+                        if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
+                    }
+                    if (fp32_bf16_on()) {
+                        if (!bf16_proj32(m.gemm, wa, m.mixed, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV)) return false;
+                        if (!bf16_proj32(m.gemm, wb, m.mixed, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
+                    } else {
+                        if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV)) return false;
+                        if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
+                    }
                     pt.mark(kPfGdnConv, cs);   // "gdn" is the projections in; the rest on their own lines
                     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
                     gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
@@ -1492,7 +1559,9 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
                                    g.arch == core::ModelArch::Qwen35Moe);
                     pt.mark(kPfGdnOut, cs);
-                    if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err)) return false;
+                    if (fp32_native_on()) {
+                        if (!native_proj32(m.gemm, wo, m.y, m.bo, T, v.name("ssm_out.weight"), err)) return false;
+                    } else if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err)) return false;
                     ++gdn_index;
                 } else if (half == 0) {
                     // ======================= QSA =======================
@@ -1506,13 +1575,24 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                           *wikn = need(v, "indexer.k_norm.weight", err);
                     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                     pt.mark(kPfQsa, cs);
-                    if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
-                    if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
-                    if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
-                    if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err)) return false;
-                    if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err)) return false;
-                    rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
-                    rope(m.Kc, T, 2, 256, 512, p0, (float) strata::kernels::qsa_freq_base(), m.cs);
+                    if (fp32_native_on()) {
+                        if (!native_proj32(m.gemm, wk, m.mixed, m.Kc, T, v.name("attn_k.weight"), err)) return false;
+                        if (!native_proj32(m.gemm, wv, m.mixed, m.Vc, T, v.name("attn_v.weight"), err)) return false;
+                        if (!native_proj32(m.gemm, wq, m.mixed, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+                    } else {
+                        if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
+                        if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
+                        if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+                    }
+                    if (fp32_bf16_on()) {
+                        if (!bf16_proj32(m.gemm, wik, m.mixed, m.idx_raw, T, v.name("indexer.k_proj.weight"), err)) return false;
+                        if (!bf16_proj32(m.gemm, wiq, m.mixed, m.q_idx, T, v.name("indexer.q_proj.weight"), err)) return false;
+                    } else {
+                        if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err)) return false;
+                        if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err)) return false;
+                    }
+                    rms_rows(m.Kc, (const float*) wkn->data, T * s.n_head_kv, s.head_dim, s.head_dim, EPS, m.cs);
+                    rope(m.Kc, T, (int) s.n_head_kv, (int) s.head_dim, (int) (s.n_head_kv * s.head_dim), p0, (float) strata::kernels::qsa_freq_base(), m.cs);
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
                     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
                     const bool staged = st.kv_mode == 1;
@@ -1540,10 +1620,79 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                   st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
                                   &st.host, staged ? &m.stage : nullptr);
                     }
-                    split_q(m.Qf, m.q, T, m.cs);
-                    rms_rows(m.q, (const float*) wqn->data, T * 24, 256, 256, EPS, m.cs);
-                    rope(m.q, T, 24, 256, 6144, p0, (float) strata::kernels::qsa_freq_base(), m.cs);
-                    if (st.kv_q4) strata::kernels::fwht256_inplace_cuda(m.q, T * 24, m.cs);
+                    // MNTQ_DUMP_QKV_FILE (diagnostic): layer 3's pre-split QF (q+gate) at sampled positions.
+                    if (static const char* qf = std::getenv("MNTQ_DUMP_QKV_FILE"); qf != nullptr && l == 3 && c0 == 0) {
+                        cudaStreamSynchronize(m.cs);
+                        static const int64_t poss[] = {4, 5, 9, 16, 64, 128};
+                        std::vector<float> buf(2 * ZV);
+                        const std::string pf = std::string(qf) + ".qf";
+                        if (std::FILE* f = std::fopen(pf.c_str(), "wb")) {
+                            for (int64_t pp : poss) {
+                                if (pp >= T) continue;
+                                const int32_t pl = (int32_t) pp;
+                                std::fwrite(&pl, 4, 1, f);
+                                cudaMemcpy(buf.data(), m.Qf + (size_t) pp * 2 * ZV, 12288 * 4, cudaMemcpyDeviceToHost);
+                                std::fwrite(buf.data(), 4, buf.size(), f);
+                            }
+                            std::fclose(f);
+                        }
+                    }
+                    split_q_heads(m.Qf, m.q, T * ZV, s.n_head, s.head_dim, m.cs);
+                    // MNTQ_DUMP_QKV_FILE (diagnostic): layer 3's post-split, pre-norm Q at sampled positions.
+                    if (static const char* qf = std::getenv("MNTQ_DUMP_QKV_FILE"); qf != nullptr && l == 3 && c0 == 0) {
+                        cudaStreamSynchronize(m.cs);
+                        static const int64_t poss[] = {4, 5, 9, 16, 64, 128};
+                        std::vector<float> buf(ZV);
+                        const std::string sf = std::string(qf) + ".qs";
+                        if (std::FILE* f = std::fopen(sf.c_str(), "wb")) {
+                            for (int64_t pp : poss) {
+                                if (pp >= T) continue;
+                                const int32_t pl = (int32_t) pp;
+                                std::fwrite(&pl, 4, 1, f);
+                                cudaMemcpy(buf.data(), m.q + (size_t) pp * ZV, (size_t) ZV * 4, cudaMemcpyDeviceToHost);
+                                std::fwrite(buf.data(), 4, buf.size(), f);
+                            }
+                            std::fclose(f);
+                        }
+                    }
+                    rms_rows(m.q, (const float*) wqn->data, T * s.n_head, s.head_dim, s.head_dim, EPS, m.cs);
+                    // MNTQ_DUMP_QKV_FILE (diagnostic): layer 3's post-norm, pre-rope Q at sampled positions.
+                    if (static const char* qf = std::getenv("MNTQ_DUMP_QKV_FILE"); qf != nullptr && l == 3 && c0 == 0) {
+                        cudaStreamSynchronize(m.cs);
+                        static const int64_t poss[] = {4, 5, 9, 16, 64, 128};
+                        std::vector<float> buf(ZV);
+                        const std::string rf = std::string(qf) + ".qr";
+                        if (std::FILE* f = std::fopen(rf.c_str(), "wb")) {
+                            for (int64_t pp : poss) {
+                                if (pp >= T) continue;
+                                const int32_t pl = (int32_t) pp;
+                                std::fwrite(&pl, 4, 1, f);
+                                cudaMemcpy(buf.data(), m.q + (size_t) pp * ZV, (size_t) ZV * 4, cudaMemcpyDeviceToHost);
+                                std::fwrite(buf.data(), 4, buf.size(), f);
+                            }
+                            std::fclose(f);
+                        }
+                    }
+                    rope(m.q, T, (int) s.n_head, (int) s.head_dim, (int) ZV, p0, (float) strata::kernels::qsa_freq_base(), m.cs);
+                    // MNTQ_DUMP_QKV_FILE (diagnostic): layer 3's normed+roped K/V/Q at sampled positions.
+                    if (static const char* qf = std::getenv("MNTQ_DUMP_QKV_FILE"); qf != nullptr && l == 3 && c0 == 0) {
+                        cudaStreamSynchronize(m.cs);
+                        static const int64_t poss[] = {4, 5, 9, 16, 64, 128};
+                        std::vector<float> buf(1024 + ZV);
+                        if (std::FILE* f = std::fopen(qf, "wb")) {
+                            for (int64_t pp : poss) {
+                                if (pp >= T) continue;
+                                const int32_t pl = (int32_t) pp;
+                                std::fwrite(&pl, 4, 1, f);
+                                cudaMemcpy(buf.data(), m.Kc + (size_t) pp * 512, 512 * 4, cudaMemcpyDeviceToHost);
+                                cudaMemcpy(buf.data() + 512, m.Vc + (size_t) pp * 512, 512 * 4, cudaMemcpyDeviceToHost);
+                                cudaMemcpy(buf.data() + 1024, m.q + (size_t) pp * ZV, (size_t) ZV * 4, cudaMemcpyDeviceToHost);
+                                std::fwrite(buf.data(), 4, buf.size(), f);
+                            }
+                            std::fclose(f);
+                        }
+                    }
+                    if (st.kv_q4) strata::kernels::fwht256_inplace_cuda(m.q, T * s.n_head, m.cs);
                     rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, m.cs);
                     rope(m.q_idx, T, 4, 128, 512, p0, (float) strata::kernels::qsa_freq_base(), m.cs);
                     // the indexer appends, token by token; then scores + selection for many queries at once:
@@ -1684,10 +1833,30 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                                                    m.steps_dev + t0 * strata::kernels::kStepCount, m.cap,
                                                                    s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
                         }
-                    if (st.kv_q4 || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * 24, m.cs);
+                    if (st.kv_q4 || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * s.n_head, m.cs);
                     pt.mark(kPfQsa, cs);
-                    gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
-                    if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
+                    // MNTQ_DUMP_QKV_FILE (diagnostic): layer 3's attention output at sampled positions.
+                    if (static const char* qf = std::getenv("MNTQ_DUMP_QKV_FILE"); qf != nullptr && l == 3 && c0 == 0) {
+                        cudaStreamSynchronize(m.cs);
+                        static const int64_t poss[] = {4, 5, 9, 16, 64, 128};
+                        std::vector<float> buf(ZV);
+                        const std::string af = std::string(qf) + ".attn";
+                        if (std::FILE* f = std::fopen(af.c_str(), "wb")) {
+                            for (int64_t pp : poss) {
+                                if (pp >= T) continue;
+                                const int32_t pl = (int32_t) pp;
+                                std::fwrite(&pl, 4, 1, f);
+                                cudaMemcpy(buf.data(), m.attn + (size_t) pp * ZV, (size_t) ZV * 4, cudaMemcpyDeviceToHost);
+                                std::fwrite(buf.data(), 4, buf.size(), f);
+                            }
+                            std::fclose(f);
+                        }
+                    }
+                    gate_attn_heads(m.attn, m.Qf, m.attn_h, T * ZV, s.n_head, s.head_dim, m.cs);
+                    if (fp32_native_on()) {
+                        h2f(m.attn_h, m.q, (size_t) T * (size_t) ZV, m.cs);   // m.q is dead after the attend
+                        if (!native_proj32(m.gemm, wo, m.q, m.bo, T, v.name("attn_output.weight"), err)) return false;
+                    } else if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
                     ++qsa_index;
                 } else {
                     // ======================= MoE =======================
@@ -1698,15 +1867,29 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                           *wsd = need(v, "ffn_down_shexp.weight", err);
                     if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
                     pt.mark(kPfRouter, cs);
-                    if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err)) return false;
+                    if (fp32_bf16_on()) {
+                        if (!bf16_proj32(m.gemm, wr, m.mixed, m.logits, T, v.name("ffn_gate_inp.weight"), err)) return false;
+                    } else if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err)) return false;
                     route(m.logits, m.ids, m.w, T, m.g->n_expert, K, m.cs);
                     // the shared expert and its scalar gate
-                    if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
-                    if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
+                    if (fp32_native_on()) {
+                        if (!native_proj32(m.gemm, wsg, m.mixed, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
+                        if (!native_proj32(m.gemm, wsu, m.mixed, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
+                    } else {
+                        if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
+                        if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
+                    }
                     swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs);
-                    if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
+                    if (fp32_native_on()) {
+                        h2f(m.sh_h, m.GU, (size_t) T * (size_t) FF, m.cs);   // m.GU is dead until the routed experts
+                        if (!native_proj32(m.gemm, wsd, m.GU, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
+                    } else if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
                     if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
-                    m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
+                    if (fp32_bf16_on()) {
+                        if (!bf16_proj32(m.gemm, wgi, m.mixed, m.sg, T, v.name("ffn_gate_inp_shexp.weight"), err)) return false;
+                    } else {
+                        m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
+                    }
                     // group the (token, k) pairs by expert on the host
                     pt.mark(kPfHostGroup, cs);
                     // (the sync below also orders this layer's writes of slot/src/bounds after the previous
@@ -2001,6 +2184,26 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 }
                 if (half == 1 && strata::kernels::cvec().covers(l))   // --control-vector-scaled
                     strata::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
+            }
+            // MNTQ_DUMP_R_LAYER (diagnostic): per-layer final residuals of the first chunk at sampled
+            // positions (records: int32 layer, int32 pos, D floats) - layer-wise bisect vs the verifier.
+            if (static const char* df = std::getenv("MNTQ_DUMP_R_LAYER"); df != nullptr && c0 == 0 && hand_in_ == nullptr) {
+                cudaStreamSynchronize(m.cs);
+                static const int64_t poss[] = {0, 1, 2, 3, 4, 5, 9, 16, 64, 128};
+                std::vector<float> row((size_t) D);
+                if (std::FILE* f = std::fopen(df, "ab")) {
+                    for (int64_t pp : poss) {
+                        if (pp >= T) continue;
+                        if (cudaMemcpy(row.data(), m.R + (size_t) pp * (size_t) D, (size_t) D * 4,
+                                       cudaMemcpyDeviceToHost) != cudaSuccess)
+                            break;
+                        const int32_t ll = (int32_t) l, pl = (int32_t) pp;
+                        std::fwrite(&ll, 4, 1, f);
+                        std::fwrite(&pl, 4, 1, f);
+                        std::fwrite(row.data(), 4, row.size(), f);
+                    }
+                    std::fclose(f);
+                }
             }
         }
         if (issuer.joinable()) {
