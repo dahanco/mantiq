@@ -21,7 +21,9 @@ Two self-contained builds. Extract, then run `START-MNTQ.bat`.
   (`dir="auto"`) and aligned right - paragraphs, headings, lists, quotes and table cells - while code
   and maths stay left-to-right, even mixed within one answer.
 - **MTP drafter experts sized from the pack's own router**, not the canonical geometry, so pruned or
-  resized packs draft with the expert table they actually carry.
+  resized packs draft with the expert table they actually carry. On the plain qwen35moe path the loader
+  also reads `experts.txt` as the `n_embd`/`n_ff` its packer writes (it previously took the embedding
+  width for the expert count, so every qwen35moe/Qwopus pack failed to start).
 
 `VERSION` is 2.1.2 in the main tree and both portable packages; the `MNTQ-BUILD.json` version fields are synced.
 Both portable binaries were rebuilt from this tree and embed 2.1.2; `release\_zip_verify.py` confirmed it. The
@@ -30,5 +32,5 @@ start.
 
 | File | SHA-256 |
 | --- | --- |
-| `Mantiq-Portable-CPU.zip` | `BE873BBA298CAE2E3C8A07F11CE8C4B75FA1D13E24BB0762B1CE47F10744ADAA` |
-| `Mantiq-Portable-CUDA.zip` | `8D7BD85B2CFFFD865E06F00AD0B95680BA668849E53D204069BB28F92A681E41` |
+| `Mantiq-Portable-CPU.zip` | `9E6C747CFFEBB17BE7FB9E96113616DDCC7F5ACD708AF7BA44BE6C1C2903EBD7` |
+| `Mantiq-Portable-CUDA.zip` | `92FBE1AF20C304A004AAF6187AEB9C88B5CE97DE5B0975D3D9499F6FC32C1877` |
