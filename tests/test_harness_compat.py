@@ -11,8 +11,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from serve.frontend import OutputParser, anthropic_to_messages, openai_to_messages
 from serve.responses import normalize_request
-from serve.server import (ContextOverflow, LlamaServerEngine, Service, force_tool_choice_setting, harness_request,
-                          loop_guard_api_setting, sampling_defaults_from_config, think_budget_plan)
+from serve.server import (ContextOverflow, HARNESS_STEP_DEFAULT, HARNESS_THINK_MAX, LlamaServerEngine, Service,
+                          force_tool_choice_setting, harness_request, harness_step_think, harness_think_cap,
+                          loop_guard_api_setting, sampling_defaults_from_config, think_budget_plan, tool_continuation)
 
 TOOLS = [{"type": "function", "function": {"name": "read", "description": "Read a file",
                                            "parameters": {"type": "object",
@@ -322,10 +323,18 @@ class LlamaLaneBudgetTest(unittest.TestCase):
 
 
 class HarnessThinkCapTest(unittest.TestCase):
-    """Faithful pipe for harness (tool-bearing API) requests, like llama.cpp: no server-imposed thinking cap,
-    no per-step policy.  The budget is the run config's, narrowed only by a client's numeric
-    thinking.budget_tokens.  (The <6000 cap / step-budget experiments of Dec 2026 were removed: they made real
-    harnesses loop worse.)"""
+    """A harness (tool-bearing API request, not the web chat) thinks strictly under HARNESS_THINK_MAX tokens,
+    whatever the run config or the client's thinking.budget_tokens says; past the cap the rest of the output is
+    the answer or the tool call."""
+
+    def test_cap_is_under_6000(self):
+        self.assertEqual(HARNESS_THINK_MAX, 6000)
+        self.assertLess(harness_think_cap({}), 6000)
+        self.assertEqual(harness_think_cap({}), 5999)
+        self.assertEqual(harness_think_cap({"MNTQ_HARNESS_THINK_CAP": "3000"}), 3000)
+        self.assertEqual(harness_think_cap({"STRATA_HARNESS_THINK_CAP": "4000"}), 4000)
+        self.assertEqual(harness_think_cap({"MNTQ_HARNESS_THINK_CAP": "9000"}), 5999)   # never raised
+        self.assertIsNone(harness_think_cap({"MNTQ_HARNESS_THINK_CAP": "0"}))           # off
 
     def test_harness_detection(self):
         self.assertTrue(harness_request([{"name": "edit"}], {"_api": "openai"}))
@@ -338,42 +347,37 @@ class HarnessThinkCapTest(unittest.TestCase):
         sampling = {"_api": api, **extra}
         return think_budget_plan(configured, max_new, [{"name": "edit"}] if tools else None, sampling, True)
 
-    def test_harness_gets_the_config_budget_like_everyone_else(self):
-        # no server cap: the config budget (plus the THINK_GRACE hard close) for a harness request too
-        budget, soft, harness = self.plan(32768, None)
-        self.assertTrue(harness)
-        self.assertEqual(soft, 32768)
-        self.assertEqual(budget, 32768 + 512)
-        budget, soft, _ = self.plan(32768, 32000)    # budget >= max_new: no grace fits, budget stands as sent
-        self.assertEqual((budget, soft), (32768, None))
-        # a budget that cannot trigger inside max_new is left alone (faithful: ends on length in the thinking,
-        # as llama.cpp would with --reasoning-budget), and config 0 stays "no budget"
-        budget, soft, _ = self.plan(32768, 8192)
-        self.assertEqual((budget, soft), (32768, None))
-        budget, soft, _ = self.plan(0, None)
-        self.assertEqual((budget, soft), (0, None))
+    def test_harness_capped_below_6000_regardless_of_config(self):
+        for max_new in (None, 32000, 8192):
+            budget, soft, harness = self.plan(32768, max_new)
+            self.assertTrue(harness)
+            self.assertLess(budget, 6000)
+            self.assertIsNone(soft)
+        budget, _, _ = self.plan(0, None)                       # "no limit" in the config is capped too
+        self.assertLess(budget, 6000)
 
-    def test_client_budget_is_an_upper_bound(self):
+    def test_client_budget_is_an_upper_bound_under_the_cap(self):
         budget, soft, _ = self.plan(32768, None, _think_req=2000)
         self.assertEqual(soft, 2000)
         self.assertLessEqual(budget, 2512)
-        budget, soft, _ = self.plan(32768, None, _think_req=16000)   # a big client budget stands as sent
-        self.assertEqual(soft, 16000)
-        self.assertEqual(budget, 16000 + 512)
+        self.assertLess(budget, 6000)
+        budget, soft, _ = self.plan(32768, None, _think_req=16000)   # the harness cap wins over a big request
+        self.assertLess(budget, 6000)
+        self.assertIsNone(soft)
 
     def test_small_max_tokens_leave_room_for_the_answer_or_tool_call(self):
-        # the tiny-max_new reserve is for non-harness requests (a title side request, say)
-        budget, _, _ = self.plan(32768, 4000, tools=False)
+        budget, _, _ = self.plan(32768, 4000)
         self.assertEqual(budget, 2975)
         self.assertGreaterEqual(4000 - budget, 1024)
-        budget, _, _ = self.plan(32768, 512, tools=False)
+        budget, _, _ = self.plan(32768, 512)
         self.assertLess(budget, 512)
         self.assertGreaterEqual(512 - budget, 256)
 
-    def test_soft_grace_applies_to_harness_budgets_too(self):
+    def test_soft_grace_never_carries_past_the_cap(self):
         budget, soft, _ = self.plan(5900, None)
         self.assertEqual(soft, 5900)
-        self.assertEqual(budget, 5900 + 512)
+        self.assertLessEqual(budget, 5999)
+        self.assertLess(budget, 6000)
 
     def test_web_chat_and_plain_clients_keep_their_budget(self):
         budget, soft, harness = self.plan(32768, None, api="web")
@@ -413,8 +417,9 @@ class HarnessThinkCapTest(unittest.TestCase):
         _, _, kw = anthropic_to_messages(req)
         self.assertNotIn("_think_budget_req", kw)
 
-    def test_prepare_moves_client_budget(self):
+    def test_prepare_moves_client_budget_and_builds_act_note(self):
         import types
+        from serve.server import HARNESS_ACT_NOTE
         svc = object.__new__(Service)
         svc.loop_guard = False
         svc.force_tool_choice = None
@@ -451,14 +456,41 @@ class HarnessThinkCapTest(unittest.TestCase):
         self.assertEqual(kwargs.get("_think_req"), 16000)
         self.assertNotIn("_think_budget_req", seen["kwargs"])
         self.assertNotIn("_think_req", seen["kwargs"])
-        self.assertIsNone(kwargs.get("_act_suffix"))            # no "act now" retry is built any more
+        act = kwargs.get("_act_suffix")
+        self.assertIsNotNone(act)
+        self.assertFalse(act[1])                                # thinking closed: the next words are the answer
+        text = "".join(chr(c) for c in act[0])
+        self.assertIn(HARNESS_ACT_NOTE, text)
+        self.assertTrue(text.endswith("<|assistant|>"))
 
-    def test_anthropic_tool_result_normalised_to_tool(self):
+    def test_step_think_setting(self):
+        self.assertEqual(harness_step_think({}), HARNESS_STEP_DEFAULT)   # briefly, in the thinking channel
+        self.assertEqual(harness_step_think({"MNTQ_HARNESS_STEP_THINK": "0"}), 0)
+        self.assertEqual(harness_step_think({"MNTQ_HARNESS_STEP_THINK": "1200"}), 1200)
+        self.assertEqual(harness_step_think({"MNTQ_HARNESS_STEP_THINK": "9000"}), 5999)   # never above the cap
+        self.assertEqual(harness_step_think({"MNTQ_HARNESS_THINK_CAP": "3000",
+                                             "MNTQ_HARNESS_STEP_THINK": "4000"}), 3000)
+        self.assertIsNone(harness_step_think({"MNTQ_HARNESS_THINK_CAP": "0"}))            # whole policy off
+
+    def test_tool_continuation_detection(self):
+        call = {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "bash"}}]}
+        self.assertTrue(tool_continuation([call, {"role": "tool", "content": "done"}]))
+        # Anthropic's tool_result + text in one user turn: normalised to tool then user
+        self.assertTrue(tool_continuation([call, {"role": "tool", "content": "done"},
+                                           {"role": "user", "content": "and then?"}]))
+        # a failed call reported as a user message
+        self.assertTrue(tool_continuation([call, {"role": "user", "content": "tool failed"}]))
+        self.assertFalse(tool_continuation([call, {"role": "assistant", "content": "working"}]))
+        self.assertFalse(tool_continuation([{"role": "user", "content": "fix it"}]))
+        self.assertFalse(tool_continuation([]))
+
+    def test_anthropic_tool_result_is_a_continuation(self):
         req = {"messages": [
             {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read", "input": {}}]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}]}
         messages, _, _ = anthropic_to_messages(req)
         self.assertEqual(messages[-1]["role"], "tool")
+        self.assertTrue(tool_continuation(messages))
 
     def make_svc(self):
         import types
@@ -495,49 +527,54 @@ class HarnessThinkCapTest(unittest.TestCase):
         svc.generation_open = lambda ids, m, t, k: 0
         return svc, seen
 
-    def test_tool_result_turns_are_prepared_like_any_other_turn(self):
-        # faithful pipe: a tool-result follow-up gets no step policy - thinking as the client/template dictate,
-        # narrowed only by the client's own numeric budget when it sends one
+    def test_tool_result_turns_act_without_fresh_thinking(self):
+        from unittest.mock import patch
         messages = [{"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "bash"}}]},
                     {"role": "tool", "content": "done"}]
         tools = [{"name": "bash", "parameters": {}}]
+        # by default the follow-up still thinks, briefly: with thinking off outright the model reasons in its
+        # answer text instead, unbounded, and never calls the tool (seen live on qwen35moe, 2026-12-15)
         svc, seen = self.make_svc()
         kwargs = {}
         _, thinking, _ = svc.prepare(messages, tools, kwargs, 8192, api="openai")
         self.assertTrue(thinking)
         self.assertNotEqual(seen["kwargs"].get("enable_thinking"), False)
-        self.assertIsNone(kwargs.get("_think_req"))
-        # the client's own budget still narrows it
-        svc, seen = self.make_svc()
-        kwargs = {"_think_budget_req": 800}
-        _, thinking, _ = svc.prepare(messages, tools, kwargs, 8192, api="anthropic")
-        self.assertTrue(thinking)
-        self.assertEqual(kwargs.get("_think_req"), 800)
-        # a client's own thinking-off is honoured as sent (llama.cpp does not override it either)
-        svc, seen = self.make_svc()
-        kwargs = {"enable_thinking": False}
-        _, thinking, _ = svc.prepare(messages, tools, kwargs, 8192, api="openai")
-        self.assertFalse(thinking)
-        # the web chat's MCP round and a client without tools are the same faithful pipe
+        self.assertEqual(kwargs.get("_think_req"), HARNESS_STEP_DEFAULT)
+        # MNTQ_HARNESS_STEP_THINK=0 restores the no-thinking follow-up
+        with patch.dict("os.environ", {"MNTQ_HARNESS_STEP_THINK": "0"}):
+            svc, seen = self.make_svc()
+            kwargs = {}
+            _, thinking, _ = svc.prepare(messages, tools, kwargs, 8192, api="openai")
+            self.assertFalse(thinking)
+            self.assertIs(seen["kwargs"].get("enable_thinking"), False)
+            self.assertIsNone(kwargs.get("_think_req"))
+        # a step budget, when the operator asks for one
+        with patch.dict("os.environ", {"MNTQ_HARNESS_STEP_THINK": "1200"}):
+            svc, seen = self.make_svc()
+            kwargs = {"_think_budget_req": 800}
+            _, thinking, _ = svc.prepare(messages, tools, kwargs, 8192, api="anthropic")
+            self.assertTrue(thinking)
+            self.assertNotEqual(seen["kwargs"].get("enable_thinking"), False)
+            self.assertEqual(kwargs.get("_think_req"), 800)       # the client's smaller budget still wins
+        # the web chat's MCP round and a client without tools keep their thinking
         svc, seen = self.make_svc()
         _, thinking, _ = svc.prepare(messages, tools, {}, 8192, api="web")
         self.assertTrue(thinking)
         svc, seen = self.make_svc()
         _, thinking, _ = svc.prepare(messages, None, {}, 8192, api="openai")
         self.assertTrue(thinking)
-        # a new user task is prepared the same way
+        # a new user task is not a continuation: it gets the task's budget again
         svc, seen = self.make_svc()
         _, thinking, _ = svc.prepare([{"role": "user", "content": "fix it"}], tools, {}, 8192, api="openai")
         self.assertTrue(thinking)
-        # (a history carrying an old compaction instruction still trips the pre-existing compaction switch -
-        # thinking off for the summary - which is separate from harness handling and unchanged)
+        # a compaction earlier in the history does not switch the step policy off for later tool continuations
         svc, seen = self.make_svc()
         msgs = [{"role": "user", "content": "Update the existing checkpoint into one consolidated summary."},
                 {"role": "assistant", "content": "summary"}] + messages
         kwargs = {}
         _, thinking, _ = svc.prepare(msgs, tools, kwargs, 8192, api="openai")
-        self.assertFalse(thinking)
-        self.assertIsNone(kwargs.get("_think_req"))
+        self.assertTrue(thinking)
+        self.assertEqual(kwargs.get("_think_req"), HARNESS_STEP_DEFAULT)
 
     def test_overflowing_max_tokens_is_clamped_for_api_requests(self):
         # OpenCode log 2026-12-15: prompt ~17-21K + max_tokens 16384 in a 32768 context got a 400 every minute

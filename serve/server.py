@@ -465,13 +465,30 @@ _THINK_BOUNDARY = re.compile(r"(?:\n|(?<![\d.])[.!?][\"')\]]*|[。！？])[ \t]*
 
 _WEAK_BOUNDARY = re.compile(r"[.!?][\"')\]]*[ \t]*")
 
-# A harness request - a code agent (Pi, OpenCode, Claude Code, ...) rather than a chat client - gets a faithful
-# pipe, exactly like llama.cpp: no server-imposed thinking cap, no per-step thinking policy, no "act now" retries,
-# no prompt rewriting (the loop guard stays off for these too, Service._loop_guard_on).  Its thinking budget is the
-# run config's ("thinking_budget", Mantiq's --reasoning-budget), narrowed only by a client's own numeric thinking
-# budget (Anthropic thinking.budget_tokens, frontend._think_budget_req -> _think_req).  Steering experiments in
-# Dec 2026 (a <6000 cap, tool-step budgets, thinking-off follow-ups) all made real harnesses loop worse - the model
-# reasoned in its answer text, or orbited a subtask with probes - so the behaviour was removed, not tuned.
+# A harness request - a code agent (Pi, OpenCode, Claude Code, ...) rather than a chat client - may not think for six
+# thousand tokens: past that its turn must be the answer (a file written or edited, a tool call, the final words), not
+# more reasoning.  The cap overrides both the run config's thinking_budget and a client's own thinking.budget_tokens;
+# MNTQ_HARNESS_THINK_CAP (STRATA_ likewise) lowers it, 0 turns it off.  Service.run applies it, via
+# think_budget_plan, only to tool-bearing API requests that are not the web chat.
+HARNESS_THINK_MAX = 6000
+HARNESS_ACT_NOTE = ("[The server's note, not the user: your thinking budget is spent and you stopped without an answer. "
+                    "Do not reason further - act now: call the tool you need (write, edit, run) or write the final "
+                    "answer.]")
+
+
+def harness_think_cap(env=None) -> int | None:
+    """The thinking budget ceiling for a harness request: strictly under HARNESS_THINK_MAX tokens, or None when
+    MNTQ_HARNESS_THINK_CAP=0 says no cap.  The environment may lower the ceiling, never raise it."""
+    env = os.environ if env is None else env
+    v = env.get("STRATA_HARNESS_THINK_CAP", env.get("MNTQ_HARNESS_THINK_CAP"))
+    ceiling = HARNESS_THINK_MAX - 1
+    if v is None or not str(v).strip():
+        return ceiling
+    try:
+        n = int(str(v).strip())
+    except ValueError:
+        return ceiling
+    return None if n <= 0 else max(1, min(n, ceiling))
 
 
 def harness_request(tools, sampling) -> bool:
@@ -480,24 +497,69 @@ def harness_request(tools, sampling) -> bool:
     return bool(tools) and (sampling or {}).get("_api") != "web"
 
 
+def tool_continuation(messages) -> bool:
+    """Whether a request's last turn is a tool result: the harness is mid-task, asking the model what to do after a
+    tool ran.  The normalised forms are role "tool" (OpenAI, Responses; Anthropic's tool_result blocks become one),
+    or a user message right after tool results (Anthropic's tool_result + text in the same user turn) or right after
+    an assistant call (a harness that reports a failed call as a user message)."""
+    messages = [m for m in messages or [] if isinstance(m, dict)]
+    if not messages:
+        return False
+    last = messages[-1]
+    role = last.get("role")
+    if role == "tool":
+        return True
+    if role != "user":
+        return False
+    prev = next((m for m in reversed(messages[:-1]) if m.get("role") != "system"), None)
+    return bool(prev) and (prev.get("role") == "tool" or
+                           (prev.get("role") == "assistant" and prev.get("tool_calls")))
+
+
+HARNESS_STEP_DEFAULT = 1024          # a tool-step follow-up's thinking budget when MNTQ_HARNESS_STEP_THINK is unset
+
+
+def harness_step_think(env=None) -> int | None:
+    """Thinking budget for a harness request that continues after a tool result, in tokens.  None: no step policy (the
+    harness cap is switched off and MNTQ_HARNESS_STEP_THINK / STRATA_ did not ask for one).  Unset (with the cap on):
+    HARNESS_STEP_DEFAULT.  The follow-ups still think, briefly and in the thinking channel: with thinking switched
+    off outright the model reasons in its answer text instead, unbounded, and never calls the tool (seen live on
+    qwen35moe: 10K+ tokens of "answering" monologue cut at length, retried by the harness).  0: no thinking on
+    follow-ups (the old behaviour).  N > 0: at most N tokens, never more than the harness cap."""
+    env = os.environ if env is None else env
+    v = env.get("STRATA_HARNESS_STEP_THINK", env.get("MNTQ_HARNESS_STEP_THINK"))
+    cap = harness_think_cap(env)
+    if v is None or not str(v).strip():
+        return None if cap is None else HARNESS_STEP_DEFAULT
+    try:
+        n = int(str(v).strip())
+    except ValueError:
+        n = 0
+    if n <= 0:
+        return 0
+    return min(n, cap) if cap is not None else n
+
+
 def think_budget_plan(configured, max_new, tools, sampling, in_think):
     """-> (budget, soft, harness): the thinking budget this engine call gets (0 = none), the token count at which the
     reasoning is closed at its next sentence or line end (None: the engine's own close alone), and whether this is a
-    harness request.  Faithful pipe: the budget is the run config's `configured`, narrowed only by a client's numeric
-    thinking budget (`_think_req`: Anthropic's thinking.budget_tokens) - no server cap for a harness.  The tiny-
-    max_new reserve (room kept for the answer after a forced close) applies to non-harness requests only; a harness
-    request's max_new is honoured exactly as sent, as llama.cpp honours n_predict."""
+    harness request.  The smallest of the run config's `configured`, a client's numeric thinking budget
+    (`_think_req`: Anthropic's thinking.budget_tokens) and, for a harness, the cap applies; max_new then lowers it
+    when that output limit is tiny, and always leaves room for the answer or tool call after the close."""
     harness = harness_request(tools, sampling)
     if not in_think:
         return 0, None, harness
+    cap = harness_think_cap() if harness else None
     budget = int(configured or 0)
     req = (sampling or {}).get("_think_req")
     if isinstance(req, int) and not isinstance(req, bool) and req > 0:
         budget = min(budget, req) if budget > 0 else req
+    if cap is not None and (budget <= 0 or budget > cap):
+        budget = cap
     if budget <= 0:
         return 0, None, harness
     soft = None
-    if not harness and max_new and (int(max_new) <= THINK_TINY_LIMIT or budget >= int(max_new)):
+    if max_new and (int(max_new) <= THINK_TINY_LIMIT or budget >= int(max_new)):
         # a side request such as a title, which must still get an answer: a reserve is kept for it (a quarter, with a
         # preferred floor of MNTQ_GLM_THINK_RESERVE, 1024, capped at half the limit); the forced </think> also consumes
         # one token of max_new, so account for it
@@ -509,6 +571,8 @@ def think_budget_plan(configured, max_new, tools, sampling, in_think):
         # the reasoning ends at its first sentence or line end past the budget (#613)
         room = (int(max_new) - budget - 1) // 2 if max_new else THINK_GRACE
         grace = max(0, min(THINK_GRACE, room))
+        if cap is not None:
+            grace = min(grace, max(0, cap - budget))    # the hard close stays strictly under the cap too
         if grace > 0:
             soft, budget = budget, budget + grace
     return budget, soft, harness
@@ -3722,6 +3786,13 @@ class Service:
                 return True
         return False
 
+    @classmethod
+    def _compaction_turn(cls, messages) -> bool:
+        """Whether this request's own last turn asks for a compaction summary (not merely a compaction instruction
+        earlier in the history: the harness step policy must keep applying to tool continuations after one)."""
+        last = messages[-1] if messages else None
+        return bool(isinstance(last, dict) and last.get("role") == "user" and cls._looks_like_compaction([last]))
+
     def prepare(self, messages, tools, kwargs, max_new=None, cancel=None, guard=None, api=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  A tool_choice that requires a call ("_force_tool": "" any, else the tool's name)
@@ -3744,7 +3815,7 @@ class Service:
         req_budget = given.pop("_think_budget_req", None)
         if isinstance(req_budget, int) and not isinstance(req_budget, bool) and req_budget > 0:
             given["_think_req"] = req_budget           # (a client's numeric thinking budget: a cap on the reasoning)
-        kwargs = {k: v for k, v in kwargs.items() if k not in ("_force_tool", "_think_req")}
+        kwargs = {k: v for k, v in kwargs.items() if k not in ("_force_tool", "_think_req", "_act_suffix")}
         if force is None and tools and not self._looks_like_compaction(messages):
             # the operator's forced tool choice (run config / MNTQ_FORCE_TOOL_CHOICE): a client's own
             # choice - required, a named function, or "none" (which stripped the tools above, so this
@@ -3771,7 +3842,26 @@ class Service:
             # output token limit", seen repeatedly 2026-12-13). Thinking off unless the client
             # explicitly asked for an effort.
             kwargs["enable_thinking"] = False
-        # (no harness step policy: a tool-result follow-up is prepared exactly like any other turn - faithful pipe)
+        if harness_request(tools, {"_api": api}) and tool_continuation(asked) and \
+                not self._compaction_turn(asked):
+            # The thinking allowance belongs to the task, not to every tool step: a harness sends each tool result
+            # back as its own request, so a budget per request let Pi think 5999 tokens again after every call
+            # (think, tool, think, tool - a minute of reasoning per step).  The turn that starts the task still
+            # thinks (up to the harness cap); a turn that follows a tool result thinks only briefly (the step
+            # budget), then must act.  Brief-and-in-the-thinking-channel, not off: with thinking off the model
+            # reasons in its answer text instead, unbounded, and never calls the tool.  MNTQ_HARNESS_STEP_THINK=N
+            # sets the step budget; 0 turns thinking off on follow-ups.
+            step = harness_step_think()
+            if step is not None:
+                if step > 0:
+                    prev = given.get("_think_req")
+                    given["_think_req"] = step if not isinstance(prev, int) or isinstance(prev, bool) \
+                        or prev <= 0 else min(prev, step)
+                    if force is None:
+                        kwargs.pop("enable_thinking", None)   # (thinking on, briefly: a client's own "off" stands
+                        # down here too - the step budget, not the client, bounds this turn's reasoning)
+                else:
+                    kwargs["enable_thinking"] = False
         if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
             kwargs = {**kwargs, **(deepseek_effort_kwargs(self.default_effort) if getattr(self.template, "deepseek", False)
                                   else effort_kwargs(self.default_effort))}   # the run config's thinking level
@@ -3891,6 +3981,20 @@ class Service:
         if self.engine.max_context <= 0:   # (a reload / /models/load: the start has not reported its context yet)
             raise BadBody(503, "the model is starting; try again in a moment")
         room = self.engine.max_context - CTX_SLACK - len(ids)
+        # A harness that reserves its own safety margin (Pi: 4096 tokens + 15% of the prompt) clamps max_tokens to
+        # whatever little its own estimate leaves - 1, or a few hundred - once its window looks full, even while
+        # this engine still has thousands of tokens free.  Honouring that literally returns a short completion that
+        # stops on "length"; the harness reads it as a failed turn, discards it and asks the exact same thing again:
+        # a loop that never ends.  Its compaction requests are clamped the same way, so the summary that would free
+        # the space can never be written either.  A budget that small is never a real request against a prompt this
+        # long: answer it out of the room this engine actually has instead of truncating.
+        clamped = max_new is not None and 0 < max_new < 1024 and room >= 256 and (
+            max_new <= 8 or len(ids) >= int(self.engine.max_context * 0.84))
+        if clamped:
+            real = int(min(room, 4096))
+            print(f"[mntq] max_tokens={max_new} is a harness clamp (it thinks the window is full); this engine has "
+                  f"{int(room)} tokens of room, answering with up to {real}", flush=True)
+            max_new = real
         if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
             if room < 1:
                 raise ContextOverflow(f"maximum context length is {self.engine.max_context} tokens; prompt "
@@ -3920,6 +4024,12 @@ class Service:
             resume = self._keep_suffix(tools, kwargs, THINK_NOTE)
             if resume is not None and resume[1]:
                 given["_think_resume"] = resume
+        if tools and thinking and self.think_end_id is not None:
+            # a harness request whose thinking is closed at its budget and that then stops without an answer or a tool
+            # call gets one more call, told plainly to act (run() uses it on tool-bearing API requests only)
+            act = self._keep_suffix(tools, {**kwargs, "enable_thinking": False}, HARNESS_ACT_NOTE)
+            if act is not None and not act[1]:
+                given["_act_suffix"] = act
         return ids, thinking, max_new
 
     def chat_prompt(self, req: dict):
@@ -4467,6 +4577,8 @@ class Service:
         blocked = dict((sampling or {}).get("_blocked") or {})
         keep = blocked.pop("_keep", None)           # (ids, thinks, seen): the answer may not end the turn short
         think_resume = (sampling or {}).get("_think_resume")   # (ids, thinks): a quoted marker inside the thinking
+        act_suffix = (sampling or {}).get("_act_suffix")       # (ids, thinks): the harness "act now" note (prepare)
+        act_tries = 0                               # times the harness was told to act after an empty end
         think_restarts = 0                          # times the thinking was resumed in this answer
         said = []                                   # this engine call's text for the user (stops_short)
         kept = 0                                    # times it was kept going in this answer
@@ -4567,9 +4679,10 @@ class Service:
                     slot_log("I", "launch_slot_", stat.task_id, "processing task, is_child = 0")
                 # the thinking budget goes to the engine with the request: a reasoning block still open after that many
                 # tokens is closed there (its next token is </think>) and the answer follows in the same decode.
-                # The budget is the smaller of the config's ("thinking_budget") and a client's numeric thinking budget
-                # (Anthropic thinking.budget_tokens) - for a harness request too: no server cap, no step policy, the
-                # faithful pipe (see think_budget_plan).  max_new (or the context left)
+                # The budget is the smallest of the config's ("thinking_budget"), a client's numeric thinking budget
+                # (Anthropic thinking.budget_tokens) and - on a harness request, a code agent's tool-bearing turn - the
+                # harness cap: strictly under HARNESS_THINK_MAX tokens, past which the turn must be the answer (a file
+                # written or edited, a tool call, the final words), not more reasoning.  max_new (or the context left)
                 # lowers it only when that output limit is tiny, THINK_TINY_LIMIT (1024) tokens or fewer - a side
                 # request such as a title, which must still get an answer: a reserve is kept for it (a quarter, with a
                 # preferred floor of MNTQ_GLM_THINK_RESERVE, 1024, capped at half the limit).  A larger limit is the
@@ -4750,6 +4863,24 @@ class Service:
                                 sampling = loop_guard.block_sampling(sampling, kept)
                                 parser, detok, held, said[:] = new_parser(thinks), Detokenizer(self.tok), "", []
                                 in_think = thinks and bool(thinking) and self.think_end_id is not None
+                                continue
+                            if key is None and act_tries == 0 and harness and budgeted and act_suffix is not None \
+                                    and not answered and not called and not pending and n < max_new:
+                                # a harness request spent its thinking budget and then ended the turn with nothing
+                                # (no answer, no tool call): one more engine call on the same answer, after the
+                                # server's note that tells it to act - write/edit the file, call the tool - with
+                                # thinking closed, so its next words are the answer or the call (Service.prepare
+                                # built the note's suffix into the prompt's template)
+                                act_tries += 1
+                                print("[mntq] harness: the thinking ended and the model stopped with no answer or tool "
+                                      "call - one more call, told to act", flush=True)
+                                ids_a = act_suffix[0]
+                                seg["next"] = list(seg["prompt"]) + seg["ids"] + list(ids_a)
+                                sampling = {k: v for k, v in (sampling or {}).items()
+                                            if k not in ("_think_budget", "_think_soft", "_think_end", "_think_stops",
+                                                         "_think_start_text", "_think_end_text", "_act_suffix")}
+                                parser, detok, held, said[:] = new_parser(False), Detokenizer(self.tok), "", []
+                                in_think = False
                                 continue
                             if key is None:
                                 break
@@ -5151,6 +5282,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         sampling["_think_resume"] = kw.get("_think_resume")
         sampling["_open"] = kw.get("_open")
         sampling["_think_req"] = kw.get("_think_req")
+        sampling["_act_suffix"] = kw.get("_act_suffix")
     yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids)}
 
 
@@ -5945,7 +6077,8 @@ def make_handler(svc: Service):
             if kw.get("_prefill"):
                 oreq = {**oreq, "_prefill": kw["_prefill"]}
             oreq = {**oreq, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume"),
-                    "_open": kw.get("_open"), "_think_req": kw.get("_think_req")}
+                    "_open": kw.get("_open"), "_think_req": kw.get("_think_req"),
+                    "_act_suffix": kw.get("_act_suffix")}
             cancel = threading.Event()
             watch_client(self, cancel)
             chunks = openai_chunks(svc, oreq, ids, thinking, tools, max_new, cancel)
@@ -6788,6 +6921,7 @@ def make_handler(svc: Service):
                 sampling["_think_resume"] = kw.get("_think_resume")
                 sampling["_open"] = kw.get("_open")
                 sampling["_think_req"] = kw.get("_think_req")
+                sampling["_act_suffix"] = kw.get("_act_suffix")
                 effective = {**svc.sampling_defaults, **svc.shared, **sampling}
                 config = {**req, **{k: effective[k] for k in ("temperature", "top_p") if k in effective}}
                 run = svc.run(ids, thinking, tools, max_new, sampling, cancel)
@@ -6831,7 +6965,8 @@ def make_handler(svc: Service):
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
             req = {**req, "_think_resume": kw.get("_think_resume")}
             req = {**req, "_open": kw.get("_open")}             # the partial-reuse seam (Service.generation_open)
-            req = {**req, "_think_req": kw.get("_think_req")}   # a client's numeric thinking budget
+            req = {**req, "_think_req": kw.get("_think_req"),   # a client's numeric thinking budget
+                   "_act_suffix": kw.get("_act_suffix")}        # the harness "act now" note (Service.prepare)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             cancel = threading.Event()
             if not (req.get("stream") and req.get("strata_resume") is True):   # (the web app's runs on, by design)
@@ -6944,7 +7079,8 @@ def make_handler(svc: Service):
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
             req = {**req, "_think_resume": kw.get("_think_resume")}
             req = {**req, "_open": kw.get("_open")}             # the partial-reuse seam (Service.generation_open)
-            req = {**req, "_think_req": kw.get("_think_req")}   # a client's numeric thinking budget (thinking.budget_tokens)
+            req = {**req, "_think_req": kw.get("_think_req"),   # a client's numeric thinking budget (thinking.budget_tokens)
+                   "_act_suffix": kw.get("_act_suffix")}        # the harness "act now" note (Service.prepare)
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             cancel = threading.Event()
             watch_client(self, cancel)
@@ -7777,6 +7913,12 @@ def main() -> int:
     svc.idle_unload_s = max(0.0, a.idle_unload if a.idle_unload is not None else float(cfg.get("idle_unload_s") or 0))
     if svc.think_budget:
         print(f"[mntq] thinking budget: {svc.think_budget} tokens (then the answer)", flush=True)
+    if svc.think_end_id is not None and (cap := harness_think_cap()) is not None:
+        step = harness_step_think()
+        after = f"tool-result follow-ups think at most {step} tokens" if step else \
+            "after a tool result the next request does not think"
+        print(f"[mntq] harness requests (tools, not the web chat): thinking capped at {cap} tokens (under "
+              f"{HARNESS_THINK_MAX}), then the model must answer or call a tool; {after}", flush=True)
     svc.model_management = model_management_setting(cfg)   # ("model_management": true: llama.cpp's load/unload/sse)
     if svc.model_management:
         print("[mntq] model management: on (/models/load, /models/unload, /models/sse)", flush=True)
