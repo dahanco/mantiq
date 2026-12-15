@@ -1,6 +1,21 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "model": "mantiq/qwen35moe",
+  "compaction": {
+    "auto": true,
+    "prune": true,
+    "reserved": 8192
+  },
+  "agent": {
+    "build": {
+      "temperature": 0.1,
+      "steps": 60
+    },
+    "plan": {
+      "temperature": 0.1,
+      "steps": 40
+    }
+  },
   "provider": {
     "mantiq": {
       "name": "Mantiq (local)",

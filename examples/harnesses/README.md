@@ -97,6 +97,25 @@ Settings → CUDA – Sysmem Fallback Policy = Prefer No Sysmem Fallback**.
   second. The engine runs below-normal priority with its threads capped at
   cores−2 (see the Windows guard), so an idle server costs ~0% CPU while
   the harness runs its tools.
+- **Strict single-user isolation (optional):** start Mantiq with
+  `MNTQ_HTTP_CONCURRENCY=4` (PowerShell: `$env:MNTQ_HTTP_CONCURRENCY="4"`)
+  and keep sub-agents at 1–2; one GPU cannot usefully prefill in parallel.
+- **Compaction:** presets reserve 8192 tokens (compact at ~75% of a 32768
+  context). Match the harness-side `limit.context`/`contextWindow` to the
+  model config's context so the reserve means what it says.
+
+Cleanup helper for orphaned harness/tool children on Windows (paste into
+PowerShell; kills a process *tree*, the children a bash tool spawned):
+
+```powershell
+function Stop-HarnessTree([int]$ProcessId) {
+    # Stop a harness/tool process and everything it spawned (node, git, shells).
+    taskkill /PID $ProcessId /T /F 2>$null
+}
+# example: stop a stuck Pi/OpenCode tree by its top process id
+Get-Process node -ErrorAction SilentlyContinue | Select-Object Id, ProcessName
+Stop-HarnessTree <pid>
+```
 
 ## Troubleshooting
 

@@ -14,7 +14,8 @@
           "name": "Qwen 35B MoE (Mantiq)",
           "contextWindow": 32768,
           "maxTokens": 16384,
-          "reasoning": true
+          "reasoning": true,
+          "temperature": 0.0
         }
       ]
     }
