@@ -1,0 +1,22 @@
+{
+  "providers": {
+    "mantiq": {
+      "api": "openai-completions",
+      "apiKey": "sk-no-key-required",
+      "baseUrl": "http://127.0.0.1:7711/v1",
+      "compat": {
+        "supportsDeveloperRole": false,
+        "supportsReasoningEffort": false
+      },
+      "models": [
+        {
+          "id": "qwen35moe",
+          "name": "Qwen 35B MoE (Mantiq)",
+          "contextWindow": 32768,
+          "maxTokens": 16384,
+          "reasoning": true
+        }
+      ]
+    }
+  }
+}

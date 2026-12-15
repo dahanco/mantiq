@@ -1,0 +1,80 @@
+# Mantiq with agentic coding harnesses (OpenCode, Pi, Cline, Claude Code)
+
+Mantiq serves an OpenAI-compatible API (`/v1/chat/completions`, `/v1/responses`)
+and an Anthropic-compatible one (`/v1/messages`) on port **7711** by default.
+The presets in this directory point a harness at it:
+
+- `opencode.json` — merge the `provider.mantiq` block into
+  `~/.config/opencode/opencode.json` (or `opencode.jsonc`), then run
+  `opencode --model mantiq/qwen35moe`.
+- `pi-agent.json` — merge the `providers.mantiq` block into
+  `~/.pi/agent/models.json`, then run `pi --provider mantiq --model qwen35moe`.
+  Headless: `pi -p --provider mantiq --model qwen35moe "your task"`.
+
+## Launch
+
+```bat
+START-MNTQ.bat
+```
+
+(or `./mntq.sh` / `python mntq.py --yes --backend cuda --port 7711` with an
+existing model config). The first run builds the engine pack and the model
+config; later runs just start. The server log's startup lines confirm the
+effective thinking settings:
+
+```
+[mntq] thinking budget: 8192 tokens (then the answer)
+[mntq] harness requests (tools, not the web chat): thinking capped at 5999 tokens (under 6000), ...
+```
+
+## Settings that matter for agents
+
+| Knob | Where | Default | Effect |
+|---|---|---|---|
+| Context size | model config (`contexts`/ctx) | 32768 | Match the harness's `limit.context` / `contextWindow` to this. Larger harness values only shrink the output room Mantiq can offer. |
+| `thinking_budget` | model config | **8192** | Reasoning tokens before the budget closes thinking and the answer/tool call follows. `0` = no budget. Dashboard-editable. |
+| Harness thinking cap | `MNTQ_HARNESS_THINK_CAP` env | 5999 | For tool-bearing API requests only (not the web chat): thinking never reaches 6000 tokens, whatever the config or client asks. `0` disables. |
+| Tool-step thinking | `MNTQ_HARNESS_STEP_THINK` env | 1024 | Budget for requests that follow a tool result (each tool result is a new request). Turns that start a task use the cap above. `0` = no thinking on follow-ups — not recommended: the model then reasons in its answer text. |
+| `reasoning_effort` | per request | config's level | `none/low/medium/high/xhigh/auto` map to the template's levels. Anthropic `thinking.budget_tokens` is honoured as an upper bound (the harness cap still wins). |
+| Prompt cache | built in | on | Seam checkpoints (`open=`) plus per-session prefix reuse: appending a tool result re-reads only the new tail; paused sessions' checkpoints are spared from eviction (`keep=`). Nothing to enable. |
+| Prefill pipeline | `MNTQ_QM_PREFILL_PIPE` env (engine) | on | Pipelined prefill; set `=0` to revert on machines where it misbehaves. |
+| Loop guard on API | `MNTQ_LOOP_GUARD_API=1` env | off | llama.cpp-style faithful pipe by default. Opt in only if a model loops on repeated identical calls. |
+
+## Behavior notes
+
+- **Streaming tool calls** follow the OpenAI spec: `index`, `id`,
+  `type: "function"`, name first, then incremental `function.arguments`
+  pieces, ending with `finish_reason: "tool_calls"`.
+  `stream_options.include_usage` returns a final usage chunk with
+  `prompt_tokens_details.cached_tokens` and
+  `completion_tokens_details.reasoning_tokens` — use it for compaction
+  triggers.
+- **Reasoning separation:** reasoning streams as `reasoning_content`
+  (OpenAI) / `thinking` blocks (Anthropic); `delta.content` never carries
+  `<think>` tags.
+- **Unknown fields** (`metadata`, `store`, `extra_body`, …) are ignored,
+  never a 400. Sampling fields with unreadable values are the only 400s.
+- **Cancellation:** closing the client connection (Esc/Ctrl-C in the
+  harness) aborts the decode promptly and leaves the prompt cache intact.
+- **Overflow:** if `prompt + max_tokens` exceeds the context but the prompt
+  fits with ≥1024 tokens to spare, Mantiq answers with up to the room left
+  instead of rejecting (a reject makes harnesses compact-and-resend in a
+  loop). The log line says so when it happens.
+- **Parallel/sub-agents:** requests are served FIFO with fair slicing;
+  per-session checkpoint sparing keeps paused sub-agents' prefixes mounted.
+  `parallel_tool_calls: false` (OpenAI) / `disable_parallel_tool_use`
+  (Anthropic) is honoured.
+- Temperature: leave sampling to the harness; absent fields use the model
+  config's sampling defaults (`temperature: 0` in the request means greedy).
+
+## Troubleshooting
+
+- *Thinking runs very long on turn 1:* the budget in the log line is the
+  config's; the harness cap only applies to tool-bearing requests. Lower
+  `thinking_budget` in the model config or send `reasoning_effort`.
+- *Turns end empty:* the model stopped inside its thinking. Mantiq's
+  harness "act now" retry fires once for exactly this case; if it recurs,
+  the model is the limit — a higher quant helps more than settings.
+- *Cache misses every turn:* the harness is reordering tools or editing
+  history mid-conversation. Tool order is stabilised server-side; edited
+  history re-reads from the edit point only.

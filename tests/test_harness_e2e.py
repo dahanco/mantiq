@@ -1,0 +1,225 @@
+"""End-to-end harness protocol tests: the exact payload shapes OpenCode/Pi send, driven through the real
+OpenAI/Anthropic stream builders with a scripted engine - streamed tool_calls deltas, include_usage,
+reasoning separation, a multi-turn tool-result loop, tool-order cache stability, unknown-field tolerance and
+mid-stream cancellation.  No GPU, no network.
+
+    python -m unittest tests.test_harness_e2e -v     (from the repo root)
+"""
+import json
+import sys
+import threading
+import types
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from serve.frontend import Event, ToolCall, anthropic_to_messages, openai_to_messages
+from serve.server import (Service, anthropic_collect, anthropic_events, check_request_sampling,
+                          openai_chunks, openai_collect, think_budget_plan, tool_continuation)
+
+TOOLS_REQ = [{"type": "function", "function": {"name": "bash", "description": "Run a shell command",
+                                               "parameters": {"type": "object",
+                                                              "properties": {"command": {"type": "string"}},
+                                                              "required": ["command"]}}},
+             {"type": "function", "function": {"name": "read", "description": "Read a file",
+                                               "parameters": {"type": "object",
+                                                              "properties": {"path": {"type": "string"}}}}}]
+DONE = {"finish": "stop", "completion_tokens": 42, "prompt_tokens": 100, "reused": 80, "reasoning_tokens": 7}
+
+
+def scripted(events, done=DONE):
+    def run(*args):
+        yield "ping", None
+        for ev in events:
+            yield "event", ev
+        yield "done", dict(done)
+    return run
+
+
+def tool_events():
+    call = ToolCall(name="bash", arguments={"command": "echo ok"})
+    return call, [Event("reasoning", "plan the fix"),
+                  Event("tool_start", call=call),
+                  Event("tool_args", '{"command": "echo ok"}', call=call),
+                  Event("tool_call", call=call)]
+
+
+def fake_svc(run):
+    return types.SimpleNamespace(model="qwen35moe", run=run)
+
+
+class OpenAIStreamE2ETest(unittest.TestCase):
+    def chunks(self, req_extra=None, events=None, done=DONE):
+        call, default_events = tool_events()
+        req = {"model": "qwen35moe", "stream": True, "tools": TOOLS_REQ, **(req_extra or {})}
+        out = [c for c in openai_chunks(fake_svc(scripted(events or default_events, done)), req, [1, 2, 3],
+                                        True, None, 512, threading.Event()) if c]
+        return call, out
+
+    def test_streamed_tool_call_deltas_follow_the_spec(self):
+        call, chunks = self.chunks({"stream_options": {"include_usage": True}})
+        self.assertEqual(chunks[0]["choices"][0]["delta"].get("role"), "assistant")
+        deltas = [c["choices"][0]["delta"] for c in chunks if c["choices"]]
+        # reasoning is separated and never leaks tags into content
+        reasoning = [d for d in deltas if d.get("reasoning_content")]
+        self.assertEqual(reasoning[0]["content"], "")
+        self.assertEqual("".join(d["reasoning_content"] for d in reasoning), "plan the fix")
+        self.assertFalse(any("<think>" in (d.get("content") or "") for d in deltas))
+        # tool call: name first (arguments ""), then argument pieces, one index, stable id
+        tool_deltas = [d["tool_calls"][0] for d in deltas if "tool_calls" in d]
+        self.assertEqual(tool_deltas[0]["index"], 0)
+        self.assertEqual(tool_deltas[0]["id"], call.id)
+        self.assertEqual(tool_deltas[0]["type"], "function")
+        self.assertEqual(tool_deltas[0]["function"]["name"], "bash")
+        self.assertEqual(tool_deltas[0]["function"]["arguments"], "")
+        args = "".join(d["function"].get("arguments", "") for d in tool_deltas[1:])
+        self.assertEqual(json.loads(args), {"command": "echo ok"})
+        self.assertTrue(all(d["index"] == 0 for d in tool_deltas))
+        # finish chunk, then the usage-only chunk include_usage asks for
+        finish = [c for c in chunks if c["choices"] and c["choices"][0]["finish_reason"]]
+        self.assertEqual(finish[-1]["choices"][0]["finish_reason"], "tool_calls")
+        usage_chunk = chunks[-1]
+        self.assertEqual(usage_chunk["choices"], [])
+        self.assertEqual(usage_chunk["usage"]["prompt_tokens"], 100)
+        self.assertEqual(usage_chunk["usage"]["prompt_tokens_details"]["cached_tokens"], 80)
+        self.assertEqual(usage_chunk["usage"]["completion_tokens_details"]["reasoning_tokens"], 7)
+
+    def test_non_streaming_collect_reassembles_the_call(self):
+        _, chunks = self.chunks()
+        msg = openai_collect(chunks)["choices"][0]["message"]
+        self.assertEqual(msg["content"], "")
+        self.assertEqual(msg["reasoning_content"], "plan the fix")
+        self.assertEqual(len(msg["tool_calls"]), 1)
+        fn = msg["tool_calls"][0]["function"]
+        self.assertEqual(fn["name"], "bash")
+        self.assertEqual(json.loads(fn["arguments"]), {"command": "echo ok"})
+        self.assertNotIn("<think>", json.dumps(msg))
+
+    def test_mid_stream_cancel_ends_cleanly(self):
+        cancel = threading.Event()
+        observed = []
+
+        def run(*args):
+            yield "event", Event("reasoning", "thinking aloud")
+            observed.append(cancel.is_set())
+            yield "done", {"finish": "cancel" if cancel.is_set() else "stop",
+                           "completion_tokens": 1, "prompt_tokens": 3}
+
+        req = {"model": "qwen35moe", "stream": True}
+        it = iter(c for c in openai_chunks(fake_svc(run), req, [1, 2, 3], True, None, 64, cancel) if c)
+        next(it)                                    # role chunk
+        next(it)                                    # reasoning chunk
+        cancel.set()
+        rest = list(it)                             # the generator sees the cancel and ends the stream
+        self.assertEqual(observed, [True])
+        self.assertEqual(rest[-1]["choices"][0]["finish_reason"], "stop")   # {"cancel": "stop"} mapping
+        self.assertIn("usage", rest[-1])
+
+
+class AnthropicStreamE2ETest(unittest.TestCase):
+    def test_event_sequence_and_collect(self):
+        call, events = tool_events()
+        req = {"model": "qwen35moe", "max_tokens": 512}
+        out = [e for e in anthropic_events(fake_svc(scripted(events, {"finish": "stop", "completion_tokens": 9,
+                                                                     "reused": 2})), req, [1, 2, 3], True, None,
+                                           512, threading.Event()) if e]
+        names = [n for n, _ in out]
+        self.assertEqual(names[0], "message_start")
+        self.assertIn("content_block_start", names)
+        self.assertIn("message_delta", names)
+        self.assertEqual(names[-1], "message_stop")
+        deltas = [e for n, e in out if n == "content_block_delta"]
+        self.assertTrue(any(d["delta"]["type"] == "thinking_delta" for d in deltas))
+        self.assertTrue(any(d["delta"]["type"] == "input_json_delta" for d in deltas))
+        self.assertTrue(any(d["delta"]["type"] == "signature_delta" for d in deltas))
+        stop = [e for n, e in out if n == "message_delta"][-1]
+        self.assertEqual(stop["delta"]["stop_reason"], "tool_use")
+        self.assertEqual(stop["usage"]["cache_read_input_tokens"], 2)
+        msg = anthropic_collect(iter(out))
+        kinds = [b["type"] for b in msg["content"]]
+        self.assertEqual(kinds, ["thinking", "tool_use"])
+        self.assertEqual(msg["content"][0]["thinking"], "plan the fix")
+        self.assertEqual(msg["content"][1]["name"], "bash")
+        self.assertEqual(msg["content"][1]["input"], {"command": "echo ok"})
+        self.assertNotIn("<think>", json.dumps(msg))
+
+
+class HarnessLoopE2ETest(unittest.TestCase):
+    """The rhythm every harness runs: call a tool, send the result back as the next request."""
+
+    def test_tool_result_round_trip(self):
+        _, chunks = OpenAIStreamE2ETest().chunks()
+        msg = openai_collect(chunks)["choices"][0]["message"]
+        req = {"messages": [{"role": "user", "content": "run echo ok"},
+                            {"role": "assistant", "content": "", "tool_calls": msg["tool_calls"]},
+                            {"role": "tool", "tool_call_id": msg["tool_calls"][0]["id"], "content": "ok\n"}],
+               "tools": TOOLS_REQ}
+        messages, tools, _ = openai_to_messages(req)
+        self.assertEqual(messages[-1]["role"], "tool")
+        self.assertTrue(tool_continuation(messages))
+        self.assertTrue(think_budget_plan(8192, 16384, tools, {"_api": "openai"}, True)[2])   # harness
+        # prepare() gives the follow-up the step budget, not a fresh task budget
+        svc, kwargs = self._svc()
+        svc.prepare(messages, tools, kwargs, 8192, api="openai")
+        self.assertEqual(kwargs.get("_think_req"), 1024)
+
+    def test_rewound_history_is_a_fresh_task(self):
+        # the harness rewound to the user turn (retry/edit): no tool result at the tail, full task budget
+        messages, _, _ = openai_to_messages({"messages": [{"role": "user", "content": "run echo ok"}],
+                                             "tools": TOOLS_REQ})
+        self.assertFalse(tool_continuation(messages))
+
+    def _svc(self):
+        svc = object.__new__(Service)
+        svc.loop_guard = False
+        svc.force_tool_choice = None
+        svc.default_effort = None
+        svc.fit_max_tokens = False
+        svc.vision = None
+        svc.embeddings = types.SimpleNamespace(path=None)
+        svc.engine = types.SimpleNamespace(max_context=32768)
+        svc.think_end_id = 99
+
+        class Tpl:
+            source = "<tool_call>\n<function="
+            deepseek = False
+            minimax = False
+
+            def render(self, messages, tools=None, add_generation_prompt=True, **kw):
+                return "".join(f"<|{m['role']}|>{m.get('content')}" for m in messages) + "<|assistant|>"
+
+        svc.template = Tpl()
+        svc.tok = types.SimpleNamespace(encode=lambda s, parse_special=True: [ord(c) for c in s])
+        svc.render_ids = lambda messages, tools, kwargs, suffix="": [1, 2, 3]
+        svc.generation_open = lambda ids, m, t, k: 0
+        return svc, {}
+
+
+class ToleranceAndStabilityTest(unittest.TestCase):
+    def test_unknown_fields_never_400(self):
+        check_request_sampling({"metadata": {"user_id": "u1"}, "store": True, "service_tier": "priority",
+                                "prompt_cache_key": "k1", "extra_body": {"x": 1}, "future_field": [1, 2],
+                                "temperature": 0.7, "max_tokens": 64, "thinking": {"type": "enabled"}})
+        req = {"messages": [{"role": "user", "content": "hi"}], "tools": TOOLS_REQ,
+               "metadata": {"trace": "t"}, "store": False, "extra_body": {"foo": "bar"},
+               "tool_choice": "auto", "parallel_tool_calls": True, "t": 1}
+        messages, tools, _ = openai_to_messages(req)
+        self.assertEqual(messages[-1]["content"], "hi")
+        self.assertEqual(len(tools), 2)
+        req2 = {"messages": [{"role": "user", "content": "hi"}], "metadata": {"a": 1}, "store": True}
+        anthropic_to_messages(req2)                 # must not raise
+
+    def test_tool_order_is_stable_across_turns(self):
+        # identical tool sets in different registration orders must render the same prefix (cache hits)
+        def tools_in(order):
+            return [{"type": "function", "function": {"name": n, "parameters": {"type": "object"}}} for n in order]
+        names = ["e2e_alpha", "e2e_beta", "e2e_gamma"]
+        _, t1, _ = openai_to_messages({"messages": [{"role": "user", "content": "x"}], "tools": tools_in(names)})
+        _, t2, _ = openai_to_messages({"messages": [{"role": "user", "content": "x"}],
+                                       "tools": tools_in(names[::-1])})
+        self.assertEqual([t["name"] for t in t1], [t["name"] for t in t2])
+
+
+if __name__ == "__main__":
+    unittest.main()
