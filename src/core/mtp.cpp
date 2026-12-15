@@ -221,6 +221,12 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // `verify.cpp` builds from the pack's own `expert_layout()`).
     {
         uint64_t bytes = 0;
+        // The drafter's own expert count, not the geometry's: REAP-pruned qwen4exp files carry 128 experts
+        // where the canonical q4_lite geometry says 256, and their packs hold exactly that many blobs.
+        // dense.txt's router rows are the count the pack ships, so they size (and bound) the experts here.
+        int64_t router_experts = 0;
+        for (const auto& t : tensors_)
+            if (t.name == "mlp.gate.weight") router_experts = t.rows;
         if (plain) {
             std::ifstream et(rt_dir + "/experts.txt");
             if (!et) { err = "mtp: cannot open " + rt_dir + "/experts.txt (run tools/mtp_from_gguf.py)"; return false; }
@@ -238,11 +244,19 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             const strata::kernels::NativeExpertLayout E =
                 strata::kernels::native_expert_layout(expert_gu_type_, expert_up_type_, expert_d_type_, ne, nff);
             if (E.bytes == 0) { err = "mtp: experts.txt names a block layout the grouped kernel cannot read"; return false; }
+            if (router_experts > 0 && router_experts != ne) {
+                err = "mtp: experts.txt and dense.txt disagree on the expert count (" + std::to_string(ne) +
+                      " vs " + std::to_string(router_experts) + ")";
+                return false;
+            }
+            n_expert_ = ne > 0 ? ne : router_experts;
             expert_blob_ = E.bytes;
-            bytes = E.bytes * (uint64_t) g.n_expert;
+            bytes = E.bytes * (uint64_t) n_expert_;
         } else {
-            bytes = (uint64_t) g.n_expert * strata::kernels::cpu::BLOB;
+            n_expert_ = router_experts > 0 ? router_experts : g.n_expert;
+            bytes = (uint64_t) n_expert_ * strata::kernels::cpu::BLOB;
         }
+        if (n_expert_ <= 0) { err = "mtp: no routed experts in the drafter pack"; return false; }
         // Loader fix (0.1.15+loaderfix.2): each 64 MiB read below reached the disk as ~16k 4095-byte reads under
         // MSVC's `basic_filebuf::xsgetn`, which is what made 675 MiB of drafter experts take minutes.
         FILE* f = std::fopen((rt_dir + "/experts.bin").c_str(), "rb");
@@ -251,6 +265,20 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             FILE* f;
             ~Closer() { if (f != nullptr) std::fclose(f); }
         } closer{f};
+        {
+            long long fsize = -1;
+#if defined(_WIN32)
+            if (_fseeki64(f, 0, SEEK_END) == 0) { fsize = _ftelli64(f); _fseeki64(f, 0, SEEK_SET); }
+#else
+            if (fseeko(f, 0, SEEK_END) == 0) { fsize = (long long) ftello(f); fseeko(f, 0, SEEK_SET); }
+#endif
+            if (fsize < 0 || (uint64_t) fsize != bytes) {
+                err = "mtp: experts.bin holds " + std::to_string(fsize) + " bytes but " +
+                      std::to_string(n_expert_) + " experts need " + std::to_string(bytes) +
+                      " (rebuild the drafter pack with tools/mtp_from_gguf.py)";
+                return false;
+            }
+        }
         // lendable (an on-demand vision encoder): mapped in pieces, else (no virtual memory API) one cudaMalloc
         std::string lerr;
         if (want_lend_ && experts_arena_.open(bytes, lerr)) experts_ = experts_arena_.data();
@@ -352,7 +380,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
         attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
         attn_scratch_ = b.take<float>((uint64_t) attn_scratch_floats_);   // the full layer runs one row at a time
-        logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
+        logits_ = b.take<float>(T * (uint64_t) n_expert_); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); y_ = b.take<float>(T * N);
         sample_ = b.take<float>(T * N);
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
@@ -555,12 +583,13 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             }
             fused_gr_read_multi(fa, T, xn_, cs);
         }
-        // ---- MoE: router, the 512 resident experts, the shared expert, the combine, the write
+        // ---- MoE: router over this pack's experts (256 canonical, 128 on REAP-pruned files), all resident,
+        // the shared expert, the combine, the write
         for (int t = 0; t < T; ++t) {
-            bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
-            if (native_router_enabled() && native_router_topk_supported((int) g.n_expert, (int) K))
-                native_router_topk(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, (int) g.n_expert, (int) K, 1, cs);
-            else router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
+            bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * n_expert_, (int) N, (int) n_expert_, cs);
+            if (native_router_enabled() && native_router_topk_supported((int) n_expert_, (int) K))
+                native_router_topk(logits_ + t * n_expert_, ids_ + t * K, w_ + t * K, (int) n_expert_, (int) K, 1, cs);
+            else router_top10(logits_ + t * n_expert_, 1, (int) n_expert_, (int) K, ids_ + t * K, w_ + t * K, cs);
         }
         moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
                            grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
@@ -706,14 +735,15 @@ bool MtpDrafter::record_forward_plain(int T, int step_row0, cudaStream_t cs, std
         // ---- R += o_proj(attn), then the second norm read
         add_inplace(R_, bo_, (int64_t) T * N, cs);
         if (!residual_norm_read(mixed_, R_, f32("post_attention_norm.weight"), N, (int) T, cs, err)) return false;
-        // ---- MoE: router over 256 experts top-8, every expert resident, the shared expert, `R += y`
+        // ---- MoE: router over this pack's experts (256 canonical) top-8, every expert resident, the shared
+        // expert, `R += y`
         for (int t = 0; t < T; ++t)
-            bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
+            bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * n_expert_, (int) N, (int) n_expert_, cs);
         // the native fused router covers canonical-512x10 and 256x8; anything else takes the generic top-k kernel
-        if (native_router_enabled() && native_router_topk_supported((int) g.n_expert, (int) K))
-            native_router_topk(logits_, ids_, w_, (int) g.n_expert, (int) K, (int) T, cs);
+        if (native_router_enabled() && native_router_topk_supported((int) n_expert_, (int) K))
+            native_router_topk(logits_, ids_, w_, (int) n_expert_, (int) K, (int) T, cs);
         else
-            router_top10(logits_, (int) T, (int) g.n_expert, (int) K, ids_, w_, cs);
+            router_top10(logits_, (int) T, (int) n_expert_, (int) K, ids_, w_, cs);
         moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_blob_, grp_ptr_, grp_start_,
                            grp_counts_, hit_dst_, hit_slot_, cs);
         quantize_q8_1_rows(mixed_, (int64_t) T, N, nat_xq_, cs);
