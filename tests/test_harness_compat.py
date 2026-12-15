@@ -231,7 +231,9 @@ class PrepareForceTest(unittest.TestCase):
         self.assertEqual(ids, [1, 2, 3])
         self.assertFalse(thinking)
         self.assertEqual(seen["kwargs"].get("enable_thinking"), False)
-        self.assertEqual(kwargs.get("_prefill"), "<tool_call>\n")
+        # required opens with the first declared tool's name (self.tools[0] is "read"): a valid name is in the
+        # prompt, so the model cannot invent a garbage one
+        self.assertEqual(kwargs.get("_prefill"), "<tool_call>\n<function=read>\n")
 
     def test_named_forced_must_be_declared(self):
         svc, seen = self.make_svc("edit")
@@ -575,6 +577,15 @@ class HarnessThinkCapTest(unittest.TestCase):
         _, thinking, _ = svc.prepare(msgs, tools, kwargs, 8192, api="openai")
         self.assertTrue(thinking)
         self.assertEqual(kwargs.get("_think_req"), HARNESS_STEP_DEFAULT)
+
+    def test_required_prefill_opens_with_first_declared_tool(self):
+        # tool_choice required/any prefills the call opening: with no name in it a weak model invents one
+        # (seen live: "Thinking about it." as the function name).  The first declared tool's name is opened instead.
+        svc, seen = self.make_svc()
+        kwargs = {"_force_tool": ""}
+        svc.prepare([{"role": "user", "content": "run it"}],
+                    [{"name": "bash", "parameters": {}}, {"name": "read", "parameters": {}}], kwargs, 8192, api="openai")
+        self.assertEqual(kwargs.get("_prefill"), "<tool_call>\n<function=bash>\n")
 
     def test_overflowing_max_tokens_is_clamped_for_api_requests(self):
         # OpenCode log 2026-12-15: prompt ~17-21K + max_tokens 16384 in a 32768 context got a 400 every minute

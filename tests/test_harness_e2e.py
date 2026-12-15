@@ -15,8 +15,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from serve.frontend import Event, ToolCall, anthropic_to_messages, openai_to_messages
-from serve.server import (Service, anthropic_collect, anthropic_events, check_request_sampling,
-                          openai_chunks, openai_collect, think_budget_plan, tool_continuation)
+from serve.server import (Service, anthropic_collect, anthropic_events, check_request_sampling, fold_pp_reuse,
+                          openai_chunks, openai_collect, request_timings, think_budget_plan, tool_continuation)
 
 TOOLS_REQ = [{"type": "function", "function": {"name": "bash", "description": "Run a shell command",
                                                "parameters": {"type": "object",
@@ -194,6 +194,21 @@ class HarnessLoopE2ETest(unittest.TestCase):
         svc.render_ids = lambda messages, tools, kwargs, suffix="": [1, 2, 3]
         svc.generation_open = lambda ids, m, t, k: 0
         return svc, {}
+
+
+class CacheReportingTest(unittest.TestCase):
+    def test_pp_reuse_folds_into_cached_tokens(self):
+        # the DONE line's reused field can be 0/absent while the PP progress lines report the true mount;
+        # timings (and with them usage.cached_tokens and the Anthropic cache_read count) must see the mount
+        last = fold_pp_reuse({"reused": 0, "prompt_ms": 10.0, "decode_ms": 5.0, "generated": 48},
+                             (0, 2761, 2700, 10.0), 2761)
+        self.assertEqual(last["reused"], 2700)
+        t = request_timings(2761, 48, last)
+        self.assertEqual(t["cache_n"], 2700)
+        self.assertEqual(t["prompt_n"], 61)
+        # a DONE figure already larger wins; no DONE (empty last) is untouched
+        self.assertEqual(fold_pp_reuse({"reused": 2000}, (0, 2761, 900, 1.0), 2761)["reused"], 2000)
+        self.assertEqual(fold_pp_reuse({}, (0, 2761, 900, 1.0), 2761), {})
 
 
 class ToleranceAndStabilityTest(unittest.TestCase):

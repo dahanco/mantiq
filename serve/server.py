@@ -3869,12 +3869,20 @@ class Service:
         if force is not None and tools:
             # GLM's form opens with the tool's name, Qwen's with <function=NAME>, DeepSeek's DSML with its calls block
             glm_calls = "<arg_key>" in self.template.source
+            name = force
+            if not name:
+                # tool_choice required/any: opening the call with no name leaves a weak model inventing the
+                # function name (seen live on qwen35moe: "Thinking about it." arrived as the name, which no
+                # harness can run).  Open with the first declared tool's name instead - a valid name is then
+                # already in the prompt and the model only writes parameters.
+                name = next((t.get("name") or (t.get("function") or {}).get("name") for t in tools
+                             if isinstance(t, dict) and (t.get("name") or (t.get("function") or {}).get("name"))), "")
             if getattr(self.template, "deepseek", False):
-                prefill = "\n\n<｜DSML｜ calls>\n" + (f'<｜DSML｜ invoke name="{force}">\n' if force else "")
+                prefill = "\n\n<｜DSML｜ calls>\n" + (f'<｜DSML｜ invoke name="{name}">\n' if name else "")
             elif getattr(self.template, "minimax", False):
-                prefill = MINIMAX_NS + "<tool_call>\n" + (MINIMAX_NS + f'<invoke name="{force}">' if force else "")
+                prefill = MINIMAX_NS + "<tool_call>\n" + (MINIMAX_NS + f'<invoke name="{name}">' if name else "")
             else:
-                prefill = CALL_START + (force if glm_calls else "\n" + (f"<function={force}>\n" if force else ""))
+                prefill = CALL_START + (name if glm_calls else "\n" + (f"<function={name}>\n" if name else ""))
         given["_prefill"] = prefill
         given["_blocked"] = self._block_suffixes(blocked, tools, kwargs) if blocked and force is None else None
         if looping and tools and force is None:
@@ -5003,6 +5011,7 @@ class Service:
                     # only this request's DONE counts: same object means no DONE arrived (death, error, disconnect)
                     last = dict(getattr(self.engine, "last", {}) or {}) \
                         if getattr(self.engine, "last", None) is not engine_last0 else {}
+                    last = fold_pp_reuse(last, getattr(self.engine, "progress", None), len(ids))
                     started = my_started
                     loaded = str((getattr(self.engine, "info", {}) or {}).get("cvec", 0)) not in ("0", "", "None")
                     hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") else None
@@ -5107,6 +5116,18 @@ def own_prompt_figures(last: dict, n_prompt: int) -> dict:
     extra = int(last.get("prompt_tokens") or 0) - n_prompt
     reused = max(0, min(n_prompt, int(last.get("reused") or 0) - max(0, extra)))
     return dict(last, prompt_tokens=n_prompt, reused=reused)
+
+
+def fold_pp_reuse(last, progress, n_prompt):
+    """Fold the prompt read's reuse figure into an engine DONE's figures: the PP lines report what the
+    conversation cache already held when the mount happened, which is the mounted token count even when the
+    DONE line's own reused field is absent or 0 (seen live: repeats answered in ~10-40 ms with usage still
+    reporting cached_tokens 0).  The larger of the two, capped at this request's prompt, wins."""
+    if last and progress and len(progress) > 2 and progress[2]:
+        reused = max(int(last.get("reused") or 0), min(int(n_prompt), int(progress[2])))
+        if reused:
+            last["reused"] = reused
+    return last
 
 
 def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | None:
