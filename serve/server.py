@@ -6009,6 +6009,17 @@ def _backlog() -> int:
         return 256
 
 
+def _http_concurrency() -> int:
+    """Bounded handler threads: at most this many requests run at once (the rest wait in the listen backlog,
+    not as blocked threads).  MNTQ_HTTP_CONCURRENCY (STRATA_ likewise); default 16, clamped 1..64.  The engine
+    FIFO already bounds the work itself; this bounds the thread population a retry storm can create."""
+    v = os.environ.get("STRATA_HTTP_CONCURRENCY", os.environ.get("MNTQ_HTTP_CONCURRENCY"))
+    try:
+        return max(1, min(64, int(v))) if v else 16
+    except (TypeError, ValueError):
+        return 16
+
+
 def request_timeout() -> float:
     """Seconds one socket read or write may wait (a client that sends half a request and nothing more must not hold a
     thread for ever): 300 by default, STRATA_REQUEST_TIMEOUT_S changes it.  Per operation: a long answer that writes
@@ -6749,6 +6760,7 @@ def make_handler(svc: Service):
                         s["tokens_per_s"] = round(svc._tok_s(), 1)
                         s["tokens_per_s_mean"] = round(svc._tok_s_mean(), 1)
                 s.pop("started", None)
+                s["active_threads"] = threading.active_count()   # thread-lifecycle watchdog (baselines after a turn)
                 self._json(200, s)
             elif path in ("/v1/models", "/models"):
                 if self._authorized():
@@ -7406,6 +7418,27 @@ class Server(ThreadingHTTPServer):
     # On Windows SO_REUSEADDR lets a second server bind a port that is already serving, and requests then land on
     # either one (a forgotten second start of run-<model>.bat).  Without it the second start fails loudly instead.
     allow_reuse_address = os.name != "nt"
+    daemon_threads = True          # handler threads never keep a stopping server alive
+
+    def __init__(self, *args, **kwargs):
+        self._request_slots = threading.BoundedSemaphore(_http_concurrency())
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        # bounded concurrency: the acceptor waits here when every slot is taken, so excess connections sit in
+        # the listen backlog instead of becoming blocked handler threads a retry storm can pile up unboundedly
+        self._request_slots.acquire()
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._request_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._request_slots.release()
     # socketserver listens with a backlog of 5: an agent or a load of clients opening 30-40 connections at once got
     # "connection reset by peer" on the first ones (Strata 0.1.41); the requests wait in the server's queue instead
     # (STRATA_HTTP_BACKLOG overrides it)

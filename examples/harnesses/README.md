@@ -79,6 +79,25 @@ Settings → CUDA – Sysmem Fallback Policy = Prefer No Sysmem Fallback**.
 - Temperature: leave sampling to the harness; absent fields use the model
   config's sampling defaults (`temperature: 0` in the request means greedy).
 
+## Process & thread hygiene
+
+- **Bounded server concurrency:** at most 16 request handlers run at once
+  (`MNTQ_HTTP_CONCURRENCY`); excess connections wait in the listen backlog
+  instead of piling up threads. Keep harness sub-agents at **1–2 parallel**
+  against one GPU — more just queue.
+- **Timeouts:** keep harness tool timeouts finite (≤120 s recommended). On
+  disconnect/abort the server cancels the decode immediately; a tool that
+  ignores its timeout leaves the *harness* waiting, not the server.
+- **Windows process trees:** bash/execute tools spawn child processes
+  (node, git, …) that can outlive their turn. If orphans accumulate, kill by
+  tree, not by name: `taskkill /PID <pid> /T /F`. Prefer harness settings
+  that terminate the whole tree on timeout where offered.
+- **Verifying quiescence:** `GET /status` reports `active_threads` —
+  after a turn (or an abort) it returns to the idle baseline within a
+  second. The engine runs below-normal priority with its threads capped at
+  cores−2 (see the Windows guard), so an idle server costs ~0% CPU while
+  the harness runs its tools.
+
 ## Troubleshooting
 
 - *Thinking runs very long on turn 1:* the budget in the log line is the

@@ -410,5 +410,50 @@ class MemoryGuardTest(unittest.TestCase):
         self.assertIsNotNone(led.session(("s1", "session-id")))
 
 
+class ThreadLifecycleTest(unittest.TestCase):
+    def test_stream_threads_return_to_baseline_after_aborts(self):
+        # 10 streamed turns (5 run to completion, 5 aborted mid-stream; the abort path mirrors a harness
+        # disconnect: cancel set + generator closed) - no consumer thread may survive the batch.
+        import gc
+        import time
+
+        def slow_run(*args):
+            for i in range(60):
+                yield "event", Event("content", f"tok{i} ")
+                time.sleep(0.005)
+            yield "done", {"finish": "stop", "completion_tokens": 60, "prompt_tokens": 3}
+
+        def consume(abort_after):
+            cancel = threading.Event()
+            it = openai_chunks(fake_svc(slow_run), {"model": "qwen35moe"}, [1, 2, 3], False, None, 999, cancel)
+            n = 0
+            try:
+                for c in it:
+                    if c is None:
+                        continue
+                    n += 1
+                    if abort_after and n >= abort_after:
+                        cancel.set()
+                        it.close()
+                        break
+            except (StopIteration, GeneratorExit, ValueError):
+                pass
+            return n
+
+        consume(None)                                   # warm-up: settle lazy state before the baseline
+        gc.collect()
+        baseline = threading.active_count()
+        threads = [threading.Thread(target=consume, args=(None if i < 5 else 3,), daemon=True) for i in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        self.assertTrue(all(not t.is_alive() for t in threads))
+        deadline = time.time() + 1.0
+        while time.time() < deadline and threading.active_count() > baseline:
+            time.sleep(0.02)
+        self.assertLessEqual(threading.active_count(), baseline)
+
+
 if __name__ == "__main__":
     unittest.main()
