@@ -10342,29 +10342,39 @@ int main(int argc, char** argv) {
                     int32_t qfirst = -1;               // the first of them
                     const bool can_borrow = !o.no_prefill_borrow && o.expert_cache > 0 && xcache.valid() &&
                                             !host_res.empty() && d_res != nullptr;
+                    // The startup sizing fit the chunk against the pre-shrink cache estimate; the cache as
+                    // written can be smaller, and then the 4096 arena no longer fits beside a real decode
+                    // cache.  Halve the chunk until it does instead of giving up on the batched path (which
+                    // left serve prompts to the verify windows at decode speed on this box).
+                    int64_t qchunk = o.prefill_chunk;
                     if (can_borrow) {
-                        const uint64_t need = strata::prefill::Qwen35MoePrefill::bytes_needed(g, ss, o.prefill_chunk);
                         const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
-                        qk = (int64_t) ((need + (uint64_t) blob - 1) / (uint64_t) blob);
-                        if (xcache.slot_offsets() != nullptr) {   // sized slots: take from the end until they hold it
-                            qk = 0;
-                            while (qk < xcache.slots() &&
-                                   (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[xcache.slots() - qk]) <
-                                       need)
-                                ++qk;
-                        }
-                        // keep a real decode cache, and cap what the arena may take by BYTES (slot sizes vary in
-                        // a sized native cache, so a slot-count cap is wrong in both directions)
-                        if (qk > 0) {
-                            const uint64_t tail =
-                                xcache.slot_offsets() != nullptr
-                                    ? (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[xcache.slots() - qk])
-                                    : (uint64_t) qk * (uint64_t) blob;
-                            if ((int64_t) (xcache.slots() - qk) < 256 ||
-                                tail * 100 > 85 * (uint64_t) xcache.bytes())
-                                qk = 0;
-                            else
-                                qfirst = (int32_t) (xcache.slots() - qk);
+                        for (int64_t c = o.prefill_chunk; c >= 256; c /= 2) {
+                            const uint64_t need = strata::prefill::Qwen35MoePrefill::bytes_needed(g, ss, c);
+                            int64_t k = (int64_t) ((need + (uint64_t) blob - 1) / (uint64_t) blob);
+                            if (xcache.slot_offsets() != nullptr) {   // sized slots: take from the end until they hold it
+                                k = 0;
+                                while (k < xcache.slots() &&
+                                       (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[xcache.slots() - k]) <
+                                           need)
+                                    ++k;
+                            }
+                            // keep a real decode cache, and cap what the arena may take by BYTES (slot sizes vary in
+                            // a sized native cache, so a slot-count cap is wrong in both directions)
+                            if (k > 0) {
+                                const uint64_t tail =
+                                    xcache.slot_offsets() != nullptr
+                                        ? (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[xcache.slots() - k])
+                                        : (uint64_t) k * (uint64_t) blob;
+                                if ((int64_t) (xcache.slots() - k) >= 256 &&
+                                    tail * 100 <= 85 * (uint64_t) xcache.bytes()) {
+                                    qk = k;
+                                    qfirst = (int32_t) (xcache.slots() - k);
+                                    qchunk = c;
+                                    break;
+                                }
+                            }
+                            if (c == 256) break;
                         }
                     }
                     std::vector<std::pair<int32_t, int32_t>> qlent;   // (residency index, slot), refilled below
@@ -10406,7 +10416,7 @@ int main(int argc, char** argv) {
                                           : (uint64_t) qk *
                                                 (uint64_t) strata::kernels::cpu::expert_layout().max_blob;
                         if (m->init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
-                                    host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, ie, &pool,
+                                    host_res.empty() ? nullptr : host_res.data(), qchunk, main_cs, ie, &pool,
                                     qk > 0 ? xcache.device_slot(qfirst) : nullptr, qborrow_bytes)) {
                             std::fprintf(stderr, "mntq repl: qwen35moe prompt path: %lld-token chunks, %.1f MiB of "
                                                  "buffers%s\n", (long long) m->chunk(),

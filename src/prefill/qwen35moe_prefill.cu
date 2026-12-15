@@ -25,6 +25,7 @@
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/kernels.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -70,6 +71,9 @@ uint64_t arena_headroom_bytes() {
 // routed experts than this takes several grouped launches.  Bounded deliberately: the alternative is one
 // blob per distinct expert, which for a wide chunk is most of `n_expert` and does not fit beside the cache.
 constexpr int64_t kExpertRingSlots = 24;
+/// Rows per per-expert GEMM tile on the FP16 expert path (see `expert_gemm_batch`): an expert's routed
+/// tokens at a 4096 chunk average ~128, so one tile covers most experts; a hot expert loops.
+constexpr int64_t kExpertTile = 256;
 // The widest tile `shared_expert_multi` takes in one call.  It serves a wider window by running itself once per
 // 32 columns, so the q8_1 activation image it reads has to hold 32 columns and no more - the buffers below are
 // sized for this, not for the chunk.
@@ -181,6 +185,29 @@ __global__ void scatter_rows_kernel(float* __restrict__ dst, const int32_t* __re
         if (c < width) dst[(size_t) rows[r] * width + c] = src[(size_t) r * width + c];
 }
 
+// ------------------------------------------------------------------ the FP16 expert GEMMs' tile kernels
+// `iq_dequant_gu_f16` writes gate/up interleaved by row (row 2r = gate row r, 2r+1 = up row r), so the
+// gate/up GEMM's output is row-interleaved the same way and this activation reads pairs off that stride.
+// (The generic path's `swiglu_interleaved` hardcodes the qwen4exp FF=640 geometry; this one takes the
+// model's own FF, which is 512 here.)
+__global__ void swiglu_il_f16_kernel(const float* __restrict__ gu, uint16_t* __restrict__ h, int64_t ff,
+                                     int64_t n_rows) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_rows * ff) return;
+    const int64_t r = i / ff, k = i % ff;
+    const float g = gu[r * 2 * ff + 2 * k], u = gu[r * 2 * ff + 2 * k + 1];
+    h[i] = __half_as_ushort(__float2half_rn(g / (1.0f + __expf(-g)) * u));
+}
+
+/// dst[tile row] = src[tok[tile row]] over FP16 rows of `width` - the compact per-expert activation tile
+/// the GEMMs read, gathered out of the chunk's (T, n_embd) FP16 image by the plan's entry->token list.
+__global__ void gather_rows_f16_kernel(const uint16_t* __restrict__ src, const int32_t* __restrict__ tok,
+                                       uint16_t* __restrict__ dst, int64_t width, int64_t n_rows) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_rows * width) return;
+    dst[i] = src[(size_t) tok[i / width] * (size_t) width + (size_t) (i % width)];
+}
+
 // ------------------------------------------------------------------ the chunk arena
 // A bump allocator over one device block, 256-byte aligned - the shape `prefill.cpp`'s `Alloc` has.  In
 // `count_only` mode it walks the same list to answer `bytes_needed` without touching the device.
@@ -241,6 +268,13 @@ struct Buffers {
     uint8_t* xq = nullptr;           ///< (T) the routed experts' q8_1 activation rows, n_embd/32 blocks each
     uint8_t* ex_scratch = nullptr;   ///< native_expert_scratch_bytes(T*top_k, n_ff)
     uint8_t* ring = nullptr;         ///< 2 * kExpertRingSlots staged expert blobs (two ping-pong halves), max_blob apart
+    // ---- the FP16 expert path's tile buffers (dequant once per expert, GEMM its tokens in tiles)
+    uint16_t* ex_act = nullptr;      ///< (kExpertTile, n_embd) gathered FP16 activations
+    float* ex_gu = nullptr;          ///< (kExpertTile, 2*n_ff) gate/up output, row-interleaved
+    uint16_t* ex_hid = nullptr;    ///< (kExpertTile, n_ff) the swiglu activation
+    float* ex_out = nullptr;       ///< (kExpertTile, n_embd) the down output, pre-scatter
+    uint16_t* dq_gu = nullptr;     ///< (2*n_ff, n_embd) one expert's dequantized gate/up
+    uint16_t* dq_d = nullptr;      ///< (n_embd, n_ff) one expert's dequantized down
     unsigned long long* g_ptr = nullptr;  ///< (n_expert) each distinct expert's device blob address
     int32_t* g_start = nullptr;      ///< (n_expert + 1) group -> its first entry, in group order
     int32_t* g_count = nullptr;      ///< (batches) the groups each staged batch runs
@@ -310,6 +344,12 @@ void carve_chunk(int64_t T, const core::ModelGeometry& g, int64_t k, int64_t qsa
     b.ex_scratch =
         (uint8_t*) o.take_bytes(strata::kernels::native_expert_scratch_bytes((int64_t) ENT, (int64_t) FF));
     b.ring = (uint8_t*) o.take_bytes((size_t) (2 * kExpertRingSlots) * max_blob);
+    b.ex_act = o.take<uint16_t>((size_t) kExpertTile * N);
+    b.ex_gu = o.take<float>((size_t) kExpertTile * 2 * FF);
+    b.ex_hid = o.take<uint16_t>((size_t) kExpertTile * FF);
+    b.ex_out = o.take<float>((size_t) kExpertTile * N);
+    b.dq_gu = o.take<uint16_t>((size_t) 2 * FF * N);
+    b.dq_d = o.take<uint16_t>((size_t) N * FF);
     b.g_ptr = o.take<unsigned long long>(NE);
     b.g_start = o.take<int32_t>(NE + 1);
     b.g_count = o.take<int32_t>((size_t) (NE + (size_t) kExpertRingSlots - 1) / (size_t) kExpertRingSlots);
@@ -402,6 +442,7 @@ struct Qwen35MoePrefill::Impl {
     std::vector<unsigned long long> h_ptr;  ///< one device blob address per batch slot
     std::vector<uint8_t> h_stage;    ///< the copy `copy_blob` writes for a source whose blob does not stay put
     strata::kernels::cpu::ExpertPool* pool = nullptr;  // borrowed from the driver, never a second worker pool
+    bool gemm_experts = true;  ///< FP16 GEMM expert path (MNTQ_QM_PREFILL_GEMM=0 restores the grouped kernel)
     std::vector<float> h_mixed;
     PinnedFloats h_cpu;     ///< the CPU experts' results, compact, page-locked (see PinnedFloats)
     std::vector<int32_t> h_steps;  ///< (T * kStepCount) the batched full-attention half's per-position records
@@ -838,6 +879,39 @@ struct Qwen35MoePrefill::Impl {
         return true;
     }
 
+    /// One staged batch's experts on the FP16 path: dequantize each expert once (`iq_dequant_gu_f16` +
+    /// `iq_dequant_f16`), then tensor-core GEMM its tokens in tiles - the generic Prefill's per-expert
+    /// arithmetic transplanted here.  This replaces `native_expert_grouped` on the pipelined path: that
+    /// kernel dequantizes on the fly per element and re-reads every weight for every token row, which is
+    /// a decode shape stretched over a prompt batch.  Rows land in `parts` through the same scatter the
+    /// CPU merge uses.  `h_ptr[g0..g0+gn)` are the blobs (ring slots or cache slots), `h_start` the
+    /// group-compacted entry ranges, and `bufs.g_tok`/`g_dst` are already uploaded.
+    void expert_gemm_batch(size_t g0, size_t gn, const strata::kernels::cpu::NativeFmt& f, int64_t N,
+                           int64_t FF) {
+        for (size_t j = 0; j < gn; ++j) {
+            const size_t gi = g0 + j;
+            const int64_t s0 = h_start[gi], s1 = h_start[gi + 1];
+            if (s1 <= s0) continue;
+            const uint8_t* blob = (const uint8_t*) (uintptr_t) h_ptr[gi];
+            strata::kernels::iq_dequant_gu_f16(f.gu_type, f.up_type, blob, blob + f.up_off, FF, N, bufs.dq_gu, cs);
+            strata::kernels::iq_dequant_f16(f.d_type, blob + f.down_off, N * FF, bufs.dq_d, cs);
+            for (int64_t t0 = s0; t0 < s1; t0 += kExpertTile) {
+                const int64_t rows = std::min(kExpertTile, s1 - t0);
+                const int64_t act_elems = rows * N;
+                gather_rows_f16_kernel<<<(unsigned) ((act_elems + 255) / 256), 256, 0, cs>>>(
+                    bufs.mixed_f16, bufs.g_tok + t0, bufs.ex_act, N, rows);
+                gemm.f16(bufs.ex_act, bufs.dq_gu, bufs.ex_gu, rows, 2 * FF, N);
+                const int64_t hid_elems = rows * FF;
+                swiglu_il_f16_kernel<<<(unsigned) ((hid_elems + 255) / 256), 256, 0, cs>>>(
+                    bufs.ex_gu, bufs.ex_hid, FF, rows);
+                gemm.f16(bufs.ex_hid, bufs.dq_d, bufs.ex_out, rows, N, FF);
+                const dim3 sm((unsigned) ((N + 255) / 256), 1);
+                scatter_rows_kernel<<<sm, 256, 0, cs>>>(bufs.parts, bufs.g_dst + t0, bufs.ex_out, (int) N,
+                                                        (int) rows);
+            }
+        }
+    }
+
     /// The MoE half of layer `l`: the router, the shared expert, the routed experts - each DISTINCT expert read
     /// once and computed in one grouped launch - and the combine.  The arithmetic is the verify window's
     /// (verify.cpp:879-1016) and `moe_route`/`moe_shared`/`moe_combine_parts`' (layer.cpp:394-495): the logits
@@ -1060,6 +1134,11 @@ struct Qwen35MoePrefill::Impl {
             const char* v = std::getenv("MNTQ_QM_PREFILL_PIPE");
             return v == nullptr || std::atoi(v) != 0;
         }();
+        // The FP16 GEMM experts wherever the dequantizers read this layer's types; the grouped kernel
+        // stays the fallback (and the serial path's reference arithmetic below).
+        const bool use_gemm = gemm_experts && strata::kernels::iq_dequant_supported(f.gu_type) &&
+                              strata::kernels::iq_dequant_supported(f.up_type) &&
+                              strata::kernels::iq_dequant_supported(f.d_type);
         if (pipe && nb > 0) {
             const size_t half = (size_t) kExpertRingSlots;
             // Both halves start free: the plan phase's stop() drained `cs`.
@@ -1121,10 +1200,14 @@ struct Qwen35MoePrefill::Impl {
                 const size_t g0 = b * (size_t) kExpertRingSlots;
                 const size_t gn = std::min(half, nd - g0);
                 cudaStreamWaitEvent(cs, ev_stage[p]);
-                strata::kernels::native_expert_grouped(el, bufs.g_ptr + g0, bufs.g_start + g0, bufs.g_count + b,
-                                                       bufs.g_dst, bufs.g_tok, (int64_t) gn,
-                                                       (int64_t) ENT, bufs.xq,
-                                                       bufs.ex_scratch, bufs.parts, cs);
+                if (use_gemm) {
+                    expert_gemm_batch(g0, gn, f, N, FF);
+                } else {
+                    strata::kernels::native_expert_grouped(el, bufs.g_ptr + g0, bufs.g_start + g0, bufs.g_count + b,
+                                                           bufs.g_dst, bufs.g_tok, (int64_t) gn,
+                                                           (int64_t) ENT, bufs.xq,
+                                                           bufs.ex_scratch, bufs.parts, cs);
+                }
                 cudaEventRecord(ev_free[p], cs);
             };
             if (!stage_batch(0, 0)) return false;
@@ -1277,6 +1360,10 @@ bool Qwen35MoePrefill::init(const core::WeightTable& wt, const core::ModelGeomet
     // pool on this box's link.  `MNTQ_PREFILL_CPU=1` puts the cold experts back on the CPU pool.
     const char* cpu_prefill = std::getenv("MNTQ_PREFILL_CPU");
     m->pool = cpu_prefill && std::atoi(cpu_prefill) != 0 ? pool : nullptr;
+    // The FP16 GEMM experts are the pipelined path's default compute (the generic Prefill's arithmetic);
+    // MNTQ_QM_PREFILL_GEMM=0 restores the grouped dequant kernel as the A/B arm.
+    const char* gemm_env = std::getenv("MNTQ_QM_PREFILL_GEMM");
+    m->gemm_experts = gemm_env == nullptr || std::atoi(gemm_env) != 0;
     m->prof = std::getenv("MNTQ_PREFILL_PROF") != nullptr;
     m->dma_prof = std::getenv("MNTQ_QM_PREFILL_DMA") != nullptr;
     m->gdn_floats = gdn_state_floats(g);
