@@ -15,9 +15,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from serve.frontend import Event, ToolCall, anthropic_to_messages, openai_to_messages
+from serve import sessioncache
 from serve.server import (Service, anti_loop_plan, anthropic_collect, anthropic_events, check_request_sampling,
-                          fold_pp_reuse, harness_anti_loop_setting, max_probe_loops_setting, openai_chunks,
-                          openai_collect, request_timings, think_budget_plan, tool_continuation)
+                          clamp_engine_threads, fold_pp_reuse, harness_anti_loop_setting, max_cache_ram_mb_setting,
+                          max_probe_loops_setting, openai_chunks, openai_collect, ram_reserve_mb_setting,
+                          request_timings, think_budget_plan, tool_continuation)
 
 TOOLS_REQ = [{"type": "function", "function": {"name": "bash", "description": "Run a shell command",
                                                "parameters": {"type": "object",
@@ -356,6 +358,56 @@ class AntiLoopE2ETest(unittest.TestCase):
         self.assertEqual(max_probe_loops_setting({}, {"MNTQ_MAX_PROBE_LOOPS": "99"}), 20)
         self.assertEqual(max_probe_loops_setting({}, {"MNTQ_MAX_PROBE_LOOPS": "abc"}), 3)
         self.assertEqual(max_probe_loops_setting({"max_probe_loops": 2}, {}), 2)
+
+
+class MemoryGuardTest(unittest.TestCase):
+    def test_settings(self):
+        self.assertEqual(ram_reserve_mb_setting({}, {"MNTQ_RAM_RESERVE_MB": "2048"}), 2048)
+        self.assertEqual(ram_reserve_mb_setting({"ram_reserve_mb": 1024}, {}), 1024)
+        self.assertEqual(ram_reserve_mb_setting({}, {"MNTQ_RAM_RESERVE_MB": "junk"}), 4096 if __import__("os").name == "nt" else 0)
+        self.assertIsNone(max_cache_ram_mb_setting({}, {}))                  # unset: main resolves the auto value
+        self.assertEqual(max_cache_ram_mb_setting({}, {"MNTQ_MAX_CACHE_RAM_MB": "512"}), 512)
+        self.assertEqual(max_cache_ram_mb_setting({"max_cache_ram_mb": 0}, {}), 0)
+
+    def test_thread_clamp_keeps_two_cores_for_the_os(self):
+        import os
+        if os.name != "nt":
+            self.skipTest("Windows guard")
+        cap = max(1, os.cpu_count() - 2)
+        self.assertEqual(clamp_engine_threads(["-t", "999", "--threads", "2"]), ["-t", str(cap), "--threads", "2"])
+        self.assertEqual(clamp_engine_threads(["-c", "32768"]), ["-c", "32768"])   # untouched otherwise
+
+    def test_low_ram_evicts_paused_sessions_not_the_active_one(self):
+        from unittest.mock import patch
+        led = sessioncache.SessionLedger(ttl_s=0, block_tokens=16)
+        ids = list(range(64))
+        for sid in ("old1", "old2"):
+            led.begin((sid, "session-id"), ids)
+            led.finish((sid, "session-id"), ids, reused=0, output_tokens=1, ok=True, predicted=0)
+        led.begin(("active", "session-id"), ids)               # in flight: the guard must not touch it
+        svc = object.__new__(Service)
+        svc.ram_reserve_mb = 4096
+        svc.max_cache_ram_mb = 0
+        free = [512, 8192]                                      # below reserve, then recovered after eviction
+        with patch.object(sessioncache, "available_ram_mb",
+                          side_effect=lambda force=False: free.pop(0) if free else 8192):
+            dropped = svc._memory_guard(led, exclude_sid="active")
+        self.assertEqual(dropped, 2)
+        self.assertIsNone(led.session(("old1", "session-id")))
+        self.assertIsNotNone(led.session(("active", "session-id")))
+
+    def test_reserve_met_means_no_eviction(self):
+        from unittest.mock import patch
+        led = sessioncache.SessionLedger(ttl_s=0, block_tokens=16)
+        ids = list(range(64))
+        led.begin(("s1", "session-id"), ids)
+        led.finish(("s1", "session-id"), ids, reused=0, output_tokens=1, ok=True, predicted=0)
+        svc = object.__new__(Service)
+        svc.ram_reserve_mb = 4096
+        svc.max_cache_ram_mb = 0
+        with patch.object(sessioncache, "available_ram_mb", return_value=16384):
+            self.assertEqual(svc._memory_guard(led), 0)
+        self.assertIsNotNone(led.session(("s1", "session-id")))
 
 
 if __name__ == "__main__":

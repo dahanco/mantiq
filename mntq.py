@@ -4562,6 +4562,8 @@ def first_start_hardware_calibration(cfg_path: Path, cfg: dict, a=None) -> bool:
     # a card under 6 GB keeps 2 GB free, where the Windows desktop and the driver need more room.
     if not has("--vram-reserve-mib"):
         reserve_mib = 2048 if vram_gb and vram_gb < 6 else 700
+        if WIN:      # Windows: keep at least 1536 MiB for WDDM/the desktop - never fill the card to the brim
+            reserve_mib = max(reserve_mib, 1536)
         add_if_missing("--vram-reserve-mib", reserve_mib, "vram_reserve_mib")
     if not has("--expert-cache"):
         add_if_missing("--expert-cache", "auto", "expert_cache")

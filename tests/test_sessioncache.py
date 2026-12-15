@@ -56,6 +56,38 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(led.session(("s1", "session-id"))["in_flight"], 0)
         self.assertEqual(led.stats()["finished"], 0)
 
+    def test_evict_oldest_idle_skips_in_flight_and_excluded(self):
+        led = self.ledger
+        for sid in ("s1", "s2", "s3"):
+            led.begin((sid, "session-id"), self.ids)
+            led.finish((sid, "session-id"), self.ids, reused=0, output_tokens=1, ok=True, predicted=0)
+        led.begin(("live", "session-id"), self.ids)            # in flight: untouchable
+        self.assertEqual(led.evict_oldest_idle(2, exclude_sid="s3"), 2)   # s1+s2 fall; s3 excluded, live in flight
+        self.assertIsNone(led.session(("s1", "session-id")))
+        self.assertIsNone(led.session(("s2", "session-id")))
+        self.assertIsNotNone(led.session(("s3", "session-id")))
+        self.assertIsNotNone(led.session(("live", "session-id")))
+        self.assertEqual(led.evict_oldest_idle(10), 1)          # now s3; live still safe
+        self.assertEqual(led.evict_oldest_idle(10), 0)          # only the in-flight session remains
+
+    def test_enforce_ram_cap_drops_idle_until_under_cap(self):
+        led = self.ledger
+        for sid in ("s1", "s2", "s3"):
+            led.begin((sid, "session-id"), self.ids)
+            led.finish((sid, "session-id"), self.ids, reused=0, output_tokens=1, ok=True, predicted=0)
+        led.begin(("live", "session-id"), self.ids)
+        self.assertEqual(led.enforce_ram_cap(0), 0)             # 0 = no cap
+        est = led._estimated_bytes()
+        self.assertGreater(est, 0)
+        dropped = led.enforce_ram_cap(1)                        # tighter than any single session: idle all fall
+        self.assertEqual(dropped, 3)
+        self.assertEqual(led.stats()["sessions"], 1)            # only the in-flight one remains
+        self.assertIsNotNone(led.session(("live", "session-id")))
+
+    def test_available_ram_mb_shape(self):
+        value = sessioncache.available_ram_mb(force=True)
+        self.assertTrue(value is None or (isinstance(value, int) and value >= 0))
+
     def test_anonymous_prompts_still_index(self):
         led = self.ledger
         led.begin(None, self.ids)

@@ -19,6 +19,7 @@ eviction losses show up as predicted > delivered.
 """
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import os
 import struct
@@ -115,6 +116,41 @@ def _chain(ids, block_tokens: int) -> list[str]:
                                digest_size=8).digest()
         out.append(prev.hex())
     return out
+
+
+_RAM_MEMO = [0.0, None]          # (when, available MB): the guard checks per request, the OS call is cheap
+                                 # but a 1 s memo keeps a burst of requests from re-asking constantly
+
+
+def available_ram_mb(force: bool = False) -> int | None:
+    """Free physical RAM in MB: Windows GlobalMemoryStatusEx via ctypes (no psutil dependency), /proc/meminfo
+    elsewhere.  None when the OS will not say.  Memoized for a second unless `force`."""
+    now = time.monotonic()
+    if not force and _RAM_MEMO[1] is not None and now - _RAM_MEMO[0] < 1.0:
+        return _RAM_MEMO[1]
+    value = None
+    try:
+        if os.name == "nt":
+            class _MS(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            m = _MS()
+            m.dwLength = ctypes.sizeof(m)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
+                value = int(m.ullAvailPhys // (1024 * 1024))
+        else:
+            with open("/proc/meminfo", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        value = int(line.split()[1]) // 1024
+                        break
+    except Exception:
+        value = None
+    _RAM_MEMO[0], _RAM_MEMO[1] = now, value
+    return value
 
 
 class SessionLedger:
@@ -227,6 +263,44 @@ class SessionLedger:
             for h in s.get("_blocks") or ():
                 if self._index.get(h) == sid:
                     del self._index[h]
+
+    def evict_oldest_idle(self, count: int = 1, exclude_sid=None) -> int:
+        """Drop up to `count` least-recently-seen idle sessions (never one in flight, never `exclude_sid`);
+        returns how many fell.  The RAM guard's lever: a paused agent's index entries go before the OS swaps."""
+        dropped = 0
+        with self._lock:
+            for sid in list(self._sessions):
+                if dropped >= count:
+                    break
+                if sid == exclude_sid or self._sessions[sid]["in_flight"]:
+                    continue
+                self._drop(sid)
+                dropped += 1
+        return dropped
+
+    def _estimated_bytes(self) -> int:
+        """Rough RAM the index itself holds (block-hash strings and per-session figures): the unit the
+        checkpoint-metadata cap is enforced in.  The engine-side KV/expert caches are budgeted separately
+        (the config's engine arguments); this is only the server's own bookkeeping."""
+        n = len(self._index) * 96
+        for s in self._sessions.values():
+            n += 512 + len(s.get("_blocks") or ()) * 80 + len(s.get("keep_hashes") or ()) * 96
+        return n
+
+    def enforce_ram_cap(self, max_bytes: int) -> int:
+        """Drop oldest idle sessions until the index estimate fits `max_bytes` (0 = no cap); in-flight
+        sessions are never dropped.  Returns how many fell."""
+        if not max_bytes or max_bytes < 0:
+            return 0
+        dropped = 0
+        with self._lock:
+            while self._estimated_bytes() > max_bytes:
+                victim = next((sid for sid, s in self._sessions.items() if not s["in_flight"]), None)
+                if victim is None:
+                    break
+                self._drop(victim)
+                dropped += 1
+        return dropped
 
     def _sweep(self, now: float) -> None:
         if self.ttl_s > 0:

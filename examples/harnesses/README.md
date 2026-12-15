@@ -41,6 +41,16 @@ effective thinking settings:
 | Loop guard on API | `MNTQ_LOOP_GUARD_API=1` env | off | llama.cpp-style faithful pipe by default. Opt in only if a model loops on repeated identical calls. |
 | Anti-loop guard | `MNTQ_HARNESS_ANTI_LOOP=0` env / `"harness_anti_loop": false` config / `--no-harness-anti-loop` | **on** | Counts consecutive probe-only turns (bash/execute/read/…). At the threshold it appends a steering note at the tail (prefix cache untouched); one probe later it opens the turn with a declared `edit`/`write` call. Only fires when the request declares a mutation tool. Log: `[harness-guard] …`. |
 | Max probe loops | `MNTQ_MAX_PROBE_LOOPS` env / `"max_probe_loops"` config / `--max-probe-loops N` | 3 | Probe turns before the nudge; forcing at N+1. Also fires one turn early when the identical probe repeats verbatim. After a compaction it nudges probes to trust the summary and implement instead of re-deriving. |
+| RAM reserve | `--ram-reserve-mb` / `MNTQ_RAM_RESERVE_MB` env / `"ram_reserve_mb"` config | 4096 (Windows) | Free physical RAM the memory guard keeps in reserve. Below it, paused session checkpoints are evicted (oldest idle first, never in-flight) and garbage is collected before the next prefill is admitted. `0` disables. |
+| Prompt-cache RAM cap | `--max-cache-ram-mb` / `MNTQ_MAX_CACHE_RAM_MB` env / `"max_cache_ram_mb"` config | auto: 25% of free RAM | Cap on the session ledger's checkpoint-metadata footprint; oldest idle sessions fall first when exceeded. `0` = no cap. |
+
+**Windows responsiveness guard** (always on for the engine process): the engine
+subprocess runs at `BELOW_NORMAL_PRIORITY_CLASS` and its CPU threads are capped
+at *(logical cores − 2)*, and its VRAM reserve flag is raised to at least
+1536 MiB — so Windows keeps cores for the UI/harness terminals and the expert
+pool never pushes allocation into slow PCIe shared-memory fallback that stalls
+`dwm.exe`. For belt-and-braces, also set **NVIDIA Control Panel → Manage 3D
+Settings → CUDA – Sysmem Fallback Policy = Prefer No Sysmem Fallback**.
 
 ## Behavior notes
 

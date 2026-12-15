@@ -26,6 +26,7 @@ import argparse
 import collections
 import contextlib
 import base64
+import gc
 import hashlib
 import hmac
 import codecs
@@ -677,6 +678,36 @@ def max_probe_loops_setting(cfg=None, env=None) -> int:
         return 3
 
 
+def ram_reserve_mb_setting(cfg=None, env=None) -> int:
+    """Free physical RAM (MB) the Windows memory guard keeps in reserve: env MNTQ_RAM_RESERVE_MB (STRATA_
+    likewise), then the config's "ram_reserve_mb"; default 4096 on Windows, 0 (off) elsewhere."""
+    env = os.environ if env is None else env
+    v = env.get("STRATA_RAM_RESERVE_MB", env.get("MNTQ_RAM_RESERVE_MB"))
+    if v is None or not str(v).strip():
+        v = (cfg or {}).get("ram_reserve_mb")
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return 4096 if os.name == "nt" else 0
+    try:
+        return max(0, int(str(v).strip()))
+    except (TypeError, ValueError):
+        return 4096 if os.name == "nt" else 0
+
+
+def max_cache_ram_mb_setting(cfg=None, env=None) -> int | None:
+    """Cap (MB) on the session ledger's checkpoint-metadata footprint: env MNTQ_MAX_CACHE_RAM_MB, then the
+    config's "max_cache_ram_mb"; None when unset (main resolves the auto value, 25% of free RAM).  0 = no cap."""
+    env = os.environ if env is None else env
+    v = env.get("STRATA_MAX_CACHE_RAM_MB", env.get("MNTQ_MAX_CACHE_RAM_MB"))
+    if v is None or not str(v).strip():
+        v = (cfg or {}).get("max_cache_ram_mb")
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return None
+    try:
+        return max(0, int(str(v).strip()))
+    except (TypeError, ValueError):
+        return None
+
+
 def think_budget_plan(configured, max_new, tools, sampling, in_think):
     """-> (budget, soft, harness): the thinking budget this engine call gets (0 = none), the token count at which the
     reasoning is closed at its next sentence or line end (None: the engine's own close alone), and whether this is a
@@ -1182,7 +1213,8 @@ class StrataEngine:
                              daemon=True).start()
         self.proc = subprocess.Popen([exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE if log else subprocess.DEVNULL,
-                                     text=True, encoding="utf-8", bufsize=1, env=env)
+                                     text=True, encoding="utf-8", bufsize=1, env=env,
+                                     creationflags=_engine_creationflags())
         if log:
             threading.Thread(target=self._pump_stderr, args=(self.proc.stderr, self.log),
                              daemon=True).start()
@@ -2353,13 +2385,63 @@ def gpu_list(cfg: dict) -> list[int]:
     return [int(str(x).strip()) for x in items if str(x).strip() != ""]
 
 
+def _engine_creationflags() -> int:
+    """Windows process creation flags for an engine child: BELOW_NORMAL_PRIORITY_CLASS, so the desktop, the
+    browser and the harness terminal stay responsive while the engine saturates its (capped) threads."""
+    return 0x00004000 if os.name == "nt" else 0
+
+
+def clamp_engine_threads(args) -> list[str]:
+    """Windows: cap the engine's CPU threads (-t/--threads) at logical CPUs - 2, reserving cores for the OS
+    and the harness.  A config's smaller value stands; an unreadable one is left as sent."""
+    out = list(args or [])
+    if os.name != "nt":
+        return out
+    cap = max(1, (os.cpu_count() or 2) - 2)
+    i = 0
+    while i < len(out):
+        if out[i] in ("-t", "--threads") and i + 1 < len(out):
+            try:
+                out[i + 1] = str(min(int(out[i + 1]), cap))
+            except (TypeError, ValueError):
+                pass
+            i += 2
+            continue
+        i += 1
+    return out
+
+
+VRAM_RESERVE_FLOOR_MB = 1536       # Windows: VRAM kept free of the expert pool for WDDM/the desktop
+
+
+def _raise_vram_reserve(args) -> list[str]:
+    """Windows: raise an engine reserve flag already present (--vram-reserve-mib / --reserve-mib) to at least
+    VRAM_RESERVE_FLOOR_MB, so the pool never pushes allocation into slow PCIe shared-memory fallback and stalls
+    dwm.  A flag the config does not carry is not invented (engines differ in what they accept)."""
+    out = list(args or [])
+    if os.name != "nt":
+        return out
+    for flag in ("--vram-reserve-mib", "--reserve-mib"):
+        if flag in out:
+            i = out.index(flag)
+            if i + 1 < len(out):
+                try:
+                    value = int(out[i + 1])
+                except (TypeError, ValueError):
+                    value = 0
+                if value < VRAM_RESERVE_FLOOR_MB:
+                    out[i + 1] = str(VRAM_RESERVE_FLOOR_MB)
+            break
+    return out
+
+
 def engine_args(cfg: dict) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32")."""
     args = list(cfg["args"])
     if len(gpu_list(cfg)) > 1 and "--layer-split" not in args:
         args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
-    return args
+    return clamp_engine_threads(_raise_vram_reserve(args))
 
 
 def child_env(cfg: dict) -> dict:
@@ -2473,7 +2555,7 @@ class LlamaServerEngine:
         if log:
             self.log = open(log, "a", encoding="utf-8", errors="replace")
         self.proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=self.log or subprocess.DEVNULL,
-                                     stderr=subprocess.STDOUT)
+                                     stderr=subprocess.STDOUT, creationflags=_engine_creationflags())
         self.ended = False
         t0 = time.time()
         props = None
@@ -2779,6 +2861,9 @@ class Service:
         # the harness anti-loop guard (anti_loop_plan): on by default, steers probe loops (harness_anti_loop_setting)
         self.harness_anti_loop = True
         self.max_probe_loops = 3
+        # the Windows memory guard (_memory_guard): free-RAM reserve + checkpoint metadata cap (ram_reserve_mb_setting)
+        self.ram_reserve_mb = 4096 if os.name == "nt" else 0
+        self.max_cache_ram_mb = 0
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
         self.last_request_at = None                      # when a request last started or finished
         self.started_at = time.time()
@@ -4393,6 +4478,36 @@ class Service:
                 smp["_think_soft"] = max(1, smp["_think_soft"] - len(produced))
         return smp
 
+    def _memory_guard(self, ledger, exclude_sid=None) -> int:
+        """Before a request's prefill is admitted: enforce the checkpoint-metadata cap, and while free RAM is
+        below the reserve, evict oldest idle (paused) sessions and collect garbage, re-checking after each
+        batch.  In-flight sessions - the active agent's above all - are never evicted.  Returns how many
+        sessions fell.  A request is never refused on memory alone: worst case the guard logged its evictions
+        and the prefill proceeds (the engine's own context check still applies)."""
+        if ledger is None:
+            return 0
+        dropped = 0
+        cap_mb = int(getattr(self, "max_cache_ram_mb", 0) or 0)
+        if cap_mb:
+            dropped += ledger.enforce_ram_cap(cap_mb * 1024 * 1024)
+        reserve = int(getattr(self, "ram_reserve_mb", 0) or 0)
+        if reserve:
+            avail = sessioncache.available_ram_mb()
+            while avail is not None and avail < reserve:
+                n = ledger.evict_oldest_idle(16, exclude_sid=exclude_sid)
+                if not n:
+                    break
+                dropped += n
+                gc.collect()
+                avail = sessioncache.available_ram_mb(force=True)
+            if dropped and avail is not None and avail < reserve:
+                print(f"[mntq] RAM guard: free RAM {avail} MB is below the {reserve} MB reserve after evicting "
+                      f"{dropped} paused session(s)", flush=True)
+            elif dropped:
+                print(f"[mntq] RAM guard: free RAM fell below the {reserve} MB reserve - evicted {dropped} "
+                      "paused session checkpoint(s)", flush=True)
+        return dropped
+
     def _loop_guard_on(self, sampling) -> bool:
         """The loop guard for this request: its own "loop_guard" when it sends one, else the server's -
         except on tool-bearing API requests (harnesses), where it stays off unless the operator opted
@@ -4830,6 +4945,7 @@ class Service:
                     my_started = self.status["started"]
                     sess = (sampling or {}).get("_session")
                     if ledger is not None:
+                        self._memory_guard(ledger, exclude_sid=sess[0] if sess else None)
                         predicted_reused = ledger.begin(sess, ids)
                         if isinstance(sampling, dict):   # spare paused sessions' seam checkpoints (keep=)
                             sampling["_keep"] = ledger.keep_hashes(exclude_sid=sess[0] if sess else None)
@@ -7891,6 +8007,12 @@ def main() -> int:
     ap.add_argument("--max-probe-loops", type=int, default=None,
                     help="consecutive probe calls before the harness anti-loop guard steers (default 3; "
                          "env MNTQ_MAX_PROBE_LOOPS, config \"max_probe_loops\")")
+    ap.add_argument("--ram-reserve-mb", type=int, default=None,
+                    help="free RAM (MB) the memory guard keeps in reserve on Windows, evicting paused session "
+                         "checkpoints below it (default 4096 on Windows, 0 off; env MNTQ_RAM_RESERVE_MB)")
+    ap.add_argument("--max-cache-ram-mb", type=int, default=None,
+                    help="cap (MB) on the session ledger's checkpoint-metadata footprint (default: 25%% of free "
+                         "RAM; env MNTQ_MAX_CACHE_RAM_MB; 0 = no cap)")
     ap.add_argument("--config", help="mntq engine config (JSON: exe, args, cwd, tokenizer, model_name), "
                                      "written by setup.py")
     ap.add_argument("--validate-config", action="store_true",
@@ -8052,7 +8174,8 @@ def main() -> int:
         if "sampling" not in cfg:
             sampling_defaults = mntq_quants.model_defaults(cfg)[0]
         vision = None
-        engine = LlamaServerEngine(cfg["exe"], cfg.get("args") or [], cwd=cfg.get("cwd"), log=cfg.get("log"), env=env)
+        engine = LlamaServerEngine(cfg["exe"], clamp_engine_threads(cfg.get("args") or []), cwd=cfg.get("cwd"),
+                                   log=cfg.get("log"), env=env)
     else:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mntq engine."],
@@ -8119,6 +8242,15 @@ def main() -> int:
     if svc.harness_anti_loop:
         print(f"[mntq] harness anti-loop: on (nudge after {svc.max_probe_loops} consecutive probes, force "
               f"edit/write at {svc.max_probe_loops + 1})", flush=True)
+    svc.ram_reserve_mb = a.ram_reserve_mb if a.ram_reserve_mb is not None else ram_reserve_mb_setting(cfg)
+    _cache_cap_mb = a.max_cache_ram_mb if a.max_cache_ram_mb is not None else max_cache_ram_mb_setting(cfg)
+    if _cache_cap_mb is None:                     # auto: a quarter of the free RAM right now
+        _free = sessioncache.available_ram_mb()
+        _cache_cap_mb = int(_free * 0.25) if _free else 0
+    svc.max_cache_ram_mb = max(0, int(_cache_cap_mb))
+    if svc.ram_reserve_mb or svc.max_cache_ram_mb:
+        print(f"[mntq] RAM guard: keep {svc.ram_reserve_mb} MB free RAM (evicting paused sessions under "
+              f"pressure), checkpoint metadata cap {svc.max_cache_ram_mb} MB", flush=True)
     svc.api_key = a.api_key or cfg.get("api_key", "")
     try:
         svc.cors_origins = parse_cors_origins(cfg.get("cors_origins"))
