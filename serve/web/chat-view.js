@@ -125,7 +125,7 @@ function UserMsg({m, i}) {
       ${(m.files || []).map((f) => html`<span class="chip"><${Icon} name="attach" sm/>${f.name}</span>`)}
       ${(m.images || []).map((im) => im.url ? html`<img src=${im.url} alt=${im.name || "picture"}/>`
                                             : html`<span class="chip"><${Icon} name="image" sm/>${im.name || "picture"}</span>`)}</div>` : null}
-    ${m.text ? html`<div class="you__bubble">${m.text}</div>` : null}
+    ${m.text ? html`<div class="you__bubble" dir="auto">${m.text}</div>` : null}
     <div class="you__actions"><span class="you__time">${m.time ? timeStr(m.time) : ""}</span>
       <button type="button" class="icon-btn icon-btn--sm" aria-label="Edit and send again" title="Edit" onClick=${() => editMessage(i)}><${Icon} name="edit" sm/></button>
       <button type="button" class="icon-btn icon-btn--sm" aria-label="Copy" title="Copy" onClick=${copy}><${Icon} name=${copied ? "check" : "copy"} sm/></button>
@@ -290,7 +290,7 @@ class Answer extends Component {
             aria-label="Skip the thinking and answer now" title="Skip thinking (Esc) - close the thinking and answer now"
             onClick=${(e) => { e.preventDefault(); e.stopPropagation(); escapeThinking(); }}>
             <${Icon} name="skip" sm/><span class="think-escape__label">Skip thinking</span></button></summary>
-        <div class="think__body"></div></details>
+        <div class="think__body" dir="auto"></div></details>
       <div class="answer__body prose" ref=${(e) => { this.body = e; }}></div>
       <div class="answer__actions" ref=${(e) => { this.acts = e; }}>
         <button type="button" class="icon-btn icon-btn--sm" data-a="copy" aria-label="Copy the answer" title="Copy" onClick=${this.copy}><${Icon} name="copy" sm/></button>
@@ -423,7 +423,7 @@ function Composer({center}) {
         <${PlusMenu} open=${plus} close=${() => setPlus(false)} anchor=${plusBtn} pickFiles=${() => file.current.click()}/>
       </span>
       <input type="file" ref=${file} multiple hidden onChange=${(e) => { addFiles(e.target.files); e.target.value = ""; focusInput(); }}/>
-      <textarea id="composer-input" ref=${ta} class="composer__input" rows="1" placeholder="Ask anything" aria-label="Ask anything"
+      <textarea id="composer-input" ref=${ta} class="composer__input" rows="1" dir="auto" placeholder="Ask anything" aria-label="Ask anything"
         value=${text} onInput=${(e) => { S.draft = e.target.value; emit(); updateCtxMeter(); }} onKeyDown=${keydown} onPaste=${paste}></textarea>
       <div class="composer__tools">
         <span class="anchor">

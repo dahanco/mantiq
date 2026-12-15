@@ -73,6 +73,9 @@ export function highlight(code, lang) {
 }
 
 // ------------------------------------------------------------------ Markdown
+// Direction: blocks carry dir="auto" - the browser takes the direction from the block's first strong
+// character, so an Arabic (or Hebrew...) answer reads right-to-left and aligns right, an English one
+// left-to-right, even mixed in one answer.  Code and maths stay dir="ltr".
 function inline(s) {
   const codes = [], maths = [];
   const keepMath = (tex) => { maths.push(`<span class="math">${renderTex(tex)}</span>`); return `\u0001${maths.length - 1}\u0001`; };
@@ -108,7 +111,7 @@ export function codeBlock(lang, code, complete = true) {
   const actions = (complete && isHtmlCode(l, code) ? btn("data-code-preview", "eye", "Preview this page") : "") +
     btn("data-code-wrap", "wrap", "Wrap long lines") + btn("data-code-download", "download", "Download as a file") +
     `<button type="button" class="code__btn code__btn--label" data-code-copy aria-label="Copy the code">${ico("copy")}<span>Copy</span></button>`;
-  return `<div class="code" data-lang="${esc(l)}"><div class="code__head"><span class="code__lang">${esc(l || "code")}</span>` +
+  return `<div class="code" dir="ltr" data-lang="${esc(l)}"><div class="code__head"><span class="code__lang">${esc(l || "code")}</span>` +
     `<span class="code__actions">${actions}</span></div><pre><code>${highlight(code, l)}</code></pre></div>`;
 }
 // a list, nested by indentation: [{indent, ordered, start, text}]
@@ -125,7 +128,7 @@ function renderList(items) {
         html = html.endsWith("</li>") ? `${html.slice(0, -5)}${sub}</li>` : `${html}<li>${sub}</li>`;
         continue;
       }
-      html += `<li>${inline(it.text)}</li>`;
+      html += `<li dir="auto">${inline(it.text)}</li>`;
       pos++;
     }
     return `${html}</${tag}>`;
@@ -147,16 +150,16 @@ function blocks(text) {
     let last = 0, m, parts = [], any = false;
     const pushText = (seg) => {
       seg = seg.replace(/^\s+|\s+$/g, "");
-      if (seg) parts.push(`<p>${seg.split("\n").map(inline).join("<br>")}</p>`);
+      if (seg) parts.push(`<p dir="auto">${seg.split("\n").map(inline).join("<br>")}</p>`);
     };
     while ((m = disp.exec(joined)) !== null) {
       any = true;
       pushText(joined.slice(last, m.index));
       // closed: KaTeX; the still-streaming unclosed $$ (group 3): the tolerant subset, no error-colour flash
-      parts.push(`<div class="math math--block">${m[3] !== undefined ? texToHtml(m[3]) : renderTex(m[1] ?? m[2], true)}</div>`);
+      parts.push(`<div class="math math--block" dir="ltr">${m[3] !== undefined ? texToHtml(m[3]) : renderTex(m[1] ?? m[2], true)}</div>`);
       last = m.index + m[0].length;
     }
-    if (!any) { out.push(`<p>${joined.split("\n").map(inline).join("<br>")}</p>`); return; }
+    if (!any) { out.push(`<p dir="auto">${joined.split("\n").map(inline).join("<br>")}</p>`); return; }
     pushText(joined.slice(last));
     out.push(parts.join(""));
   };
@@ -164,15 +167,15 @@ function blocks(text) {
     const l = lines[i];
     let m;
     if (!l.trim()) { flushPara(); continue; }
-    if ((m = l.match(/^(#{1,6})\s+(.*)$/))) { flushPara(); const t = m[1].length <= 2 ? "h3" : "h4"; out.push(`<${t}>${inline(m[2])}</${t}>`); continue; }
+    if ((m = l.match(/^(#{1,6})\s+(.*)$/))) { flushPara(); const t = m[1].length <= 2 ? "h3" : "h4"; out.push(`<${t} dir="auto">${inline(m[2])}</${t}>`); continue; }
     if (/^\s*([-*_])\s*\1\s*\1[\s\1]*$/.test(l)) { flushPara(); out.push("<hr>"); continue; }
-    if ((m = l.match(/^>\s?(.*)$/))) { flushPara(); out.push(`<blockquote>${inline(m[1])}</blockquote>`); continue; }
+    if ((m = l.match(/^>\s?(.*)$/))) { flushPara(); out.push(`<blockquote dir="auto">${inline(m[1])}</blockquote>`); continue; }
     if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
       flushPara();
       const cells = (row) => row.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(c.trim()));
-      let html = `<div class="table-scroll"><table><thead><tr>${cells(l).map((c) => `<th>${c}</th>`).join("")}</tr></thead><tbody>`;
+      let html = `<div class="table-scroll"><table><thead><tr>${cells(l).map((c) => `<th dir="auto">${c}</th>`).join("")}</tr></thead><tbody>`;
       i += 2;
-      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) html += `<tr>${cells(lines[i++]).map((c) => `<td>${c}</td>`).join("")}</tr>`;
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) html += `<tr>${cells(lines[i++]).map((c) => `<td dir="auto">${c}</td>`).join("")}</tr>`;
       i--;
       out.push(html + "</tbody></table></div>");
       continue;

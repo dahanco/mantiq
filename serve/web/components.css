@@ -195,13 +195,13 @@ h1, h2, h3, h4 { letter-spacing: -.015em; }
 .prose { overflow-wrap: anywhere; }
 .prose > * { margin: 0; }
 .prose > * + * { margin-top: 12px; }
-.prose p, .prose li { line-height: inherit; }
+.prose p, .prose li { line-height: inherit; text-align: start; }
 .prose h3 { font-size: var(--st-fs-lg); font-weight: 600; line-height: 1.4; margin-top: 20px; }
 .prose h4 { font-size: var(--st-fs-chat); font-weight: 600; margin-top: 16px; }
-.prose ul, .prose ol { padding-left: 24px; }
+.prose ul, .prose ol { padding-inline-start: 24px; }
 .prose li + li { margin-top: 6px; }
 .prose li > ul, .prose li > ol { margin-top: 6px; }
-.prose blockquote { padding-left: 14px; border-left: 3px solid var(--st-line-strong); color: var(--st-ink-soft); }
+.prose blockquote { padding-inline-start: 14px; border-inline-start: 3px solid var(--st-line-strong); color: var(--st-ink-soft); }
 .prose hr { border: 0; border-top: 1px solid var(--st-line); margin: 20px 0; }
 .prose code.inline { font-family: var(--st-font-mono); font-size: .875em; padding: 1px 6px; border-radius: var(--st-r-xs);
                      background: var(--st-surface-2); border: 1px solid var(--st-line); }
@@ -222,7 +222,7 @@ h1, h2, h3, h4 { letter-spacing: -.015em; }
 .prose .mcell { display: inline-block; min-width: 2em; text-align: center; padding: 0 .35em; vertical-align: middle; }
 .table-scroll { overflow-x: auto; }
 .prose table { border-collapse: collapse; font-size: var(--st-fs-md); min-width: 50%; }
-.prose th, .prose td { padding: 8px 12px; border-bottom: 1px solid var(--st-line); text-align: left; }
+.prose th, .prose td { padding: 8px 12px; border-bottom: 1px solid var(--st-line); text-align: start; }
 .prose th { font-weight: 600; color: var(--st-ink); border-bottom-color: var(--st-line-strong); }
 
 /* a code block (the same dark ground on both themes) */
