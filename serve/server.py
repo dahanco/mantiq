@@ -540,6 +540,143 @@ def harness_step_think(env=None) -> int | None:
     return min(n, cap) if cap is not None else n
 
 
+# The harness anti-loop guard: a weak quant in a coding harness often spends turn after turn on read/execute
+# probes (re-deriving a rotation table, re-running near-identical scripts) and never touches edit/write - seen
+# live for hours on qwen35moe/IQ1_S, across both Pi and OpenCode, surviving compactions.  Service.prepare counts
+# consecutive probe-only assistant turns in the incoming history (anti_loop_plan) and, past the threshold,
+# either appends a steering user note at the tail (the cached prefix is untouched: only the tail grows) or -
+# one probe later - opens the turn with a declared edit/write call through the existing forced-prefill path.
+# Prefill rather than filtering probe tools out of the schema: filtering rewrites the tools block at the head
+# of the prompt and forfeits the whole prefix cache for that turn.
+PROBE_TOOLS = {"bash", "execute", "exec", "shell", "run", "read", "grep", "glob", "find", "ls", "list",
+               "search", "cat", "view", "websearch", "webfetch"}
+MUTATION_TOOLS = {"edit", "write", "patch", "apply_diff", "apply_patch", "multi_edit", "multiedit",
+                  "create", "insert", "replace", "notebook_edit", "notebookedit"}
+STEER_NOTE = ("[Mantiq Harness Guard]: You have run multiple consecutive read/execute probes without modifying "
+              "any files. Stop running execute/bash probes immediately. Apply your solution now using the 'edit' "
+              "or 'write' tool, or provide your final answer.")
+COMPACT_ANCHOR_NOTE = ("[Mantiq Harness Guard]: The context above is a compacted summary of earlier work - trust "
+                       "it instead of re-deriving or re-verifying it with probes. Proceed directly to "
+                       "implementation: use 'edit'/'write' to apply the fix, or give your final answer.")
+_COMPACT_MARKERS = ("## work state", "## next steps", "consolidated summary", "summary of the conversation",
+                    "context checkpoint", "## completed")
+
+
+def _call_name(call) -> str:
+    """A tool call's bare tool name, lowercased and un-namespaced (bash, edit, mcp__x__bash -> bash)."""
+    if not isinstance(call, dict):
+        return ""
+    fn = call.get("function") if isinstance(call.get("function"), dict) else call
+    return str(fn.get("name") or "").strip().lower().split("::")[-1].split(".")[-1]
+
+
+def _probe_streak(messages):
+    """-> (streak, repeated): consecutive assistant turns from the tail that called only probe tools (tool
+    results and user/system turns between them do not break the streak; a mutation call, a told final answer
+    or an unknown tool does).  `repeated`: the same probe (name + arguments) ran twice within the streak."""
+    streak, seen, repeated = 0, set(), False
+    for m in reversed([m for m in messages or [] if isinstance(m, dict)]):
+        if m.get("role") != "assistant":
+            continue
+        calls = m.get("tool_calls") or []
+        if not calls:
+            break
+        names = [_call_name(c) for c in calls]
+        if any(n in MUTATION_TOOLS for n in names) or not all(n in PROBE_TOOLS for n in names):
+            break
+        streak += 1
+        for c, n in zip(calls, names):
+            fn = c.get("function") if isinstance(c.get("function"), dict) else c
+            try:
+                key = (n, loop_guard.args_key(fn.get("arguments")))
+            except Exception:
+                key = (n, str(fn.get("arguments")))
+            if key in seen:
+                repeated = True
+            seen.add(key)
+    return streak, repeated
+
+
+def _compaction_anchor_pending(messages) -> bool:
+    """Whether the history carries a compaction summary with no file mutation after it: the model is working
+    from a summarized history and has not yet applied anything from it."""
+    msgs = [m for m in messages or [] if isinstance(m, dict)]
+    anchor = None
+    for i, m in enumerate(msgs):
+        if m.get("role") == "assistant":
+            continue
+        c = m.get("content")
+        text = c if isinstance(c, str) else \
+            " ".join(p.get("text", "") if isinstance(p, dict) else "" for p in c) if isinstance(c, list) else ""
+        if any(mark in text.lower() for mark in _COMPACT_MARKERS):
+            anchor = i
+    if anchor is None:
+        return False
+    return not any(m.get("role") == "assistant" and
+                   any(_call_name(c) in MUTATION_TOOLS for c in m.get("tool_calls") or [])
+                   for m in msgs[anchor + 1:])
+
+
+def anti_loop_plan(messages, tools, max_probes=3):
+    """-> ("force", tool_name, streak) | ("nudge", note, streak) | None: what prepare() should steer with.
+    Force (open the turn with a declared mutation tool) past max_probes + 1 consecutive probes when the
+    request declares one; nudge at max_probes (or one earlier when the same probe repeated verbatim);
+    the compaction-anchor note when a summarized history is being re-probed instead of trusted."""
+    if not tools:
+        return None
+    try:
+        max_probes = max(1, int(max_probes))
+    except (TypeError, ValueError):
+        max_probes = 3
+    streak, repeated = _probe_streak(messages)
+    if streak == 0:
+        return None
+    declared = [_call_name(t) for t in tools if isinstance(t, dict)]
+    mutation = next((n for n in ("edit", "write") if n in declared), None) or \
+        next((n for n in declared if n in MUTATION_TOOLS), None)
+    mutation_name = None
+    if mutation:
+        for t in tools:                     # the declared spelling, for the prefill
+            if isinstance(t, dict) and _call_name(t) == mutation:
+                fn = t.get("function") if isinstance(t.get("function"), dict) else t
+                mutation_name = fn.get("name")
+                break
+    if mutation_name and streak >= max_probes + 1:
+        return ("force", mutation_name, streak)
+    if streak >= max_probes or (repeated and streak >= max(1, max_probes - 1)):
+        return ("nudge", STEER_NOTE, streak)
+    if _compaction_anchor_pending(messages):
+        return ("nudge", COMPACT_ANCHOR_NOTE, streak)
+    return None
+
+
+def harness_anti_loop_setting(cfg=None, env=None) -> bool:
+    """Whether the harness anti-loop guard steers probe loops: env MNTQ_HARNESS_ANTI_LOOP (STRATA_ likewise)
+    wins, then the config's "harness_anti_loop"; default on (prepare applies it only when the request declares
+    a mutation tool, so plain probe-only workflows are untouched)."""
+    env = os.environ if env is None else env
+    v = env.get("STRATA_HARNESS_ANTI_LOOP", env.get("MNTQ_HARNESS_ANTI_LOOP"))
+    if v is not None and str(v).strip():
+        return str(v).strip().lower() in ("1", "true", "yes", "on")
+    v = (cfg or {}).get("harness_anti_loop")
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on")
+    return v is not False
+
+
+def max_probe_loops_setting(cfg=None, env=None) -> int:
+    """Consecutive probe calls before the anti-loop guard steers: env MNTQ_MAX_PROBE_LOOPS (STRATA_ likewise),
+    then the config's "max_probe_loops"; default 3, clamped to 1..20."""
+    env = os.environ if env is None else env
+    v = env.get("STRATA_MAX_PROBE_LOOPS", env.get("MNTQ_MAX_PROBE_LOOPS"))
+    if v is None or not str(v).strip():
+        v = (cfg or {}).get("max_probe_loops")
+    try:
+        return max(1, min(20, int(str(v).strip())))
+    except (TypeError, ValueError):
+        return 3
+
+
 def think_budget_plan(configured, max_new, tools, sampling, in_think):
     """-> (budget, soft, harness): the thinking budget this engine call gets (0 = none), the token count at which the
     reasoning is closed at its next sentence or line end (None: the engine's own close alone), and whether this is a
@@ -2639,6 +2776,9 @@ class Service:
         self.force_tool_choice = None
         # the loop guard on tool-bearing API requests: off by default (loop_guard_api_setting)
         self.loop_guard_api = False
+        # the harness anti-loop guard (anti_loop_plan): on by default, steers probe loops (harness_anti_loop_setting)
+        self.harness_anti_loop = True
+        self.max_probe_loops = 3
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
         self.last_request_at = None                      # when a request last started or finished
         self.started_at = time.time()
@@ -3832,6 +3972,21 @@ class Service:
                     declared |= {((t.get("function") or {}).get("name") if isinstance(t, dict) else None) for t in tools}
                     if forced in declared:
                         force = forced
+        if getattr(self, "harness_anti_loop", True) and tools and force is None and \
+                harness_request(tools, {"_api": api}) and not self._looks_like_compaction(messages):
+            # the anti-loop guard (anti_loop_plan): past max_probe_loops consecutive probe-only turns the
+            # model is circling instead of working - nudge it at the tail (prefix cache untouched: only the
+            # tail grows), or past one more probe open the turn with a declared edit/write call outright
+            plan = anti_loop_plan(asked, tools, getattr(self, "max_probe_loops", 3))
+            if plan is not None:
+                if plan[0] == "force":
+                    force = plan[1]
+                    print(f"[harness-guard] {plan[2]} consecutive probe calls without an edit -> opening the "
+                          f"{plan[1]} tool call", flush=True)
+                else:
+                    messages = messages + [{"role": "user", "content": plan[1]}]
+                    print(f"[harness-guard] {plan[2]} consecutive probe calls without an edit -> injecting "
+                          "edit steering nudge", flush=True)
         if force is not None and tools:
             kwargs["enable_thinking"] = False
         if self._looks_like_compaction(messages) and "enable_thinking" not in kwargs and \
@@ -7730,6 +7885,12 @@ def open_dashboard(url: str) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", choices=["mock", "mntq", "strata", "llama"], default="mock")   # (strata: the old name, kept for older scripts; llama: the bundled llama-server behind this server)
+    ap.add_argument("--harness-anti-loop", action=argparse.BooleanOptionalAction, default=None,
+                    help="steer tool-bearing API requests out of probe loops (default: on when edit/write tools "
+                         "are declared; env MNTQ_HARNESS_ANTI_LOOP, config \"harness_anti_loop\")")
+    ap.add_argument("--max-probe-loops", type=int, default=None,
+                    help="consecutive probe calls before the harness anti-loop guard steers (default 3; "
+                         "env MNTQ_MAX_PROBE_LOOPS, config \"max_probe_loops\")")
     ap.add_argument("--config", help="mntq engine config (JSON: exe, args, cwd, tokenizer, model_name), "
                                      "written by setup.py")
     ap.add_argument("--validate-config", action="store_true",
@@ -7952,6 +8113,12 @@ def main() -> int:
     svc.loop_guard_api = loop_guard_api_setting(cfg)   # ("loop_guard_api": true / MNTQ_LOOP_GUARD_API=1: guard tool-bearing API requests too)
     if svc.loop_guard_api:
         print("[mntq] loop guard: also on tool-bearing API requests (loop_guard_api)", flush=True)
+    svc.harness_anti_loop = a.harness_anti_loop if a.harness_anti_loop is not None else harness_anti_loop_setting(cfg)
+    svc.max_probe_loops = max(1, min(20, a.max_probe_loops)) if a.max_probe_loops is not None \
+        else max_probe_loops_setting(cfg)
+    if svc.harness_anti_loop:
+        print(f"[mntq] harness anti-loop: on (nudge after {svc.max_probe_loops} consecutive probes, force "
+              f"edit/write at {svc.max_probe_loops + 1})", flush=True)
     svc.api_key = a.api_key or cfg.get("api_key", "")
     try:
         svc.cors_origins = parse_cors_origins(cfg.get("cors_origins"))

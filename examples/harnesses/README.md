@@ -39,6 +39,8 @@ effective thinking settings:
 | Prompt cache | built in | on | Seam checkpoints (`open=`) plus per-session prefix reuse: appending a tool result re-reads only the new tail; paused sessions' checkpoints are spared from eviction (`keep=`). Nothing to enable. |
 | Prefill pipeline | `MNTQ_QM_PREFILL_PIPE` env (engine) | on | Pipelined prefill; set `=0` to revert on machines where it misbehaves. |
 | Loop guard on API | `MNTQ_LOOP_GUARD_API=1` env | off | llama.cpp-style faithful pipe by default. Opt in only if a model loops on repeated identical calls. |
+| Anti-loop guard | `MNTQ_HARNESS_ANTI_LOOP=0` env / `"harness_anti_loop": false` config / `--no-harness-anti-loop` | **on** | Counts consecutive probe-only turns (bash/execute/read/…). At the threshold it appends a steering note at the tail (prefix cache untouched); one probe later it opens the turn with a declared `edit`/`write` call. Only fires when the request declares a mutation tool. Log: `[harness-guard] …`. |
+| Max probe loops | `MNTQ_MAX_PROBE_LOOPS` env / `"max_probe_loops"` config / `--max-probe-loops N` | 3 | Probe turns before the nudge; forcing at N+1. Also fires one turn early when the identical probe repeats verbatim. After a compaction it nudges probes to trust the summary and implement instead of re-deriving. |
 
 ## Behavior notes
 

@@ -15,8 +15,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from serve.frontend import Event, ToolCall, anthropic_to_messages, openai_to_messages
-from serve.server import (Service, anthropic_collect, anthropic_events, check_request_sampling, fold_pp_reuse,
-                          openai_chunks, openai_collect, request_timings, think_budget_plan, tool_continuation)
+from serve.server import (Service, anti_loop_plan, anthropic_collect, anthropic_events, check_request_sampling,
+                          fold_pp_reuse, harness_anti_loop_setting, max_probe_loops_setting, openai_chunks,
+                          openai_collect, request_timings, think_budget_plan, tool_continuation)
 
 TOOLS_REQ = [{"type": "function", "function": {"name": "bash", "description": "Run a shell command",
                                                "parameters": {"type": "object",
@@ -234,6 +235,127 @@ class ToleranceAndStabilityTest(unittest.TestCase):
         _, t2, _ = openai_to_messages({"messages": [{"role": "user", "content": "x"}],
                                        "tools": tools_in(names[::-1])})
         self.assertEqual([t["name"] for t in t1], [t["name"] for t in t2])
+
+
+class AntiLoopE2ETest(unittest.TestCase):
+    """The anti-loop guard: consecutive probe-only turns get a tail nudge, then a forced edit/write opening;
+    normal edit-early workflows and a disabled guard are untouched."""
+
+    TOOLS = [{"name": "bash", "parameters": {}}, {"name": "read", "parameters": {}},
+             {"name": "edit", "parameters": {}}, {"name": "write", "parameters": {}}]
+
+    def hist(self, probes):
+        msgs = [{"role": "user", "content": "fix the rotation bug"}]
+        for name, args in probes:
+            msgs.append({"role": "assistant", "content": "",
+                         "tool_calls": [{"function": {"name": name, "arguments": args}}]})
+            msgs.append({"role": "tool", "tool_call_id": "t", "content": "ok"})
+        return msgs
+
+    def svc(self):
+        svc = object.__new__(Service)
+        svc.loop_guard = False
+        svc.force_tool_choice = None
+        svc.default_effort = None
+        svc.fit_max_tokens = False
+        svc.vision = None
+        svc.embeddings = types.SimpleNamespace(path=None)
+        svc.engine = types.SimpleNamespace(max_context=32768)
+        svc.think_end_id = 99
+        seen = {}
+
+        class Tpl:
+            source = "<tool_call>\n<function="
+            deepseek = False
+            minimax = False
+
+            def render(self, messages, tools=None, add_generation_prompt=True, **kw):
+                return "".join(f"<|{m['role']}|>{m.get('content')}" for m in messages) + "<|assistant|>"
+
+        svc.template = Tpl()
+        svc.tok = types.SimpleNamespace(encode=lambda s, parse_special=True: [ord(c) for c in s])
+
+        def render_ids(messages, tools, kwargs, suffix=""):
+            seen["messages"] = list(messages)
+            seen["kwargs"] = dict(kwargs)
+            return [1, 2, 3]
+
+        svc.render_ids = render_ids
+        svc.generation_open = lambda ids, m, t, k: 0
+        return svc, seen
+
+    def test_four_probes_force_edit_prefill(self):
+        hist = self.hist([("bash", {"command": "ls"}), ("read", {"path": "a.html"}),
+                          ("bash", {"command": "grep -n L a.html"}), ("execute", {"command": "node t.js"})])
+        self.assertEqual(anti_loop_plan(hist, self.TOOLS, 3), ("force", "edit", 4))
+        svc, seen = self.svc()
+        kwargs = {}
+        svc.prepare(hist, self.TOOLS, kwargs, 8192, api="openai")
+        self.assertEqual(kwargs.get("_prefill"), "<tool_call>\n<function=edit>\n")
+        self.assertEqual(seen["messages"], hist)          # no note appended: the prefix is rebuilt as sent
+
+    def test_three_probes_nudge_appended_at_tail_only(self):
+        hist = self.hist([("bash", {"command": "ls"}), ("read", {"path": "a.html"}),
+                          ("bash", {"command": "grep -n L a.html"})])
+        svc, seen = self.svc()
+        kwargs = {}
+        svc.prepare(hist, self.TOOLS, kwargs, 8192, api="openai")
+        self.assertEqual(kwargs.get("_prefill"), "")
+        self.assertEqual(seen["messages"][:-1], hist)     # every earlier message untouched (cache prefix intact)
+        last = seen["messages"][-1]
+        self.assertEqual(last["role"], "user")
+        self.assertIn("[Mantiq Harness Guard]", last["content"])
+        self.assertIn("Stop running execute/bash probes", last["content"])
+
+    def test_repeated_identical_probe_nudges_one_earlier(self):
+        hist = self.hist([("bash", {"command": "node probe.js"}), ("bash", {"command": "node probe.js"})])
+        plan = anti_loop_plan(hist, self.TOOLS, 3)
+        self.assertEqual(plan[0], "nudge")
+        self.assertEqual(plan[2], 2)
+
+    def test_normal_edit_within_two_turns_untouched(self):
+        hist = self.hist([("read", {"path": "tetris.html"})])
+        hist.append({"role": "assistant", "content": "",
+                     "tool_calls": [{"function": {"name": "edit", "arguments": {"path": "tetris.html"}}}]})
+        hist.append({"role": "tool", "tool_call_id": "t", "content": "done"})
+        self.assertIsNone(anti_loop_plan(hist, self.TOOLS, 3))
+        svc, seen = self.svc()
+        kwargs = {}
+        svc.prepare(hist, self.TOOLS, kwargs, 8192, api="openai")
+        self.assertEqual(seen["messages"], hist)
+        self.assertEqual(kwargs.get("_prefill"), "")
+
+    def test_compaction_anchor_nudge(self):
+        hist = [{"role": "user", "content": "## Work State\n### Completed\n- read tetris.html\n"
+                                           "## Next Steps\n- fix the L rotation"},
+                {"role": "assistant", "content": "",
+                 "tool_calls": [{"function": {"name": "bash", "arguments": {"command": "node probe.js"}}}]},
+                {"role": "tool", "tool_call_id": "t", "content": "ok"}]
+        plan = anti_loop_plan(hist, self.TOOLS, 3)
+        self.assertEqual(plan[0], "nudge")
+        self.assertIn("compacted summary", plan[1])
+        svc, seen = self.svc()
+        svc.prepare(hist, self.TOOLS, {}, 8192, api="openai")
+        self.assertIn("compacted summary", seen["messages"][-1]["content"])
+
+    def test_disabled_guard_never_steers(self):
+        hist = self.hist([("bash", {"command": f"probe {i}"}) for i in range(5)])
+        svc, seen = self.svc()
+        svc.harness_anti_loop = False
+        kwargs = {}
+        svc.prepare(hist, self.TOOLS, kwargs, 8192, api="openai")
+        self.assertEqual(seen["messages"], hist)
+        self.assertEqual(kwargs.get("_prefill"), "")
+
+    def test_settings(self):
+        self.assertTrue(harness_anti_loop_setting({}, {}))
+        self.assertFalse(harness_anti_loop_setting({}, {"MNTQ_HARNESS_ANTI_LOOP": "0"}))
+        self.assertFalse(harness_anti_loop_setting({"harness_anti_loop": False}, {}))
+        self.assertEqual(max_probe_loops_setting({}, {}), 3)
+        self.assertEqual(max_probe_loops_setting({}, {"MNTQ_MAX_PROBE_LOOPS": "5"}), 5)
+        self.assertEqual(max_probe_loops_setting({}, {"MNTQ_MAX_PROBE_LOOPS": "99"}), 20)
+        self.assertEqual(max_probe_loops_setting({}, {"MNTQ_MAX_PROBE_LOOPS": "abc"}), 3)
+        self.assertEqual(max_probe_loops_setting({"max_probe_loops": 2}, {}), 2)
 
 
 if __name__ == "__main__":
