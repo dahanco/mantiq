@@ -206,6 +206,20 @@ h1, h2, h3, h4 { letter-spacing: -.015em; }
 .prose code.inline { font-family: var(--st-font-mono); font-size: .875em; padding: 1px 6px; border-radius: var(--st-r-xs);
                      background: var(--st-surface-2); border: 1px solid var(--st-line); }
 .prose strong { font-weight: 600; }
+/* maths (serve/web/math.js): a displayed equation centred on its own line, fractions stacked with the bar
+   between, \boxed outlined - all sized from the text around them */
+.prose .math--block { display: block; text-align: center; overflow-x: auto; padding: 6px 4px; font-size: 1.05em; }
+.prose .math--block .katex-display { margin: 0; }   /* KaTeX's own 1em block margin: ours (.math--block) carries it */
+.prose .math sup, .prose .math sub { font-size: .72em; line-height: 0; }
+.prose .mfrac { display: inline-block; vertical-align: middle; text-align: center; margin: 0 .15em; }
+.prose .mnum, .prose .mden { display: block; padding: 0 .35em; line-height: 1.25; }
+.prose .mnum { border-bottom: 1px solid currentColor; }
+.prose .mbox { display: inline-block; border: 1.5px solid currentColor; border-radius: 5px; padding: 0 .45em; margin: 0 .1em; }
+.prose .mroot { border-top: 1px solid currentColor; padding: 0 .1em; }
+.prose .moverline { border-top: 1px solid currentColor; }
+.prose .mund { border-bottom: 1px solid currentColor; }
+.prose .mbig { font-size: 1.3em; }
+.prose .mcell { display: inline-block; min-width: 2em; text-align: center; padding: 0 .35em; vertical-align: middle; }
 .table-scroll { overflow-x: auto; }
 .prose table { border-collapse: collapse; font-size: var(--st-fs-md); min-width: 50%; }
 .prose th, .prose td { padding: 8px 12px; border-bottom: 1px solid var(--st-line); text-align: left; }

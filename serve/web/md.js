@@ -1,6 +1,7 @@
 // serve/web/md.js - an answer's Markdown as HTML (escaped first, then formatted), its code blocks with a small local
 // syntax highlighter (no library), and the code blocks' buttons.  Streaming answers are patched in place (patchHtml).
 import {SPRITE, esc, download} from "./lib.js";
+import {renderTex, texToHtml} from "./math.js";
 import {copyText, openDialog} from "./state.js";
 
 const ico = (name) => `<svg class="st-icon st-icon--sm" aria-hidden="true"><use href="${SPRITE}#i-${name}"/></svg>`;
@@ -73,14 +74,24 @@ export function highlight(code, lang) {
 
 // ------------------------------------------------------------------ Markdown
 function inline(s) {
-  const codes = [];
+  const codes = [], maths = [];
+  const keepMath = (tex) => { maths.push(`<span class="math">${renderTex(tex)}</span>`); return `\u0001${maths.length - 1}\u0001`; };
   s = s.replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
+  // maths a model writes ($...$, $$...$$, \(...\), \[...\]), lifted out before escaping/formatting so its
+  // backslashes and ^ _ are never read as Markdown (serve/web/math.js).  A lone $...$ pair is maths only when
+  // it cannot be money: no space inside either end, not escaped, no digit right after the closing $
+  s = s.replace(/\$\$([\s\S]+?)\$\$/g, (_, t) => keepMath(t))
+    .replace(/\\\[([\s\S]+?)\\\]/g, (_, t) => keepMath(t))
+    .replace(/\\\(([\s\S]+?)\\\)/g, (_, t) => keepMath(t))
+    .replace(/\$([^$\n]+?)\$/g, (m0, t, off, whole) =>
+      t !== t.trim() || !t.trim() || whole[off - 1] === "\\" || /[\d$]/.test(whole[off + m0.length] || "") ? m0 : keepMath(t));
   s = esc(s)
     .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
     .replace(/(^|[^*\w])\*([^*\n]+)\*(?![*\w])/g, "$1<em>$2</em>")
     .replace(/~~([^~\n]+)~~/g, "<del>$1</del>")
     .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
-  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code class="inline">${esc(codes[+i])}</code>`);
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code class="inline">${esc(codes[+i])}</code>`)
+    .replace(/\u0001(\d+)\u0001/g, (_, i) => maths[+i]);
 }
 export const CODE_EXT = {python: "py", py: "py", javascript: "js", js: "js", jsx: "jsx", typescript: "ts", ts: "ts", tsx: "tsx",
   html: "html", htm: "html", css: "css", scss: "scss", json: "json", bash: "sh", sh: "sh", shell: "sh", zsh: "sh",
@@ -127,7 +138,28 @@ const LIST_RE = /^(\s*)(?:([-*+])|(\d+)[.)])\s+(.*)$/;
 function blocks(text) {
   const out = [], lines = text.split("\n");
   let para = [];
-  const flushPara = () => { if (para.length) out.push(`<p>${para.map(inline).join("<br>")}</p>`); para = []; };
+  const flushPara = () => {
+    if (!para.length) return;
+    const joined = para.join("\n"); para = [];
+    // a display equation ($$...$$ over any lines, or \[...\]) in the paragraph: centred, on its own; an
+    // unclosed $$ at the end is one still streaming in - rendered as maths already, it closes when its $$ lands
+    const disp = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\$\$([\s\S]+)$/g;
+    let last = 0, m, parts = [], any = false;
+    const pushText = (seg) => {
+      seg = seg.replace(/^\s+|\s+$/g, "");
+      if (seg) parts.push(`<p>${seg.split("\n").map(inline).join("<br>")}</p>`);
+    };
+    while ((m = disp.exec(joined)) !== null) {
+      any = true;
+      pushText(joined.slice(last, m.index));
+      // closed: KaTeX; the still-streaming unclosed $$ (group 3): the tolerant subset, no error-colour flash
+      parts.push(`<div class="math math--block">${m[3] !== undefined ? texToHtml(m[3]) : renderTex(m[1] ?? m[2], true)}</div>`);
+      last = m.index + m[0].length;
+    }
+    if (!any) { out.push(`<p>${joined.split("\n").map(inline).join("<br>")}</p>`); return; }
+    pushText(joined.slice(last));
+    out.push(parts.join(""));
+  };
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
     let m;
@@ -184,7 +216,9 @@ export function streamingMarkdown(m) {
   if (t.length < 6000) return markdown(t);
   const c = m._md || (Object.defineProperty(m, "_md", {value: {upto: 0, html: ""}, enumerable: false, writable: true}), m._md);
   let cut = t.lastIndexOf("\n\n", t.length - 3);
-  while (cut > c.upto && ((t.slice(0, cut).match(/(^|\n)```/g) || []).length % 2)) cut = t.lastIndexOf("\n\n", cut - 1);
+  // (never cut inside a code fence or a $$...$$ still being written: its first half would freeze unrendered)
+  while (cut > c.upto && (((t.slice(0, cut).match(/(^|\n)```/g) || []).length % 2) ||
+         ((t.slice(0, cut).match(/\$\$/g) || []).length % 2))) cut = t.lastIndexOf("\n\n", cut - 1);
   if (cut > c.upto) { c.html += markdown(t.slice(c.upto, cut)); c.upto = cut; }
   return c.html + markdown(t.slice(c.upto));
 }
