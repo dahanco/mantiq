@@ -680,10 +680,19 @@ def anthropic_to_messages(req: dict, deepseek: bool = False, string_tool_args: b
     effort = (req.get("output_config") or {}).get("effort") if isinstance(req.get("output_config"), dict) else None
     if isinstance(thinking, dict) and thinking.get("type") == "disabled":
         kwargs["enable_thinking"] = False
-    elif effort or (deepseek and effort is not None and effort != ""):
-        kwargs.update(deepseek_effort_kwargs(effort) if deepseek else effort_kwargs(effort))
-    elif isinstance(thinking, dict) and thinking.get("budget_tokens"):
-        kwargs.update(budget_effort(thinking["budget_tokens"]))
+    else:
+        if isinstance(thinking, dict) and thinking.get("budget_tokens"):
+            # Anthropic's thinking budget is also a cap on the reasoning that follows: Service.run takes the smaller
+            # of it, the run config's budget and (for a harness) the harness cap.  `budget_effort` still picks the
+            # template's effort level.
+            try:
+                kwargs["_think_budget_req"] = int(thinking["budget_tokens"])
+            except (TypeError, ValueError):
+                pass
+        if effort or (deepseek and effort is not None and effort != ""):
+            kwargs.update(deepseek_effort_kwargs(effort) if deepseek else effort_kwargs(effort))
+        elif isinstance(thinking, dict) and thinking.get("budget_tokens"):
+            kwargs.update(budget_effort(thinking["budget_tokens"]))
     tc = req.get("tool_choice") if isinstance(req.get("tool_choice"), dict) else {}
     declared = {t.get("name") for t in tools or [] if isinstance(t, dict)}
     if tools and (tc.get("type") == "any" or req.get("tool_choice") == "any"):   # a call is required: the answer starts with it

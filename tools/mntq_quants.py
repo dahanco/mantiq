@@ -63,10 +63,14 @@ def model_defaults(cfg: dict) -> tuple:
 
 # The thinking budget (the config's "thinking_budget": tokens, 0 = no limit; the reasoning ends there and the answer
 # starts).  GLM-5.3-Flash Maya-XS thinks past 32K on a plain three.js prompt and never answers; 8192 gave complete,
-# valid answers fastest.  Only the quants listed here get another default (the owner, 2026-11-02: Maya-XS only); every
-# other quant and model keeps 32768.  Keyed by (family, tier): a quant's catalog entry in QUANTS (and mntq.MODELS)
-# carries the tier, so adding the GLM Maya-XS entry there is all it needs to pick this up.
+# valid answers fastest.  It is now the default for every quant and engine (the owner, 2026-12-15: a 32768 default
+# can never fire inside a harness client's 16384 max_tokens, so the model thinks to length and answers nothing;
+# 8192 closes inside the request and the answer/tool call follows).  Keyed by (family, tier): a quant's catalog
+# entry in QUANTS (and mntq.MODELS) carries the tier, so adding an entry there is all a quant-specific default
+# needs.  OLD_THINK_BUDGET stays as the value configs written by earlier setups carry, so thinking_budget_for
+# migrates them to the new default; a value the user set himself is never touched.
 OLD_THINK_BUDGET = 32768
+DEFAULT_THINK_BUDGET = 8192
 GLM_THINK_BUDGET = 8192
 QUANT_THINK_BUDGET = {("glm", "Maya-XS"): GLM_THINK_BUDGET}
 
@@ -82,14 +86,14 @@ THINK_BUDGET_MIN, THINK_BUDGET_MAX = 256, 262144
 
 
 def default_thinking_budget(cfg: dict) -> int:
-    """The thinking budget a config without one runs with: its quant's (QUANT_THINK_BUDGET), else 32768."""
-    return QUANT_THINK_BUDGET.get((family_of(cfg), tier_of(cfg)), OLD_THINK_BUDGET)
+    """The thinking budget a config without one runs with: its quant's (QUANT_THINK_BUDGET), else the default 8192."""
+    return QUANT_THINK_BUDGET.get((family_of(cfg), tier_of(cfg)), DEFAULT_THINK_BUDGET)
 
 
 def thinking_budget_for(cfg: dict) -> int | None:
     """The "thinking_budget" a setup or a switch writes into `cfg`, or None for 'leave it as it is'.  A value the user
     set (installer.thinking_budget_set, written by the dashboard's field) or any value but the old default stays; a
-    config of a quant with its own default (QUANT_THINK_BUDGET) and none set, or still at the old 32768, gets it."""
+    config with none set, or still at the old 32768, gets the current default."""
     new = default_thinking_budget(cfg)
     if new == OLD_THINK_BUDGET or (cfg.get("installer") or {}).get("thinking_budget_set"):
         return None

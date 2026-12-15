@@ -4181,7 +4181,7 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
             cfg["thinking_budget"] = before["thinking_budget"]
             if (before.get("installer") or {}).get("thinking_budget_set"):
                 cfg["installer"]["thinking_budget_set"] = True
-    if Q.thinking_budget_for(cfg) is not None:         # (Mantiq-XS: 8192; every other quant: nothing written, 32768)
+    if Q.thinking_budget_for(cfg) is not None:         # (the default 8192; a config still at the old 32768 migrates)
         cfg["thinking_budget"] = Q.thinking_budget_for(cfg)
     cal = saved_calibration(cfg, any_context=True)     # tuned on this PC for this model (and context) before
     if cal is not None:
