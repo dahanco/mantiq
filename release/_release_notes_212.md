@@ -30,5 +30,5 @@ start.
 
 | File | SHA-256 |
 | --- | --- |
-| `Mantiq-Portable-CPU.zip` | `TBD` |
-| `Mantiq-Portable-CUDA.zip` | `TBD` |
+| `Mantiq-Portable-CPU.zip` | `BE873BBA298CAE2E3C8A07F11CE8C4B75FA1D13E24BB0762B1CE47F10744ADAA` |
+| `Mantiq-Portable-CUDA.zip` | `8D7BD85B2CFFFD865E06F00AD0B95680BA668849E53D204069BB28F92A681E41` |
