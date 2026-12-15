@@ -230,26 +230,28 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         if (plain) {
             std::ifstream et(rt_dir + "/experts.txt");
             if (!et) { err = "mtp: cannot open " + rt_dir + "/experts.txt (run tools/mtp_from_gguf.py)"; return false; }
-            int64_t ne = 0, nff = 0;
-            if (!(et >> expert_gu_type_ >> expert_up_type_ >> expert_d_type_ >> ne >> nff)) {
+            // experts.txt is (gu [up] d) n_embd n_ff - `tools/mtp_from_gguf.py` writes the embedding width
+            // there, NOT the expert count (that misreading failed every qwen35moe pack: 2048 vs the router's
+            // 256). The count is dense.txt router's rows above, the same source the qwen4exp path sizes from.
+            int64_t n_embd = 0, nff = 0;
+            if (!(et >> expert_gu_type_ >> expert_up_type_ >> expert_d_type_ >> n_embd >> nff)) {
                 // a v3 pack's experts.txt names one type for gate and up (gu_type d_type n_embd n_ff)
                 et.clear();
                 et.seekg(0);
-                if (!(et >> expert_gu_type_ >> expert_d_type_ >> ne >> nff)) {
+                if (!(et >> expert_gu_type_ >> expert_d_type_ >> n_embd >> nff)) {
                     err = "mtp: malformed experts.txt (gu_type [up_type] d_type n_embd n_ff)";
                     return false;
                 }
                 expert_up_type_ = expert_gu_type_;
             }
-            const strata::kernels::NativeExpertLayout E =
-                strata::kernels::native_expert_layout(expert_gu_type_, expert_up_type_, expert_d_type_, ne, nff);
-            if (E.bytes == 0) { err = "mtp: experts.txt names a block layout the grouped kernel cannot read"; return false; }
-            if (router_experts > 0 && router_experts != ne) {
-                err = "mtp: experts.txt and dense.txt disagree on the expert count (" + std::to_string(ne) +
-                      " vs " + std::to_string(router_experts) + ")";
+            if (n_embd <= 0 || nff <= 0) {
+                err = "mtp: malformed experts.txt (gu_type [up_type] d_type n_embd n_ff)";
                 return false;
             }
-            n_expert_ = ne > 0 ? ne : router_experts;
+            const strata::kernels::NativeExpertLayout E =
+                strata::kernels::native_expert_layout(expert_gu_type_, expert_up_type_, expert_d_type_, n_embd, nff);
+            if (E.bytes == 0) { err = "mtp: experts.txt names a block layout the grouped kernel cannot read"; return false; }
+            n_expert_ = router_experts > 0 ? router_experts : g.n_expert;
             expert_blob_ = E.bytes;
             bytes = E.bytes * (uint64_t) n_expert_;
         } else {

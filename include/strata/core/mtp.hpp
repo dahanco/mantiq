@@ -160,9 +160,10 @@ private:
     // gate and up may differ (native_experts.txt v5); a 4-field experts.txt leaves expert_up_type_ == expert_gu_type_.
     int expert_gu_type_ = -1, expert_up_type_ = -1, expert_d_type_ = -1;
     uint64_t expert_blob_ = 0;
-    // The drafter pack's OWN routed-expert count (dense.txt's `mlp.gate.weight` rows; experts.txt on the
-    // plain path): a pruned qwen4exp file (REAP-128) ships 128 experts where the canonical geometry says
-    // 256, and sizing the blob or the router from the geometry reads past both files.
+    // The drafter pack's OWN routed-expert count (dense.txt's `mlp.gate.weight` rows, on both paths -
+    // experts.txt carries n_embd/n_ff, never the count): a pruned qwen4exp file (REAP-128) ships 128
+    // experts where the canonical geometry says 256, and sizing the blob or the router from the geometry
+    // reads past both files.
     int64_t n_expert_ = 0;
     bool want_lend_ = false;
     LendableArena experts_arena_;   ///< `experts_` when lendable (not ok: one cudaMalloc)
