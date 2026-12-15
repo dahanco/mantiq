@@ -5,8 +5,8 @@ import {html, render, useEffect, useRef, useState} from "./preact.js";
 import {isPhone} from "./lib.js";
 import {S, applyScheme, applyTheme, closeDialog, emit, useStore} from "./state.js";
 import {loadHealth, loadMcp, loadUpdate, poll, whenHealth} from "./server.js";
-import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, send, stopAnswer,
-        updateCtxMeter} from "./chats.js";
+import {cancelEdit, chatView, escapeThinking, focusInput, loadChats, newChat, newChatObj, openChat, resumePending,
+        send, stopAnswer, thinkingNow, updateCtxMeter} from "./chats.js";
 import {DialogHost, Toasts, trapTab} from "./ui.js";
 import {SearchDialog, Sidebar, openSettings, setSide, showView} from "./sidebar.js";
 import {ChatPage} from "./chat-view.js";
@@ -88,7 +88,11 @@ document.addEventListener("keydown", (e) => {
   if (S.settings) { S.settings = null; emit(); return; }
   if (S.drawer) { S.drawer = false; emit(); return; }
   if (S.editIndex != null) { cancelEdit(); return; }
-  if (S.busy && S.busy.chat === S.current && S.view === "chat") stopAnswer();
+  // (Esc while the thinking streams skips the thinking - the button in it; Esc again, or once the answer has
+  // started, stops the answer, as before)
+  if (S.busy && S.busy.chat === S.current && S.view === "chat" && thinkingNow(S.busy.msg) &&
+      !S.busy.msg.escapingThinking) escapeThinking();
+  else if (S.busy && S.busy.chat === S.current && S.view === "chat") stopAnswer();
 });
 
 // a phone turned into a tablet (or a window resized past the breakpoint) gets the other layout

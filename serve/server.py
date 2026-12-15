@@ -452,6 +452,11 @@ THINK_TINY_LIMIT = 1024
 # tokens later, for reasoning with no boundary at all - at most half the room the request's max_tokens leaves after
 # the budget, so the answer keeps the rest.
 THINK_GRACE = 512
+# The dashboard's "Skip thinking" button (POST /v1/strata/escape-thinking): the thinking is closed at its next
+# sentence or line end, like the budget's soft close - but no longer than this many tokens past the click, so a
+# boundary-free run (a long formula, a URL) cannot keep the user waiting: then it closes mid-sentence, a token
+# boundary all the same (Service._sliced).
+ESCAPE_THINK_GRACE = 64
 # A model that writes the server's own markers inside its thinking (it quotes them while it works on them) ends the
 # engine there: the engine stops at its end-of-sequence token, the server at its stop markers - and the agent dies
 # mid-thinking.  Inside the thinking such a marker is the model's text, not the turn's end: the server skips it, and
@@ -4664,8 +4669,20 @@ class Service:
         # reasoning, the first token that ends one is followed by the end of the thinking - this call stops there and
         # the next goes on with it (the engine's own close, its think_budget, comes later, for reasoning with none)
         soft, think_end = (sampling or {}).get("_think_soft"), (sampling or {}).get("_think_end")
-        soft_text = self._guard_piece() if isinstance(soft, int) and isinstance(think_end, int) else None
-        tail_text = ""
+        if not isinstance(think_end, int):
+            think_end = self.think_end_id        # (no budget this request: the model's own end-of-thinking token)
+        # the dashboard's "Skip thinking" (StreamJob.escape, a threading.Event): one-shot, cleared when it fires
+        # or when the model closes the thinking itself; never sent to the engine (it picks named sampling keys,
+        # but the Event is no key's value)
+        escape = (sampling or {}).get("_escape_thinking")
+        if not hasattr(escape, "is_set"):
+            escape = None
+        if escape is not None and sampling and "_escape_thinking" in sampling:
+            sampling = {k: v for k, v in sampling.items() if k != "_escape_thinking"}
+            smp = sampling
+        soft_text = self._guard_piece() if isinstance(think_end, int) and \
+            (isinstance(soft, int) or escape is not None) else None
+        tail_text, escape_at, escaped = "", None, False
         while True:
             last0 = getattr(self.engine, "last", None)
             smp_call, n_call = guard.sampling(smp, len(produced), left) if guard is not None else (smp, left)
@@ -4685,9 +4702,18 @@ class Service:
                     if soft_text is not None:
                         if t == think_end:
                             soft_text = None            # (closed: by the model, or the engine's budget)
+                            if escape is not None:
+                                escape.clear()          # (the skip is spent: it must not kill a later round's thinking)
                         else:
                             tail_text = (tail_text + (soft_text(t) or ""))[-16:]
-                            if len(produced) >= soft and think_boundary(tail_text) and len(produced) < max_new - 1:
+                            if escape is not None and escape.is_set():
+                                if escape_at is None:
+                                    escape_at = len(produced)
+                                if (think_boundary(tail_text) or len(produced) - escape_at >= ESCAPE_THINK_GRACE) \
+                                        and len(produced) < max_new - 1:
+                                    closed, escaped = True, True
+                            elif isinstance(soft, int) and len(produced) >= soft and think_boundary(tail_text) \
+                                    and len(produced) < max_new - 1:
                                 closed = True
                     if guard is not None:
                         got += 1
@@ -4726,8 +4752,13 @@ class Service:
                 yield think_end
                 if guard is not None:
                     guard.thinking_closed(produced)
-                print(f"[mntq] thinking reached its budget ({soft} tokens): closed at the end of a sentence or line, "
-                      f"{len(produced) - 1 - soft} tokens later; answering", flush=True)
+                if escaped:
+                    escape.clear()
+                    print(f"[mntq] thinking skipped from the dashboard after {len(produced) - 1} tokens: "
+                          f"answering", flush=True)
+                else:
+                    print(f"[mntq] thinking reached its budget ({soft} tokens): closed at the end of a sentence "
+                          f"or line, {len(produced) - 1 - soft} tokens later; answering", flush=True)
                 if cancel.is_set() or self.stopping:
                     break
                 cur, left = list(ids) + produced, max_new - len(produced)
@@ -5758,12 +5789,14 @@ class StreamJob:
     """A web-app answer that outlives its connection (the request's `strata_resume`): a thread runs its chunks into
     `items` and any reader streams them from an index (GET /v1/strata/stream?id=&from=), so a phone whose screen
     sleeps mid-answer reconnects and carries on instead of losing it.  Only POST /v1/strata/cancel (the app's Stop)
-    cancels it - a dropped connection does not."""
+    cancels it - a dropped connection does not.  POST /v1/strata/escape-thinking sets `escape`: the generation
+    closes the thinking at its next sentence or line end and answers (Service._sliced)."""
 
     ORPHAN_S = 300   # a running answer nobody has read for this long (the page was closed) is cancelled
 
-    def __init__(self, jid: str, chunks, cancel: threading.Event):
+    def __init__(self, jid: str, chunks, cancel: threading.Event, escape: threading.Event = None):
         self.id, self.cancel = jid, cancel
+        self.escape = escape if escape is not None else threading.Event()
         self.items: list = []
         self.done, self.ended = False, None
         self.readers, self.unread_since = 0, time.time()
@@ -6846,6 +6879,9 @@ def make_handler(svc: Service):
                 if path == "/v1/strata/cancel":
                     self._job_cancel()
                     return
+                if path == "/v1/strata/escape-thinking":
+                    self._job_escape_thinking()
+                    return
                 if path == "/v1/cancel":
                     self._cancel_all()
                     return
@@ -7273,6 +7309,9 @@ def make_handler(svc: Service):
                    "_act_suffix": kw.get("_act_suffix")}        # the harness "act now" note (Service.prepare)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             cancel = threading.Event()
+            escape_thinking = threading.Event() if req.get("strata_resume") is True else None
+            if escape_thinking is not None:   # (the web app's "Skip thinking": its job holds this same Event)
+                req["_escape_thinking"] = escape_thinking
             if not (req.get("stream") and req.get("strata_resume") is True):   # (the web app's runs on, by design)
                 watch_client(self, cancel)
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
@@ -7284,7 +7323,8 @@ def make_handler(svc: Service):
                 # the web app: the answer runs on if the connection drops; the page reconnects to it by id
                 first = next(chunks)
                 job = StreamJob(first["id"], itertools.chain(
-                    [first], carry_embeddings(svc.embeddings, getattr(svc.embeddings, "path", None), chunks)), cancel)
+                    [first], carry_embeddings(svc.embeddings, getattr(svc.embeddings, "path", None), chunks)), cancel,
+                    escape_thinking)
                 jobs_put(job)
                 self._sse()
                 self._stream_job(job, 0)
@@ -7354,6 +7394,23 @@ def make_handler(svc: Service):
             if job is not None:
                 job.cancel.set()
             self._json(200, {"cancelled": job is not None})
+
+        def _job_escape_thinking(self):
+            """POST /v1/strata/escape-thinking {"id": job}: the dashboard's "Skip thinking" - the generation
+            closes its thinking at the next sentence or line end (Service._sliced) and goes on with the answer.
+            `supported` says whether this model has an end-of-thinking token to close with at all."""
+            body = self._body()
+            if not self._own_page("the thinking can be skipped"):
+                return
+            try:
+                jid = (json.loads(body or b"{}") or {}).get("id", "")
+            except ValueError:
+                jid = ""
+            job = JOBS.get(jid)
+            skipped = job is not None and not job.done
+            if skipped:
+                job.escape.set()
+            self._json(200, {"skipped": skipped, "supported": svc.think_end_id is not None})
 
         def _cancel_all(self):
             """POST /v1/cancel: cancel every active model request, for OpenCode/session.interrupt integration."""

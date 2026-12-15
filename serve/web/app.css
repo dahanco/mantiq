@@ -142,6 +142,15 @@
 .think > summary:hover { background: var(--st-surface-2); color: var(--st-ink-soft); }
 .think > summary .chev { transform: rotate(-90deg); }
 .think[open] > summary .chev { transform: none; }
+/* "Skip thinking": shown only while the thinking streams (Answer.update unhides it) - a pill in the summary,
+   styled against the summary's own hover so the two read as separate things */
+.think-escape { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px 0 7px; margin-left: 4px;
+                border: 1px solid var(--st-line-strong); border-radius: var(--st-r-pill); background: var(--st-surface-2);
+                color: var(--st-ink-soft); font-size: var(--st-fs-xs); font-weight: 600; cursor: pointer; }
+.think-escape:hover:not(:disabled) { background: var(--st-accent); border-color: var(--st-accent); color: var(--st-accent-ink); }
+.think-escape:disabled { opacity: .6; cursor: default; }
+.think-escape[hidden] { display: none; }
+.think-escape .st-icon { width: 13px; height: 13px; }
 .think.is-live .think__title { background: linear-gradient(90deg, var(--st-ink-muted) 0%, var(--st-ink) 50%, var(--st-ink-muted) 100%);
                                background-size: 200% 100%; -webkit-background-clip: text; background-clip: text; color: transparent;
                                animation: shimmer 1.6s linear infinite; }

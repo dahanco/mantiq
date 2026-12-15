@@ -361,7 +361,8 @@ export async function answer(resumeJob = null) {
   let m;
   if (resumeJob) {
     m = messages[messages.length - 1];
-    Object.assign(m, {text: "", reasoning: "", tools: [], error: undefined, meta: undefined, stopped: undefined});
+    Object.assign(m, {text: "", reasoning: "", tools: [], error: undefined, meta: undefined, stopped: undefined,
+                      escapingThinking: undefined});
   } else {
     m = {id: uid(), role: "assistant", text: "", reasoning: "", time: Date.now()};
     messages.push(m);
@@ -518,6 +519,7 @@ export async function answer(resumeJob = null) {
                         cached: (usage.prompt_tokens_details || {}).cached_tokens || 0};
   for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
   m.meta = answerMeta(m, n, firstAt ? (performance.now() - firstAt) / 1000 : 0);
+  delete m.escapingThinking;                       // (a transient of this stream, never the saved chat's)
   if (keep) m.lost = true;                         // (pending and its id stay: resumePending(true) takes it up later)
   else { delete m.pending; delete m.job; delete m.lost; }
   if (m._md) m._md = null;
@@ -585,6 +587,24 @@ export function stopAnswer() {
   if (b.job) fetch("v1/strata/cancel", {method: "POST", headers: headers(true), body: JSON.stringify({id: b.job})}).catch(() => {});
   b.controller.abort();
 }
+// "Skip thinking": the model is still reasoning (no answer text yet) - the server closes the thinking at its
+// next sentence or line end and goes on with the answer in the same stream (serve/server.py: _sliced).  Unlike
+// Stop this does not end the answer; it only ends the thinking early.  One-shot per click, on the server too.
+export function escapeThinking() {
+  const b = S.busy;
+  if (!b || !b.job || b.msg.escapingThinking) return;
+  b.msg.escapingThinking = true;
+  const paint = painters.get(b.msg);
+  if (paint) paint();
+  fetch("v1/strata/escape-thinking", {method: "POST", headers: headers(true), body: JSON.stringify({id: b.job})})
+    .then((r) => r.json().catch(() => ({})))
+    .then((j) => {
+      if (!j.supported) toast("info", "Skip thinking", "This model has no thinking block to skip out of.");
+      else if (!j.skipped) toast("warn", "Skip thinking", "That answer is no longer running on the server.");
+    })
+    .catch(() => toast("error", "Skip thinking", "The server could not be reached - the thinking goes on. Stop still works."));
+}
+export const thinkingNow = (m) => !!S.busy && S.busy.msg === m && !m.text && !!m.reasoning;
 
 // ------------------------------------------------------------------ attachments: the + menu, a drop, a pasted picture
 const TEXT_EXT = /\.(txt|md|markdown|rst|tex|py|pyi|ipynb|js|mjs|cjs|ts|tsx|jsx|vue|svelte|json|jsonl|csv|tsv|log|ya?ml|toml|ini|cfg|conf|env|xml|html?|css|scss|less|c|cc|cpp|cxx|h|hh|hpp|cu|cuh|rs|go|java|kt|kts|swift|rb|php|pl|lua|r|jl|scala|sql|sh|bash|zsh|fish|ps1|psm1|bat|cmd|diff|patch|gradle|cmake|mk|dockerfile|gitignore|proto|graphql)$/i;

@@ -5,8 +5,9 @@ import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./p
 import {SPRITE, coarse, ctxfmt, esc, fmt, isPhone, modelName, modelShort, timeStr, tokfmt} from "./lib.js";
 import {LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles} from "./state.js";
 import {mcpOn, speculationView} from "./server.js";
-import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, newChat, painters, regenerate,
-        removeAttachment, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter} from "./chats.js";
+import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, escapeThinking, focusInput, newChat, painters,
+        regenerate, removeAttachment, scrollDown, send, setThinking, stopAnswer, thinkingOf,
+        updateCtxMeter} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
 import {ChatMenuItems, openSettings, setSide, showView, status, usd} from "./sidebar.js";
 import {MS, loadModels} from "./models.js";
@@ -228,7 +229,7 @@ class Answer extends Component {
     if (!this.base) return;
     const streaming = !!S.busy && S.busy.msg === m;
     const sig = [m.text.length, (m.reasoning || "").length, (m.tools || []).map((t) => `${t.state}${t.open ? 1 : 0}${t.result != null ? 1 : 0}`).join(),
-                 m.error, m.meta, m.stopped, streaming, last, !!S.busy, P.show].join("|");
+                 m.error, m.meta, m.stopped, m.escapingThinking, streaming, last, !!S.busy, P.show].join("|");
     if (!force && sig === this.sig) return;
     this.sig = sig;
     const det = this.det;
@@ -238,6 +239,12 @@ class Answer extends Component {
       det.querySelector(".think__title").textContent = thinkingNow ? "Thinking…" :
         m.thinkSecs != null ? `Thought for ${fmt(m.thinkSecs, 1)} s` : "Thoughts";
       det.classList.toggle("is-live", thinkingNow);
+      // "Skip thinking": only while the thinking streams (before any answer text); the click must not fold the
+      // block (it sits in the summary, whose activation toggles it), so its handler prevents the default
+      this.escBtn.hidden = !(thinkingNow && m.reasoning);
+      this.escBtn.disabled = !!m.escapingThinking;
+      this.escBtn.querySelector(".think-escape__label").textContent =
+        m.escapingThinking ? "Skipping…" : "Skip thinking";
       const body = det.querySelector(".think__body");
       if (det.open || thinkingNow) {
         // (live: the box's own scroll follows the newest thoughts down, as the chat does - unless the reader scrolled it up)
@@ -278,7 +285,11 @@ class Answer extends Component {
   render() {
     return html`<article class="answer" data-id=${this.props.m.id}>
       <details class="think" hidden ref=${(e) => { this.det = e; }} onToggle=${this.onToggle}>
-        <summary><span class="think__title"></span><${Icon} name="chevron" sm cls="chev"/></summary>
+        <summary><span class="think__title"></span><${Icon} name="chevron" sm cls="chev"/>
+          <button type="button" class="think-escape" hidden ref=${(e) => { this.escBtn = e; }}
+            aria-label="Skip the thinking and answer now" title="Skip thinking (Esc) - close the thinking and answer now"
+            onClick=${(e) => { e.preventDefault(); e.stopPropagation(); escapeThinking(); }}>
+            <${Icon} name="skip" sm/><span class="think-escape__label">Skip thinking</span></button></summary>
         <div class="think__body"></div></details>
       <div class="answer__body prose" ref=${(e) => { this.body = e; }}></div>
       <div class="answer__actions" ref=${(e) => { this.acts = e; }}>
