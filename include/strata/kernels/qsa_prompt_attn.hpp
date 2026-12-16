@@ -28,4 +28,17 @@ namespace strata::kernels {
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
 
+/// Prompt-batch attention for the IDENTITY selection over the FP16 pools (the qwen35moe prefill shape: every
+/// query attends cells [0, pos0 + its index]): all T queries together, KV rows in blocks of 1024 gathered once
+/// per block, scores as FP16-input/FP32-accumulate cuBLAS GEMMs (one per KV head, 256-token query tiles), and
+/// the softmax/PV per (tile, block) as a probs kernel (online max/sum rescaling between blocks, FP16
+/// probabilities) plus a second cuBLAS GEMM for P.V - no score matrix outlives a block. The scalar-PV fused
+/// kernel below it (`MNTQ_QSA_PREFILL_PV=0`) is the fallback; it and this path are both FP32-level, not
+/// bit-identical to `qsa_decode_attn_batch`. `q` is [T, n_head, head_dim] FP32 (normed/rotated by the
+/// caller), `attn` the same shape. Returns false (nothing launched) for non-FP16 pools, a head_dim other
+/// than 256, a GQA factor other than 4 or 8, a pre-Volta device or a buffer allocation failure, so the
+/// caller keeps `qsa_decode_attn_batch`.
+bool qsa_prefill_attn_identity(const float* q, const QsaAttnPools& pools, const QsaShapes& s, int64_t pos0,
+                               float* attn, int64_t T, void* stream);
+
 }  // namespace strata::kernels

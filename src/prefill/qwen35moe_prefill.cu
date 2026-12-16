@@ -18,6 +18,7 @@
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/kernels/router_top10.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -570,10 +571,24 @@ struct Qwen35MoePrefill::Impl {
                                           (const float*) wsa->data, bufs.gate + t0 * HV, bufs.beta + t0 * HV,
                                           (int) N, (int) HV, nt, cs);
             strata::kernels::gdn_conv_commit(conv, bufs.qkv + t0 * C, (int) C, bufs.n_keep, cs);
-            strata::kernels::gdn_step_norm_multi(state, bufs.hbuf + t0 * C, (int) C,
-                                                 bufs.gate + t0 * HV, bufs.beta + t0 * HV, bufs.z + t0 * ZV,
-                                                 (const float*) wnm->data, EPS, bufs.y + t0 * ZV,
-                                                 (int) HK, (int) HV, nt, bufs.n_keep, true, cs, 0);
+            // The split-norm recurrence is the default (columns over blocks, output norm its own launch;
+            // bit-identical arithmetic to the fused verify kernel); `MNTQ_GDN_SPLIT=0` keeps the fused one.
+            static const bool gdn_split = [] {
+                const char* v = std::getenv("MNTQ_GDN_SPLIT");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (gdn_split) {
+                strata::kernels::gdn_step_norm_split_multi(state, bufs.hbuf + t0 * C, (int) C,
+                                                           bufs.gate + t0 * HV, bufs.beta + t0 * HV,
+                                                           bufs.z + t0 * ZV, (const float*) wnm->data, EPS,
+                                                           bufs.y + t0 * ZV, (int) HK, (int) HV, nt,
+                                                           bufs.n_keep, true, cs, 0);
+            } else {
+                strata::kernels::gdn_step_norm_multi(state, bufs.hbuf + t0 * C, (int) C,
+                                                     bufs.gate + t0 * HV, bufs.beta + t0 * HV, bufs.z + t0 * ZV,
+                                                     (const float*) wnm->data, EPS, bufs.y + t0 * ZV,
+                                                     (int) HK, (int) HV, nt, bufs.n_keep, true, cs, 0);
+            }
         }
         to_f16(bufs.y, bufs.y_f16, T * ZV, cs);
         if (!proj(gemm, wout, bufs.y_f16, nullptr, bufs.bo, T, v.name("ssm_out.weight"), err)) return false;
@@ -680,28 +695,40 @@ struct Qwen35MoePrefill::Impl {
         strata::prefill::rms_rows(bufs.qsa_q, (const float*) wqn->data, T * NH, HD, HD, EPS, cs);
         strata::prefill::rope(bufs.qsa_q, T, NH, HD, NH * HD, pos0, (float) strata::kernels::qsa_freq_base(), cs);
 
-        // ---- the per-position step records: `n_kv` and the width the selection returns
-        h_steps.resize((size_t) T * strata::kernels::kStepCount);
-        for (int64_t t = 0; t < T; ++t)
-            strata::kernels::qsa_step_fill(h_steps.data() + t * strata::kernels::kStepCount, pos0 + t, s);
-        if (cudaMemcpyAsync(bufs.qsa_steps, h_steps.data(), (size_t) T * strata::kernels::kStepCount * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, cs) != cudaSuccess) {
-            err = "qwen35moe prefill: the QSA step records did not upload";
-            return false;
-        }
-
-        // ---- the identity selection and the attention, in tiles.  A tile's capacity follows its OWN last
-        // position (`width = pos + 1` never exceeds it), so the partials `qsa_decode_attn_batch` writes are
-        // sized by that tile and not by the session's 32K-cell ceiling.
         const strata::kernels::QsaAttnPools pools = core::qsa_attn_pools(st);
-        const int64_t cap_alloc = qsa_cap_for(*ss);
-        for (int64_t t0 = 0; t0 < T; t0 += kQsaAttnBatch) {
-            const int64_t nb = std::min<int64_t>(kQsaAttnBatch, T - t0);
-            const int64_t cap = std::min<int64_t>(pos0 + t0 + nb, cap_alloc);
-            strata::prefill::iota_rows(bufs.qsa_ids, nb, cap, cs);
-            strata::kernels::qsa_decode_attn_batch(bufs.qsa_q + t0 * NH * HD, pools, bufs.qsa_ids,
-                                                   bufs.qsa_steps + t0 * strata::kernels::kStepCount, cap, s,
-                                                   bufs.qsa_attn_scratch, bufs.qsa_attn + t0 * NH * HD, nb, cs);
+        // ---- the identity attention over the whole chunk: cuBLAS FP16 scores per 1024-row KV block with an
+        // online softmax between blocks (`qsa_prefill_attn_identity`), instead of the decode kernel in
+        // kQsaAttnBatch-query tiles.  `MNTQ_QSA_PREFILL_TC=0` keeps the tiled decode kernel (the A/B arm);
+        // the identity kernel refuses non-FP16 pools, but this path is only reached with one (qsa_mixer).
+        static const bool tc_off = [] {
+            const char* v = std::getenv("MNTQ_QSA_PREFILL_TC");
+            return v != nullptr && std::atoi(v) == 0;
+        }();
+        if (!tc_off && strata::kernels::qsa_prefill_attn_identity(bufs.qsa_q, pools, s, pos0, bufs.qsa_attn, T, cs)) {
+            // done: bufs.qsa_attn holds the attention output
+        } else {
+            // ---- the per-position step records: `n_kv` and the width the selection returns
+            h_steps.resize((size_t) T * strata::kernels::kStepCount);
+            for (int64_t t = 0; t < T; ++t)
+                strata::kernels::qsa_step_fill(h_steps.data() + t * strata::kernels::kStepCount, pos0 + t, s);
+            if (cudaMemcpyAsync(bufs.qsa_steps, h_steps.data(), (size_t) T * strata::kernels::kStepCount * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+                err = "qwen35moe prefill: the QSA step records did not upload";
+                return false;
+            }
+
+            // ---- the identity selection and the attention, in tiles.  A tile's capacity follows its OWN last
+            // position (`width = pos + 1` never exceeds it), so the partials `qsa_decode_attn_batch` writes are
+            // sized by that tile and not by the session's 32K-cell ceiling.
+            const int64_t cap_alloc = qsa_cap_for(*ss);
+            for (int64_t t0 = 0; t0 < T; t0 += kQsaAttnBatch) {
+                const int64_t nb = std::min<int64_t>(kQsaAttnBatch, T - t0);
+                const int64_t cap = std::min<int64_t>(pos0 + t0 + nb, cap_alloc);
+                strata::prefill::iota_rows(bufs.qsa_ids, nb, cap, cs);
+                strata::kernels::qsa_decode_attn_batch(bufs.qsa_q + t0 * NH * HD, pools, bufs.qsa_ids,
+                                                       bufs.qsa_steps + t0 * strata::kernels::kStepCount, cap, s,
+                                                       bufs.qsa_attn_scratch, bufs.qsa_attn + t0 * NH * HD, nb, cs);
+            }
         }
 
         // ---- the gate (each head's second half) and the output projection.  FP16 activations, as

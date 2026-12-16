@@ -284,6 +284,101 @@ Quality is **prompt-dependent**: a second 180-token technical prompt with 64 new
 `--tail-skip 7` is the conservative setting (drops at most the last of 8 picks); `6` drops the last two.
 
 
+## Prompt-batch attention (cuBLAS) + split GDN norm - PolyStrata BACKENDS tuning
+
+Two prefill changes ported from PolyStrata's `strata-poly` tuning table (`docs/BACKENDS.md`, "What was
+tuned"), adapted to engines that already had their own shapes. Both are on by default on the qwen35moe
+prefill path, each with its old kernel behind an env switch.
+
+### cuBLAS prompt-batch attention - `qsa_prefill_attn_identity` (`MNTQ_QSA_PREFILL_TC=0` off, `MNTQ_QSA_PREFILL_PV=0` fused-PV fallback)
+
+The qwen35 batched full-attention half handed `qsa_decode_attn_batch` 8 queries at a time (FP32 scores, a
+warp reduction per head/cell, split-K partials through global scratch - PolyStrata's pre-fix shape). The new
+path (`src/kernels/cuda/qsa_prompt_attn.cu`) runs the whole chunk's queries together: Q is repacked once to
+`[kv_head][token][gqa][hd]` FP16, KV rows are gathered from the paged FP16 pool in blocks of 1024 (padded to
+a multiple of 16), scores are one FP16-in/FP32-out cuBLAS GEMM per KV head per 256-token query tile
+(`CUBLAS_OP_T` on the K operand, its row-major storage read as the transposed column-major matrix), and the
+softmax/PV per (tile, block) is a probs kernel (online rescaling of the running max/sum between blocks,
+FP16 probabilities) plus a second GEMM for P.V and a rescale-add. One warmup FP16 GEMM at handle creation
+pays the ~75 ms first-product cost once. FP16 pools and GQA 4/8 only; anything else refuses and the caller
+keeps the tiled decode kernel. All scratch is `cudaMallocAsync` on the caller's stream, freed in stream
+order at return.
+
+Unit check (synthetic paged pool, T=37 at pos0=100, vs a CPU reference): max error 5.3e-05 (PV-GEMM),
+1.4e-05 (fused-PV fallback). Engine A/B (Qwopus3.6 Q4_K_M, RTX 3070, greedy; deterministic arms
+`--adapt-every 0 --pcie-frac 0 --expert-cache 1200`, `STRATA_IQ_MT_MIN=1`):
+
+| Prompt | old tiled | fused PV | PV-GEMM | tokens (PV vs old) |
+|---|---|---|---|---|
+| 4096 | 688 tok/s | 708 | **743** | 48/48 |
+| 16000 (9559 read) | 610 | 641 | **745** | first token same; free-running arms diverge later (the adaptive cache's own nondeterminism, present old-vs-old too) |
+
+### Split GDN output norm - `gdn_step_norm_split_multi` (`MNTQ_GDN_SPLIT=0` fused)
+
+`gdn_step_norm_multi` fused the output RMS norm into the recurrence (two extra `__syncthreads` and warp
+reductions per token, on the rg=0 group only). The split form (`src/kernels/cuda/verify_kernels.cu`) spreads
+a head's value columns over 4 blocks of 32 (the D-2 shape `prefill/kernels.cu` already uses for qwen4exp),
+writes the pre-norm output, and norms in its own launch. Same arithmetic in the same order - bit-identical.
+A/B (same deterministic config, ~9.5K prompt, PV-GEMM on in both): fused 755-759 tok/s, split **781-790**,
+tokens 32/32 identical. The qwen4exp prefill already ran the split shape; this brings the parametric
+(qwen35) kernels to it.
+
+### Not ported: GLM indexer scores as one cuBLAS product
+
+PolyStrata's GLM indexer gain (546 -> 813 tok/s) was against a scalar kernel at under 2 TFLOPS. Mantiq's
+`gb::dsa_score` already has the tensor-core tiled kernel as its CUDA default (`dsa_score_tc_kernel`, wmma;
+its comment records dsa_index 826 -> 495 ms on a 27K prompt) and `dsa_select` already runs on the GPU. A
+cuBLAS scores-plus-epilogue form might still beat the 4-token wmma tiles, but there is no GLM model on the
+bench machine to measure it against, so `glm_batch.cu` is unchanged.
+
+## Verify window: whole vs split halves, chosen by timing - `strata::spec::WindowSplitPolicy`
+
+PolyStrata's strata-poly rule (`docs/BACKENDS.md`, "What was tuned"): a verify window can run its tokens as one call
+("whole": the card and the CPU pool take turns at each layer; the layer's weights are read once) or in two token
+halves ("halves": the card works on one half's layer while the CPU computes the other's experts; the layer is read
+twice).  Which is faster depends on the card, the CPU and how much of a token is left to the CPU - so the engine
+times both for every window width, three windows each, takes the faster and gives the other every 32nd window.
+
+Mantiq already had both shapes: the default window, and plan v0.3 P6's `--spec-split` (groups A = [0, T/2 up), B =
+the rest; the stream ordered `pre(0,A) pre(0,B) | post(0,A) pre(1,A) | post(0,B) pre(1,B) | ...`), but the split
+was opt-in only and its comment called it "~7% slower" (the overlap study).  Measured again on the 8 GB / 32 GB
+RTX 3070 box, Qwopus3.6 35B-A3B MTP Q4_K_M, 399-token prompt, `--spec 4 --mtp`, temperature 0.7, seed 1, 256
+tokens (window width T=2, one draft; all arms 256/256 tokens identical):
+
+| arm | decode tok/s | T=2 window ms |
+| --- | ---: | ---: |
+| whole (`--no-spec-split`) | 70.9 / 72.1 | 23.6-24.4 |
+| halves (`--spec-split`) | 81.1 / 81.8 | 19.1-20.1 |
+| default (adaptive) | 81.2 / 80.5 | 19.6-20.0 |
+
+On this CPU-bound card halves is ~13-15% faster; where every expert fits VRAM it can be slower (the dense weights
+are read twice), which is the case the old comment measured.  So the decode loops (CLI, `--serve` and native serve)
+now choose by timing through `strata::spec::WindowSplitPolicy` (`include/strata/spec/window_split.hpp`): per window
+width, the first 3 non-capture windows run whole, the next 3 halves (the first window of each mode captures its
+graph, and `Verifier::has_graph` makes the loops skip that window's sample), the faster mean is kept, and every
+32nd window runs the other mode again (its mean moves half way to that sample; the mode in use follows a 0.75 EMA)
+so a workload that flips from CPU-bound to GPU-bound can flip the choice back.  `Verifier` now keeps one captured
+graph per (mode, T) (`exec_[2][MAXT+1]`, `groups_[2][MAXT+1]`, `last_split_` for commit/slots), so switching modes
+between windows costs nothing.  `--spec-split` / `--no-spec-split` still force one mode; prompt-window reads reset
+to whole unless `--spec-split`.  `STRATA_WINDOW_SPLIT_DEBUG=1` prints a line whenever a width's choice changes;
+the CLI prints a `window split` summary line.  Smoke-tested through `--serve`: auto picked halves there too (26.2
+-> 21.2 ms/window), and the whole/auto/halves arms matched 128/128 tokens; one extra whole run differed at token 6
+because its expert cache was sized 1529 slots against 1540 from varying free VRAM (the known GPU-vs-CPU rounding
+nondeterminism, not the split).
+
+### Decode & Windows items checked and already present (no change)
+
+- Windows EcoQoS / power throttling opt-out: `SetProcessInformation(ProcessPowerThrottling, EXECUTION_SPEED off)`
+  at startup (`generate.cpp`, #114).
+- CPU pool workers sleep on the batch epoch instead of spinning (`src/kernels/cpu/pool.cpp`, issue #4).
+- Worker count: pool workers pinned to performance cores, `--pool-workers` override (measured better than an
+  all-cores or 70%-of-CPUs default on the hybrid i7-12700K).
+- Guess cost: `row_top_prob` finds the draft token and its probability on the device (`verify_kernels.cu`), so only
+  the 8-byte result comes back; `DraftPolicy` already has per-width cost EMAs, outlier caps, probes and stale
+  re-measurement (kStale 256 rounds).
+- Fewer launches per token: resident experts are one grouped launch per layer (`s2_expert_grouped`, 40 graph nodes
+  for 40 layers), and the verify window is captured per width T (a 1-token window graph has 2,562 nodes on Qwopus).
+
 ## PLE table in RAM - `--ple-io ram` (opt-in, default `direct`)
 
 RustingStrata keeps Qwen4's 14.3 GiB n-gram table in RAM ("the second shard holds the n-gram table, which stays

@@ -5,9 +5,13 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if !defined(__HIPCC__)
+#include <cublas_v2.h>
+#endif
 #include "strata/kernels/dp4a.hpp"   // Maxwell: half2 intrinsic fallbacks
 #include <cmath>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
@@ -673,6 +677,218 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
     return true;
 }
 
+// ---- prompt-batch identity attention (cuBLAS scores + block-online-softmax), FP16 pools only. ------------
+#if !defined(__HIPCC__)
+constexpr int PB_B = 1024;    // KV rows per block (the padded GEMM m)
+constexpr int PB_TQ = 256;    // query tokens per GEMM tile
+
+__device__ __forceinline__ uint32_t pb_pack2(float a, float b) {
+    const __half2 h = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+__global__ void pb_repack_kernel(const float* __restrict__ q, uint16_t* __restrict__ qh, int64_t n4, int NH,
+                                 int NKV, int G, int64_t T) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const int64_t row = i / (HD / 4), d4 = (int) (i % (HD / 4));
+    const int64_t t = row / NH, h = row % NH;
+    const float4 v = *reinterpret_cast<const float4*>(q + row * HD + d4 * 4);
+    uint2 packed;
+    packed.x = pb_pack2(v.x, v.y);
+    packed.y = pb_pack2(v.z, v.w);
+    uint16_t* dst = qh + (((size_t) (h / G) * (size_t) T + (size_t) t) * (size_t) G + (size_t) (h % G)) * HD + d4 * 4;
+    *reinterpret_cast<uint2*>(dst) = packed;
+}
+
+__global__ void pb_gather_kernel(const uint16_t* __restrict__ pool, const int32_t* __restrict__ page_table,
+                                 uint16_t* __restrict__ blk, int page_size, int n_kv, int b0, int bact) {
+    const int i = blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x;   // 32 threads, one uint4 (8 halves) each
+    uint16_t* dst = blk + ((size_t) kvh * PB_B + (size_t) i) * HD + tid * 8;
+    if (i >= bact) {
+        *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+        return;
+    }
+    const int cell = b0 + i;
+    const long long pg = (long long) page_table[cell / page_size];
+    const long long row = (pg * n_kv + kvh) * page_size + (cell % page_size);
+    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(pool + row * HD + tid * 8);
+}
+
+__global__ void pb_fill_kernel(float* __restrict__ x, float v, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = v;
+}
+
+// One block per (query token, KV head) of the tile, all G heads of the KV head together: per head the block
+// max/sum over this KV block from the GEMM scores (probabilities kept in shared memory), the running
+// (m, l, acc) rescaled, then acc += p . V with each V element loaded once for all G heads. Thread = dimension.
+template <int G>
+__global__ void __launch_bounds__(HD) pb_attn_kernel(const float* __restrict__ scores, const uint16_t* __restrict__ vblk,
+                                                     float* __restrict__ attn, float* __restrict__ mrows,
+                                                     float* __restrict__ lrows, int NH, int NKV,
+                                                     int64_t t0_global, int64_t tile_t0, int rows_max, int b0,
+                                                     int bact, int bp) {
+    __shared__ float sp[G][PB_B];
+    __shared__ float red[8];
+    __shared__ float s_bmax, s_bsum;
+    const int t_local = blockIdx.x / NKV, kvh = blockIdx.x % NKV;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int64_t pos = t0_global + tile_t0 + t_local;
+    const float NEG = -FLT_MAX;
+    float acc[G];
+    #pragma unroll
+    for (int g = 0; g < G; ++g)
+        acc[g] = attn[((size_t) (tile_t0 + t_local) * NH + kvh * G + g) * HD + tid];
+    for (int g = 0; g < G; ++g) {
+        const float* srow = scores + ((size_t) kvh * rows_max + t_local * G + g) * PB_B;
+        const int64_t ridx = (tile_t0 + t_local) * NH + kvh * G + g;
+        float lm = NEG;
+        for (int b = tid; b < bp; b += HD) {
+            const float s = (b < bact && (int64_t) (b0 + b) <= pos) ? srow[b] : NEG;
+            lm = fmaxf(lm, s);
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) lm = fmaxf(lm, __shfl_xor_sync(0xffffffffu, lm, o));
+        if (lane == 0) red[warp] = lm;
+        __syncthreads();
+        if (warp == 0) {
+            float v = lane < 8 ? red[lane] : NEG;
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+            if (lane == 0) s_bmax = v;
+        }
+        __syncthreads();
+        if (s_bmax == NEG) {   // the whole block is masked out for this head: probabilities stay zero
+            for (int b = tid; b < bp; b += HD) sp[g][b] = 0.0f;
+            __syncthreads();
+            continue;
+        }
+        const float m_old = mrows[ridx];
+        const float m_new = fmaxf(m_old, s_bmax);
+        const float rescale = (m_old == NEG) ? 0.0f : __expf(m_old - m_new);
+        float ls = 0.0f;
+        for (int b = tid; b < bp; b += HD) {
+            const float p = (b < bact && (int64_t) (b0 + b) <= pos) ? __expf(srow[b] - m_new) : 0.0f;
+            sp[g][b] = p;
+            ls += p;
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) ls += __shfl_xor_sync(0xffffffffu, ls, o);
+        if (lane == 0) red[warp] = ls;
+        __syncthreads();
+        if (warp == 0) {
+            float v = lane < 8 ? red[lane] : 0.0f;
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0) s_bsum = v;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            mrows[ridx] = m_new;
+            lrows[ridx] = lrows[ridx] * rescale + s_bsum;
+        }
+        acc[g] *= rescale;
+    }
+    const uint16_t* vrows = vblk + (size_t) kvh * PB_B * HD;
+    for (int b = 0; b < bact; ++b) {
+        if ((int64_t) (b0 + b) > pos) break;
+        const float v = __half2float(__ushort_as_half(vrows[(size_t) b * HD + tid]));
+        #pragma unroll
+        for (int g = 0; g < G; ++g) acc[g] = fmaf(sp[g][b], v, acc[g]);
+    }
+    #pragma unroll
+    for (int g = 0; g < G; ++g)
+        attn[((size_t) (tile_t0 + t_local) * NH + kvh * G + g) * HD + tid] = acc[g];
+}
+
+// PV-as-GEMM variant: one block per (token, head) turns this block's scores into FP16 probabilities and
+// records the rescale factor for the running accumulator; the P.V product itself is a cuBLAS GEMM.
+__global__ void __launch_bounds__(HD) pb_probs_kernel(const float* __restrict__ scores, uint16_t* __restrict__ pbuf,
+                                                      float* __restrict__ mrows, float* __restrict__ lrows,
+                                                      float* __restrict__ rbuf, int NH, int NKV, int G,
+                                                      int64_t t0_global, int64_t tile_t0, int rows_max, int b0,
+                                                      int bact, int bp) {
+    __shared__ float red[8];
+    __shared__ float s_bmax, s_bsum;
+    const int t_local = blockIdx.x / NH, h = blockIdx.x % NH;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int64_t pos = t0_global + tile_t0 + t_local;
+    const int kvh = h / G, grow = t_local * G + (h % G);
+    const float* srow = scores + ((size_t) kvh * rows_max + grow) * PB_B;
+    uint16_t* prow = pbuf + ((size_t) kvh * rows_max + grow) * PB_B;
+    const float NEG = -FLT_MAX;
+    const int64_t ridx = (tile_t0 + t_local) * NH + h;
+    float lm = NEG;
+    for (int b = tid; b < bp; b += HD) {
+        const float s = (b < bact && (int64_t) (b0 + b) <= pos) ? srow[b] : NEG;
+        lm = fmaxf(lm, s);
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) lm = fmaxf(lm, __shfl_xor_sync(0xffffffffu, lm, o));
+    if (lane == 0) red[warp] = lm;
+    __syncthreads();
+    if (warp == 0) {
+        float v = lane < 8 ? red[lane] : NEG;
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+        if (lane == 0) s_bmax = v;
+    }
+    __syncthreads();
+    const float m_old = mrows[ridx];
+    float m_new = m_old, rescale = 1.0f;
+    if (s_bmax != NEG) {
+        m_new = fmaxf(m_old, s_bmax);
+        rescale = (m_old == NEG) ? 0.0f : __expf(m_old - m_new);
+    }
+    float ls = 0.0f;
+    for (int b = tid; b < bp; b += HD) {
+        const float p = (s_bmax != NEG && b < bact && (int64_t) (b0 + b) <= pos) ? __expf(srow[b] - m_new) : 0.0f;
+        const __half hv = __float2half(p);
+        prow[b] = *reinterpret_cast<const uint16_t*>(&hv);
+        ls += p;
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ls += __shfl_xor_sync(0xffffffffu, ls, o);
+    if (lane == 0) red[warp] = ls;
+    __syncthreads();
+    if (warp == 0) {
+        float v = lane < 8 ? red[lane] : 0.0f;
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) s_bsum = v;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        mrows[ridx] = m_new;
+        lrows[ridx] = lrows[ridx] * rescale + s_bsum;
+        rbuf[ridx] = rescale;
+    }
+}
+
+// attn[tile rows] = attn * rescale[row] + accblk[kvh][grow][d]  (the PV GEMM's partial product)
+__global__ void pb_add_kernel(float* __restrict__ attn, const float* __restrict__ accblk,
+                              const float* __restrict__ rbuf, int64_t n, int NH, int G, int64_t tile_t0,
+                              int rows_max) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int64_t row = i / HD, d = (int) (i % HD);   // row = t_local * NH + h
+    const int64_t t_local = row / NH, h = row % NH;
+    const int kvh = (int) (h / G), grow = (int) (t_local * G + (h % G));
+    const int64_t ridx = (tile_t0 + t_local) * NH + h;
+    float* ap = attn + ridx * HD + d;
+    *ap = *ap * rbuf[ridx] + accblk[((size_t) kvh * rows_max + grow) * HD + d];
+}
+
+__global__ void pb_finalize_kernel(float* __restrict__ attn, const float* __restrict__ lrows, int64_t n, int NH) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float l = lrows[i / HD];
+        attn[i] = l > 0.0f ? attn[i] / l : 0.0f;
+    }
+}
+#endif  // !__HIPCC__
+
 }  // namespace
 
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
@@ -713,6 +929,163 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     }
     if (!pools.k_pool || !pools.v_pool) return false;
     return launch<0>(q, pools, ids, steps, cap, s, attn, n_q, st);
+}
+
+bool qsa_prefill_attn_identity(const float* q, const QsaAttnPools& pools, const QsaShapes& s, int64_t pos0,
+                               float* attn, int64_t T, void* stream) {
+#if defined(__HIPCC__)
+    (void) q; (void) pools; (void) s; (void) pos0; (void) attn; (void) T; (void) stream;
+    return false;   // cuBLAS path is CUDA-only; the decode-attention batch serves other backends
+#else
+    if (T <= 0 || pos0 < 0 || !q || !attn || s.head_dim != HD || s.n_head_kv <= 0 ||
+        s.n_head != s.n_head_kv * (s.n_head / s.n_head_kv) || !pools.k_pool || !pools.v_pool ||
+        !pools.page_table || pools.k_q != nullptr || pools.v_q != nullptr || pools.k_q4 != nullptr ||
+        pools.v_q4 != nullptr)
+        return false;
+    const int NH = (int) s.n_head, NKV = (int) s.n_head_kv, G = NH / NKV, page_size = (int) s.page_size;
+    if ((G != 4 && G != 8) || NH != G * NKV) return false;   // the fused kernel's shared-memory probabilities
+    {   // FP16 tensor-core GEMM needs Volta or newer
+        static int cc_major[64] = {};
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+        if (cc_major[dev] == 0) {
+            int major = 0;
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+            cc_major[dev] = major;
+        }
+        if (cc_major[dev] < 7) return false;
+    }
+    cudaStream_t st = (cudaStream_t) stream;
+    const int64_t rows_max = (int64_t) PB_TQ * G;
+    const size_t qh_bytes = (size_t) T * NH * HD * sizeof(uint16_t);
+    const size_t blk_bytes = (size_t) NKV * PB_B * HD * sizeof(uint16_t);
+    const size_t score_bytes = (size_t) NKV * rows_max * PB_B * sizeof(float);
+    const size_t ml_bytes = (size_t) T * NH * sizeof(float);
+    const size_t pv_bytes = (size_t) NKV * rows_max * PB_B * sizeof(uint16_t);
+    const size_t accblk_bytes = (size_t) NKV * rows_max * HD * sizeof(float);
+    uint16_t *qh = nullptr, *kblk = nullptr, *vblk = nullptr, *pbuf = nullptr;
+    float *scores = nullptr, *mrows = nullptr, *lrows = nullptr, *accblk = nullptr, *rbuf = nullptr;
+    const auto alloc = [&](void** p, size_t bytes) {
+        return cudaMallocAsync(p, bytes, st) == cudaSuccess;
+    };
+    if (!alloc((void**) &qh, qh_bytes) || !alloc((void**) &kblk, blk_bytes) ||
+        !alloc((void**) &vblk, blk_bytes) || !alloc((void**) &scores, score_bytes) ||
+        !alloc((void**) &mrows, ml_bytes) || !alloc((void**) &lrows, ml_bytes) ||
+        !alloc((void**) &pbuf, pv_bytes) || !alloc((void**) &accblk, accblk_bytes) ||
+        !alloc((void**) &rbuf, ml_bytes)) {
+        cudaFreeAsync(qh, st); cudaFreeAsync(kblk, st); cudaFreeAsync(vblk, st);
+        cudaFreeAsync(scores, st); cudaFreeAsync(mrows, st); cudaFreeAsync(lrows, st);
+        cudaFreeAsync(pbuf, st); cudaFreeAsync(accblk, st); cudaFreeAsync(rbuf, st);
+        cudaGetLastError();
+        return false;
+    }
+    struct FreeAll {
+        uint16_t *qh, *kblk, *vblk, *pbuf; float *scores, *mrows, *lrows, *accblk, *rbuf; cudaStream_t st;
+        ~FreeAll() { cudaFreeAsync(qh, st); cudaFreeAsync(kblk, st); cudaFreeAsync(vblk, st);
+                     cudaFreeAsync(pbuf, st); cudaFreeAsync(scores, st); cudaFreeAsync(mrows, st);
+                     cudaFreeAsync(lrows, st); cudaFreeAsync(accblk, st); cudaFreeAsync(rbuf, st); }
+    } free_all{qh, kblk, vblk, pbuf, scores, mrows, lrows, accblk, rbuf, st};
+
+    // One cuBLAS handle for the process; the first FP16 product of a process costs ~75 ms (kernel/algo load),
+    // so it is paid here, once, on buffers this call already owns.
+    static cublasHandle_t handle = nullptr;
+    if (handle == nullptr) {
+        if (cublasCreate(&handle) != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "qsa_prefill_attn: cublasCreate failed\n"); std::exit(1); }
+        void* ws = nullptr;
+        if (cudaMalloc(&ws, 32u << 20) != cudaSuccess || cublasSetWorkspace(handle, ws, 32u << 20) != CUBLAS_STATUS_SUCCESS) {
+            std::fprintf(stderr, "qsa_prefill_attn: cuBLAS workspace failed\n"); std::exit(1);
+        }
+        cublasSetStream(handle, st);
+        const float one = 1.0f, zero = 0.0f;
+        if (cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, 16, 16, HD, &one, kblk, CUDA_R_16F, HD, qh, CUDA_R_16F,
+                         HD, &zero, scores, CUDA_R_32F, PB_B, CUBLAS_COMPUTE_32F,
+                         CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+            std::fprintf(stderr, "qsa_prefill_attn: cuBLAS warmup failed\n"); std::exit(1);
+        }
+    } else {
+        cublasSetStream(handle, st);
+    }
+
+    cudaMemsetAsync(attn, 0, (size_t) T * NH * HD * sizeof(float), st);
+    cudaMemsetAsync(lrows, 0, ml_bytes, st);
+    const int64_t nrows = T * NH;
+    pb_fill_kernel<<<(unsigned) ((nrows + 255) / 256), 256, 0, st>>>(mrows, -FLT_MAX, nrows);
+    const int64_t n4 = (int64_t) T * NH * (HD / 4);
+    pb_repack_kernel<<<(unsigned) ((n4 + 255) / 256), 256, 0, st>>>(q, qh, n4, NH, NKV, G, T);
+
+    const float alpha = 1.0f / sqrtf((float) HD);
+    const float beta = 0.0f;
+    const int64_t total = pos0 + T;
+    for (int64_t b0 = 0; b0 < total; b0 += PB_B) {
+        const int bact = (int) std::min<int64_t>(PB_B, total - b0);
+        const int bp = std::min(PB_B, ((bact + 15) / 16) * 16);
+        pb_gather_kernel<<<dim3((unsigned) bp, (unsigned) NKV), 32, 0, st>>>(
+            pools.k_pool, pools.page_table, kblk, page_size, NKV, (int) b0, bact);
+        pb_gather_kernel<<<dim3((unsigned) bp, (unsigned) NKV), 32, 0, st>>>(
+            pools.v_pool, pools.page_table, vblk, page_size, NKV, (int) b0, bact);
+        for (int64_t tq0 = 0; tq0 < T; tq0 += PB_TQ) {
+            const int tq = (int) std::min<int64_t>(PB_TQ, T - tq0);
+            const int rows = tq * G;
+            for (int kvh = 0; kvh < NKV; ++kvh) {
+                const cublasStatus_t gs = cublasGemmEx(
+                    handle, CUBLAS_OP_T, CUBLAS_OP_N, bp, rows, HD, &alpha,
+                    kblk + (size_t) kvh * PB_B * HD, CUDA_R_16F, HD,
+                    qh + ((size_t) kvh * (size_t) T + (size_t) tq0) * G * HD, CUDA_R_16F, HD,
+                    &beta, scores + (size_t) kvh * rows_max * PB_B, CUDA_R_32F, PB_B,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                if (gs != CUBLAS_STATUS_SUCCESS) {
+                    std::fprintf(stderr,
+                                 "qsa_prefill_attn: cuBLAS GEMM failed (%d) m=%d n=%d k=%d kvh=%d T=%lld tq0=%lld\n",
+                                 (int) gs, bp, rows, HD, kvh, (long long) T, (long long) tq0);
+                    std::exit(1);
+                }
+            }
+            // PV as a second GEMM (probs kernel + tensor-core P.V + rescale-add) unless
+            // `MNTQ_QSA_PREFILL_PV=0` keeps the fused scalar-PV kernel.
+            static const bool pv_gemm = [] {
+                const char* v = std::getenv("MNTQ_QSA_PREFILL_PV");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (pv_gemm) {
+                pb_probs_kernel<<<(unsigned) (tq * NH), HD, 0, st>>>(
+                    scores, pbuf, mrows, lrows, rbuf, NH, NKV, G, pos0, tq0, (int) rows_max, (int) b0, bact, bp);
+                const float one = 1.0f, zero = 0.0f;
+                for (int kvh = 0; kvh < NKV; ++kvh) {
+                    const cublasStatus_t gs = cublasGemmEx(
+                        handle, CUBLAS_OP_N, CUBLAS_OP_N, HD, rows, bp, &one,
+                        vblk + (size_t) kvh * PB_B * HD, CUDA_R_16F, HD,
+                        pbuf + (size_t) kvh * rows_max * PB_B, CUDA_R_16F, PB_B,
+                        &zero, accblk + (size_t) kvh * rows_max * HD, CUDA_R_32F, HD,
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                    if (gs != CUBLAS_STATUS_SUCCESS) {
+                        std::fprintf(stderr, "qsa_prefill_attn: cuBLAS PV GEMM failed (%d)\n", (int) gs);
+                        std::exit(1);
+                    }
+                }
+                const int64_t nadd = (int64_t) tq * NH * HD;
+                pb_add_kernel<<<(unsigned) ((nadd + 255) / 256), 256, 0, st>>>(
+                    attn, accblk, rbuf, nadd, NH, G, tq0, (int) rows_max);
+            } else if (G == 8) {
+                pb_attn_kernel<8><<<(unsigned) (tq * NKV), HD, 0, st>>>(
+                    scores, vblk, attn, mrows, lrows, NH, NKV, pos0, tq0, (int) rows_max, (int) b0, bact, bp);
+            } else {
+                pb_attn_kernel<4><<<(unsigned) (tq * NKV), HD, 0, st>>>(
+                    scores, vblk, attn, mrows, lrows, NH, NKV, pos0, tq0, (int) rows_max, (int) b0, bact, bp);
+            }
+        }
+    }
+    pb_finalize_kernel<<<(unsigned) (((int64_t) T * NH * HD + 255) / 256), 256, 0, st>>>(attn, lrows,
+                                                                                         (int64_t) T * NH * HD, NH);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_prefill_attn: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+#endif  // !__HIPCC__
 }
 
 }  // namespace strata::kernels

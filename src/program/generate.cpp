@@ -63,6 +63,7 @@
 #include "strata/program/conv_cache.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/suffix_drafter.hpp"
+#include "strata/spec/window_split.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/core/progress.hpp"
 #ifndef NOMINMAX
@@ -315,7 +316,8 @@ struct Options {
     bool stop_eos = false;
     bool eos_given = false;    ///< --stop-eos or --eos-ids appeared: the glm path stops only when asked (defaults are qwen's)
     std::vector<int64_t> eos_ids = {248044, 248046};
-    bool spec_split = false;   ///< opt-in split verify window (the overlap study: exact, ~7% slower)
+    int spec_split = -1;       ///< verify window mode: -1 auto (time whole vs halves, strata::spec::WindowSplitPolicy),
+                           ///< 0 whole, 1 split halves (`--spec-split` / `--no-spec-split` force one)
     /// --serve, multi-GPU layer split: "K" or "K1,K2,.." (the first layer of each later stage) or "auto" (placed
     /// from each GPU's free VRAM); empty = one GPU
     std::string layer_split;
@@ -545,6 +547,11 @@ void usage() {
                   "                       --suffix-draft and --mtp-max-t > 0; up to 16).  Upstream Strata's\n"
                   "                       rewrite/edit-trick.\n"
                   "  --lookup-sizes A,B   lookup-only window sizes past the MTP's (default: MTP+1, MTP+2, N)\n"
+                  "  --spec-split         verify window in split halves (the card works on one half's layer while the\n"
+                  "                       CPU computes the other's experts); --no-spec-split forces whole windows.\n"
+                  "                       Default: time both modes per window width (3 windows each), keep the faster\n"
+                  "                       and re-time the other every 32nd window; STRATA_WINDOW_SPLIT_DEBUG prints\n"
+                  "                       the choices.  `--spec-split` also enables the split on prompt windows.\n"
                   "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
@@ -4883,7 +4890,7 @@ int main(int argc, char** argv) {
             o.spec_min_p_set = true;
         }
         else if (a == "--stop-eos") { o.stop_eos = true; o.eos_given = true; }
-        else if (a == "--spec-split") o.spec_split = true;
+        else if (a == "--spec-split") o.spec_split = 1;
         else if (a == "--layer-split") o.layer_split = next("--layer-split");
         else if (a == "--dflash") o.dflash = next("--dflash");
         else if (a == "--split-device") o.split_device = next("--split-device");
@@ -4937,7 +4944,7 @@ int main(int argc, char** argv) {
             else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
             else { std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str()); return 2; }
         }
-        else if (a == "--no-spec-split") o.spec_split = false;
+        else if (a == "--no-spec-split") o.spec_split = 0;
         else if (a == "--eos-ids") {
             std::string e;
             if (!parse_i64_list(next("--eos-ids"), o.eos_ids, e)) { std::fprintf(stderr, "--eos-ids: %s\n", e.c_str()); return 2; }
@@ -7652,7 +7659,7 @@ int main(int argc, char** argv) {
         for (int st = 0; st < n_stages && n_stages > 1; ++st) {
             split_drive.plan[st] = stage_ver(st).plan_sink();
             if (st > 0) {
-                stage_ver(st).set_split(o.spec_split);
+                stage_ver(st).set_split(o.spec_split > 0);
                 stage_ver(st).set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
             }
         }
@@ -7660,7 +7667,7 @@ int main(int argc, char** argv) {
         const strata::core::PoolMultiFn win_pool_fn = n_stages > 1 ? &drive_pool_split : &drive_pool_multi;
         void* const win_pool_user = n_stages > 1 ? (void*) &split_drive : (void*) &drive;
         mem_mark("the verifier and the drafter's binding");
-        ver.set_split(o.spec_split);
+        ver.set_split(o.spec_split > 0);
         // auto: the copy kernel for every pack.  DMA (the native packs' default until 0.1.13) has the host call
         // cudaMemcpyAsync + cudaLaunchHostFunc inside a verify window while the GPU spins on the flag they raise;
         // issue #31's thread dumps show the host stuck in that cudaMemcpyAsync on a driver lock for good.  The copy
@@ -8074,6 +8081,9 @@ int main(int argc, char** argv) {
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         policy.set_sizes(lookup_size_mask(o));  // --lookup-max-t: MTP sizes plus the lookup-only widths
+        // PolyStrata's timing choice of whole vs split-halves verify windows (strata/spec/window_split.hpp);
+        // `--spec-split` / `--no-spec-split` force one mode instead.
+        strata::spec::WindowSplitPolicy wsplit;
         // A wide lookup window is verified by the whole window, but the MTP draft that follows stays S_mtp rows.
         // Past its reach, replay the accepted cells first (upstream Strata's MtpDrafter::draft_long split).
         const auto draft_after_commit = [&](int win, const int32_t* toks, int64_t pos0, int a, int32_t* d, float* pr,
@@ -8560,6 +8570,7 @@ int main(int argc, char** argv) {
                     explicit NoHeadSampling(strata::core::Verifier& x) : v(x) { v.set_head_sampling(false); }
                     ~NoHeadSampling() { v.set_head_sampling(true); }
                 } no_head_sampling(ver);
+                ver.set_split(o.spec_split > 0);   // prompt windows: whole unless --spec-split (the decode chooser sets its own)
                 std::vector<int32_t> win((size_t) S), outw((size_t) S), nxt((size_t) S);
                 for (int64_t q = a; q < b;) {
                     if (stop_req.load()) { e = "cancelled"; return false; }
@@ -8876,10 +8887,16 @@ int main(int argc, char** argv) {
                                cudaMemcpyHostToDevice);
                 }
                 tr("window", p, T);
+                // whole vs split-halves: timed per window width by `wsplit` unless --spec-split / --no-spec-split fixes it
+                const bool split_win = o.spec_split < 0 ? wsplit.split(T) : o.spec_split > 0;
+                ver.set_split(split_win);
+                const bool measured_win = ver.has_graph(T, split_win);   // a capture window's time is not a sample
                 const Clock::time_point tw0 = Clock::now();
                 // A failure in the window (the graph's first use allocates, and the memory may be gone) ends this
                 // request, not the engine: the next request reads its prompt again and runs.
                 const bool win_ok = guarded([&] { return ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err); }, err);
+                if (win_ok && !drive.d.failed && measured_win)
+                    wsplit.observe(T, split_win, std::chrono::duration<double, std::milli>(Clock::now() - tw0).count());
                 if (!win_ok || drive.d.failed) {
                     const std::string why = drive.d.failed && drive.d.fail ? drive.d.fail : err;
                     std::printf("ERR %s\n", why.c_str());
@@ -9002,6 +9019,8 @@ int main(int argc, char** argv) {
                              (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L));
                 const std::string pr = ver.profile_report();
                 if (!pr.empty()) std::fprintf(stderr, "mntq decode GPU stages (ms/window):%s\n", pr.c_str());
+                if (const std::string wtxt = wsplit.text(); !wtxt.empty())
+                    std::fprintf(stderr, "mntq window split: %s\n", wtxt.c_str());
             }
             if (!cancelled) {
                 // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from
@@ -9571,7 +9590,7 @@ int main(int argc, char** argv) {
         }
         mem_mark("the verifier and the drafter's binding");
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
-        ver.set_split(o.spec_split);
+        ver.set_split(o.spec_split > 0);
         // auto: the copy kernel for every pack.  DMA (the native packs' default until 0.1.13) has the host call
         // cudaMemcpyAsync + cudaLaunchHostFunc inside a verify window while the GPU spins on the flag they raise;
         // issue #31's thread dumps show the host stuck in that cudaMemcpyAsync on a driver lock for good.  The copy
@@ -9710,6 +9729,7 @@ int main(int argc, char** argv) {
             // are read once for every token that uses them.  At --spec the reuse is negligible (measured: T 4->8 =
             // +12%); it is the whole point of the option.  0 keeps the --spec-sized window.
             const int pw = o.prompt_window > 0 ? o.prompt_window : (int) o.spec;
+            ver.set_split(o.spec_split > 0);   // prompt windows: whole unless --spec-split (the decode chooser sets its own)
             std::vector<int32_t> win((size_t) pw), outw((size_t) pw), nxt((size_t) pw);
             while (p < n_prompt - 1) {
                 const int T = (int) std::min<int64_t>(pw, n_prompt - 1 - p);
@@ -9762,6 +9782,8 @@ int main(int argc, char** argv) {
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
         policy.set_sizes(lookup_size_mask(o));      // --lookup-max-t: MTP sizes plus the lookup-only widths
+        // PolyStrata's timing choice of whole vs split-halves verify windows (strata/spec/window_split.hpp).
+        strata::spec::WindowSplitPolicy wsplit;
         std::vector<int32_t> sbuf((size_t) o.spec, 0);
         int64_t sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
         if (o.suffix_draft > 0) {
@@ -9819,10 +9841,17 @@ int main(int argc, char** argv) {
             drive.d.experts = 0;
             drive.d.failed = false;
             apply_pending(false);
+            // whole vs split-halves: timed per window width by `wsplit` unless --spec-split / --no-spec-split fixes it
+            const bool split_win = o.spec_split < 0 ? wsplit.split(T) : o.spec_split > 0;
+            ver.set_split(split_win);
+            const bool measured_win = ver.has_graph(T, split_win);   // a capture window's time is not a sample
+            const Clock::time_point vw0 = Clock::now();
             if (!ver.run(T, window.data(), p, &drive_pool_multi, &drive, outv.data(), err)) {
                 std::fprintf(stderr, "mntq generate: %s\n", err.c_str());
                 return 1;
             }
+            if (!drive.d.failed && measured_win)
+                wsplit.observe(T, split_win, std::chrono::duration<double, std::milli>(Clock::now() - vw0).count());
             if (drive.d.failed) {
                 std::fprintf(stderr, "mntq generate: the expert pool failed at layer %lld expert %lld: %s\n",
                              (long long) drive.d.fail_layer, (long long) drive.d.fail_expert,
@@ -9935,6 +9964,8 @@ int main(int argc, char** argv) {
             for (size_t i = 1; i < window_hist.size(); ++i) std::printf(" T%zu:%lld", i, (long long) window_hist[i]);
             std::printf("  (min draft probability %.2f)\n", o.spec_min_p);
         }
+        if (const std::string wtxt = wsplit.text(); !wtxt.empty())
+            std::printf("%-24s %s\n", "window split", wtxt.c_str());
         if (o.suffix_draft > 0)
             std::printf("%-24s %lld windows, drafts accepted %lld of %lld\n", "suffix drafts", (long long) sfx_windows,
                         (long long) sfx_ok, (long long) sfx_drafts);
@@ -10724,6 +10755,7 @@ int main(int argc, char** argv) {
                 std::vector<int32_t> rin((size_t) pw), rout((size_t) pw), rnxt((size_t) pw);
                 const int64_t base = p;
                 ver.set_head_sampling(false);
+                ver.set_split(o.spec_split > 0);   // prompt windows: whole unless --spec-split
                 for (int64_t i = window_from; i + 1 < (int64_t) t.size();) {
                     if (stop_req.load()) {   // the server's Esc (or a client that went away) while the prompt was read
                         e = "cancelled";
@@ -10975,7 +11007,7 @@ int main(int argc, char** argv) {
                 }
                 for (int i = 0; i < n_rows; ++i) {
                     rows.verifier(i).set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
-                    rows.verifier(i).set_split(o.spec_split);
+                    rows.verifier(i).set_split(o.spec_split > 0);
                 }
                 struct RowReq {
                     int rid = -1;
@@ -11588,11 +11620,18 @@ int main(int argc, char** argv) {
                     drive.d.experts = 0;
                     drive.d.failed = false;
                     apply_pending(false);
+                    // whole vs split-halves: timed per window width by `wsplit` unless --spec-split / --no-spec-split fixes it
+                    const bool split_win = o.spec_split < 0 ? wsplit.split(T) : o.spec_split > 0;
+                    ver.set_split(split_win);
+                    const bool measured_win = ver.has_graph(T, split_win);   // a capture window's time is not a sample
+                    const Clock::time_point vw0 = Clock::now();
                     if (!ver.run(T, window.data(), p, &drive_pool_multi, &drive, outv.data(), e) || drive.d.failed) {
                         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
                         turn_failed(e);
                         return 0;   // the session's state is not trustworthy after a fault: end the process
                     }
+                    if (measured_win)
+                        wsplit.observe(T, split_win, std::chrono::duration<double, std::milli>(Clock::now() - vw0).count());
                     // MNTQ_DEBUG_LOGITS=1: the first rounds' head logits (bisects prefill-state divergence
                     // quantitatively: ids 579/728 are 's / ' me on the captured OpenCode prompt).
                     static const bool dbg_logits = std::getenv("MNTQ_DEBUG_LOGITS") != nullptr;

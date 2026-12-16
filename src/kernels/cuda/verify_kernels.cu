@@ -190,6 +190,83 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
     }
 }
 
+// Split-norm variant (the prefill path's D-2 shape, parametric geometry): the recurrence with value columns
+// split over CB-wide blocks writes the pre-norm output, and `gdn_out_norm_multi_kernel` applies the RMS norm
+// and gate in its own launch - the fused kernel's per-token norm syncs and warp sums leave the step. Per
+// column the arithmetic and its order are the fused kernel's (red[0]+...+red[3], the same warp sums), so the
+// result is bit-identical; what changes is only which launch computes the norm.
+constexpr int CB = 32, NCB = S / CB;
+__global__ void __launch_bounds__(CB * RG) gdn_step_cols_multi_kernel(float* __restrict__ state,
+                                                                      const float* __restrict__ hbuf, int C,
+                                                                      const float* __restrict__ gate,
+                                                                      const float* __restrict__ beta,
+                                                                      float* __restrict__ oc_out, int h_k, int h_v,
+                                                                      int T, const int32_t* __restrict__ n_keep,
+                                                                      int t_out_begin) {
+    __shared__ float sk[S], sq[S], red[RG][CB];
+    const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
+    const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
+    const int qh = head % h_k;
+    const int qk = S * h_k;
+    const int value_dim = S * h_v;
+    const int n = n_keep ? *n_keep : T;
+    float s[RPG];
+    float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+    #pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    for (int t = 0; t < n; ++t) {
+        const float* ht = hbuf + (size_t) t * C;
+        __syncthreads();
+        if (tid < S) { sq[tid] = ht[qh * S + tid]; sk[tid] = ht[qk + qh * S + tid]; }
+        __syncthreads();
+        const float g = __expf(gate[(size_t) t * h_v + head]);
+        float kv = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+        red[rg][c] = kv;
+        __syncthreads();
+        const float kv_col = red[0][c] + red[1][c] + red[2][c] + red[3][c];
+        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
+        float o = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[rg * RPG + r], o);
+        }
+        __syncthreads();
+        red[rg][c] = o;
+        __syncthreads();
+        if (rg == 0 && t >= t_out_begin)
+            oc_out[(size_t) t * value_dim + head * S + col] =
+                (red[0][c] + red[1][c] + red[2][c] + red[3][c]) * rsqrtf((float) S);
+    }
+    if (n_keep != nullptr && n > 0) {
+        #pragma unroll
+        for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+    }
+}
+
+__global__ void __launch_bounds__(S) gdn_out_norm_multi_kernel(const float* __restrict__ z,
+                                                              const float* __restrict__ gamma, float eps,
+                                                              float* __restrict__ y, int h_v, bool silu_gate,
+                                                              int t_begin) {
+    __shared__ float wsum[S / 32];
+    const int64_t t = t_begin + blockIdx.x;
+    const int head = blockIdx.y, col = threadIdx.x;
+    const size_t at = (size_t) t * h_v * S + (size_t) head * S + col;
+    const float oc = y[at];
+    float sp = oc * oc;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sp += __shfl_xor_sync(0xffffffffu, sp, o);
+    if ((col & 31) == 0) wsum[col >> 5] = sp;
+    __syncthreads();
+    const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+    const float zz = z[(size_t) t * h_v * S + head * S + col];
+    const float g = 1.0f / (1.0f + __expf(-zz));
+    y[at] = oc * rsqrtf(ss / (float) S + eps) * gamma[col] * (silu_gate ? zz * g : g);
+}
+
 __global__ void embedding_gather_dev_kernel(const uint8_t* __restrict__ codes, const float* __restrict__ scales,
                                             const float* __restrict__ offsets, const int32_t* __restrict__ tokens,
                                             int64_t n, int code_bits, int code_bias, int group_elems,
@@ -430,6 +507,26 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     gdn_step_norm_multi_kernel<<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(
         state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin, silu_gate);
     check("gdn_step_norm_multi");
+}
+
+void gdn_step_norm_split_multi(float* state, const float* h, int conv_channels, const float* gate,
+                               const float* beta, const float* z, const float* gamma, float eps, float* y,
+                               int h_k, int h_v, int n_tok, const int32_t* n_keep, bool silu_gate, void* stream,
+                               int t_out_begin) {
+    if (!state || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 ||
+        n_tok > kVerifyMaxT) {
+        std::fprintf(stderr, "gdn_step_norm_split_multi: invalid arguments\n");
+        std::exit(1);
+    }
+    cudaStream_t st = (cudaStream_t) stream;
+    gdn_step_cols_multi_kernel<<<(unsigned) (h_v * NCB), dim3(CB, RG), 0, st>>>(
+        state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+    check("gdn_step_cols_multi");
+    const int n_out = n_tok - t_out_begin;
+    if (n_out > 0)
+        gdn_out_norm_multi_kernel<<<dim3((unsigned) n_out, (unsigned) h_v), S, 0, st>>>(
+            z, gamma, eps, y, h_v, silu_gate, t_out_begin);
+    check("gdn_out_norm_multi");
 }
 
 namespace {

@@ -134,8 +134,14 @@ public:
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
     GpuPlanSink* plan_sink() { return &sink_; }
     /// Plan v0.3 P6: split the window into two token groups and pipeline the CPU experts of one with the GPU work
-    /// of the other (default on).  Set before the first `run`.
-    void set_split(bool on) { split_ = on; }
+    /// of the other.  Selects the mode of the NEXT `run` (both modes keep their own captured graph per T, so a
+    /// caller may switch freely between windows - see `spec::WindowSplitPolicy`).  `--spec-split` forces it.
+    void set_split(bool on) { split_ = on; if (next_) next_->set_split(on); }
+    /// Whether the graph for width T in this mode is already captured.  A window that captures one pays the
+    /// capture time, so a timing policy should not take its sample from that window.
+    bool has_graph(int T, bool split) const {
+        return T >= 0 && T <= strata::kernels::cpu::MAXT && exec_[split ? 1 : 0][T] != nullptr;
+    }
     /// Plan v0.3 P6: how the PCIe share of the misses reaches the GPU: 0 = DMA into staging (the copy engine works
     /// beside the CPU; best when the CPU is compute-bound, the i-quants), 1 = the grouped kernel reads the mapped
     /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
@@ -150,7 +156,7 @@ public:
     std::string profile_report();
 
 private:
-    bool capture(int T, std::string& err);
+    bool capture(int T, int mode, std::string& err);
     strata::kernels::SamplerParams sampling_ = [] {
         strata::kernels::SamplerParams s;
         s.greedy = true;
@@ -198,7 +204,8 @@ private:
     int32_t last_tokens_[strata::kernels::cpu::MAXT + 1] = {};
     int64_t n_vocab_ = 0;
     cudaStream_t cs_ = nullptr;
-    cudaGraphExec_t exec_[strata::kernels::cpu::MAXT + 1] = {};
+    /// [mode: 0 = whole, 1 = split halves][T]; both captured on first use of each mode for that T.
+    cudaGraphExec_t exec_[2][strata::kernels::cpu::MAXT + 1] = {};
     cudaGraphExec_t commit_exec_ = nullptr;
 
     // mapped staging (host pointer, device alias)
@@ -226,8 +233,9 @@ private:
     uint32_t cur_layer_ = 0;
     static void publish_plan(void* ctx);
     void set_plan_slot(int grp);
-    bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
-    int groups_[strata::kernels::cpu::MAXT + 1] = {};
+    bool split_ = false;   ///< the mode the NEXT run uses (set_split); each mode has its own graph per T
+    int last_split_ = 0;   ///< the mode of the last run (commit and the plan slots follow it)
+    int groups_[2][strata::kernels::cpu::MAXT + 1] = {};   ///< T -> 1 or 2 token groups, per mode
     float* h_ymiss_ = nullptr;   float* m_ymiss_ = nullptr;     // T * k * n_embd
 
     // device
