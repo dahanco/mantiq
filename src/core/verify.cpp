@@ -518,6 +518,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     auto Rt = [&](int t) { return R_ + (size_t) t * HCS * N; };
     const int G = (split_ && T >= 2) ? 2 : 1;
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+    // Fused 256/8 route+plan (upstream Strata route_and_plan_256x8): only inside the device-plan path below, so the
+    // default (host plan) is untouched; MNTQ_FUSED_ROUTE_PLAN=0 restores the separate topk + resident_plan launches.
+    static const bool fused_route_plan = [] { const char* v = std::getenv("MNTQ_FUSED_ROUTE_PLAN"); return v == nullptr || std::atoi(v) != 0; }();
     auto stamp = [&](int64_t l, int i, int grp) { if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs); };
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
     groups_[T] = G;
@@ -939,12 +942,28 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // the window's rows routed in 2 launches (one router GEMV reading the weight once, one
         // top-10) instead of 2 per token; every row's arithmetic is the single-token call's (STRATA_DEC_BATCH=0: old)
         const WeightRef* w_router = v.get("ffn_gate_inp.weight");
+        // Fused route+plan: only for 256/8 groups on the device-plan path (device_plan_ on, residencies known).
+        // n>1 only: the n==1 per-token route (moe_route) uses the row-split project_bf16 GEMV, whose summation
+        // order differs from mmvf's in the last ulp - joining the batched branch at n==1 would change logits.
+        const bool fused_here = fused_route_plan && device_plan_ && NE == 256 && K == 8 && n > 1 && n <= 8 &&
+                                hits_.d_res != nullptr && hits_.cache_base != nullptr;
+        bool plan_fused = false;
         if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() &&
             native_router_topk_supported((int) NE, (int) K)) {
             try {
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
-                native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
+                if (fused_here) {
+                    route_and_plan_256x8(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
+                                         hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
+                                         (long long) hits_.blob,
+                                         plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
+                                         (long long) max_t_ * K, skip_ + grp,
+                                         (uint32_t) ((l - lb_) * G + grp + 1), cs);
+                    plan_fused = true;
+                } else {
+                    native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
+                }
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else
         for (int t = tb; t < te; ++t) {
@@ -958,7 +977,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             cudaMemcpyAsync(g_ladder + 7 * (size_t) N, w_ + (size_t) tb * K, (size_t) K * sizeof(float),
                             cudaMemcpyDeviceToDevice, cs);
         }
-        if (device_plan_)   // E-6: every routed expert resident: this group's plan without the host
+        if (device_plan_ && !plan_fused)   // E-6: every routed expert resident: this group's plan without the host
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,

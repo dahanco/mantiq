@@ -54,6 +54,14 @@ void gpu_stamp(unsigned long long* buf, int i, void* stream);
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream);
+/// Fused 256/8 router top-k + all-resident plan in one launch (upstream Strata `route_and_plan_256x8`, adapted
+/// to the skip/ring contract above): ids/weights are exactly `native_router_topk<256,8>`'s (same warp top-k,
+/// same renormalisation); when every picked expert is resident the plan layout is written into `plan` and
+/// *skip = ring, else *skip = 0 and the plan counts are zeroed (the host plan is used instead). n_tok in 1..8.
+void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
+                          const int32_t* res_layer, const uint8_t* cache_base,
+                          const unsigned long long* slot_off, long long blob, int32_t* plan,
+                          long long capx, uint32_t* skip, uint32_t ring, void* stream);
 /// wait_flag_ge that also returns when *skip == value (device memory).
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream);
 /// copy_i32_from_mapped unless *skip == value.

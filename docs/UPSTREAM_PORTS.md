@@ -86,6 +86,66 @@ Promoted binary: `C:\tmp3\project-mantiq\build-cuda\Release\mntq.exe`, SHA-256
 
 Raw logs: `C:\tmp3\_mntq_bench\lookup_ab_code3.log`, `lookup_ab_control2.log`; harness `C:\tmp3\lookup_ab.ps1`.
 
+## Fused 256/8 route + resident plan — `MNTQ_FUSED_ROUTE_PLAN` (inside `STRATA_VERIFY_DEVICE_PLAN`)
+
+Ported upstream Strata's `route_and_plan_256x8` (the qwen4-opt commit stack, since merged upstream): Qwen4/Qwen3.6's
+256-expert top-8 routing and the all-resident expert plan in one kernel launch instead of `native_router_topk` +
+the one-thread `resident_plan`. `topk_256x8_warp` is `route_topk<256,8>`'s arithmetic verbatim (same warp argmax
+order/tie-break, same `expf(sel-top0)` warp-sum renormalisation), and the plan layout/order is `resident_plan`'s;
+adapted to Mantiq's skip/ring contract (success: plan written, `*skip = ring`; any non-resident pick: `*skip = 0`,
+counts zeroed, the host plan is used exactly as before).
+
+Gating, deliberately narrow so the shipping default cannot change speed or output:
+
+* Only inside the existing device-plan path (`STRATA_VERIFY_DEVICE_PLAN=1`, still **off by default** — upstream
+  measured it neutral and kept it opt-in). With it off, every launch is the pre-port one.
+* Only `NE=256, K=8, 2<=n<=8` windows. `n==1` stays on `moe_route`, because its router GEMV is the row-split
+  `project_bf16`, whose summation order differs from `bf16_gemv_fp32_mmvf_multi`'s in the last ulp (measured:
+  joining the batched branch at `n==1` diverged greedy output at token 36; at `n>1` both arms already use mmvf).
+  The t1 kernel is ported but not wired into the verifier for that reason.
+* `MNTQ_FUSED_ROUTE_PLAN=0` restores the separate topk + `resident_plan` launches inside the device-plan path.
+
+### Measured A/B (RTX 3070, greedy, `--spec 2`, 1999-token prompt, 128 decode)
+
+Deterministic arms (`--adapt-every 0 --pcie-frac 0 --expert-cache 4500`, `STRATA_IQ_MT_MIN=1`; identical hashes
+within each arm across reps):
+
+| Model | unfused decode | fused decode | tokens identical |
+|---|---:|---:|---|
+| Qwen4 UD-IQ1_S (`pack-orig`) | 65.39 tok/s (2 reps) | **66.54 tok/s** (2 reps) | **128/128** |
+| Qwen-35B SignOfFour Q4_K_M (`pack-signfour`) | 58.36 tok/s (2 reps) | 58.55 tok/s (2 reps) | **128/128** |
+
+Shipping-config arms (adaptive tier on, `pack-orig`, 3 reps each): default (host plan) 75.48 tok/s decode /
+1065 tok/s prefill; device-plan unfused 74.63 / 1120; device-plan fused **75.22 / 1085** — i.e. fused ≥ unfused
+(+0.8% decode) and indistinguishable from the current default, which is why the default stays host-plan.
+Prefill is the chunked path and does not touch this code; its spread across identical arms (±5%) is the noise
+floor of these runs. **No arm measured slower than the pre-port binary** (`mntq-baseline`, 75.03 tok/s decode).
+
+## Greedy rounds no longer draft — CLI and artifact-serve loops
+
+Found while measuring speculative windows: in greedy mode every verify window is `T=1` (a batched window can flip
+near-ties against the token path), yet the CLI loop and the artifact-serve loop still ran the MTP drafter after
+every round and threw the drafts away — `drafts accepted 0 of 0` at 1.66 ms/round (`--mtp-max-t 2`) or
+4.89 ms/round (`--mtp-max-t 4`) on Qwopus. The repl loop already skipped the draft when greedy; the other two
+loops now do the same (`sp.greedy` / `req_sp.greedy` short-circuits `draft_after_commit`). Non-greedy rounds are
+untouched (drafts, `dprob` and the policy's round timing all behave as before), and a greedy round never reads
+`drafts[]` afterwards (suffix lookup is also off in greedy), so the output is unchanged.
+
+### Measured A/B (RTX 3070, Qwopus3.6 Coder MTP, CLI one-shot, greedy, 256 decode)
+
+| Prompt | Arm | before | after |
+|---|---|---:|---:|
+| 2K | `--mtp-max-t 2` | 57.83 tok/s | **63.19 tok/s** (+9.3%) |
+| 2K | `--mtp-max-t 4` | 48.41 tok/s | **62.92 tok/s** (+30%) |
+| 4K | `--mtp-max-t 2` | 53.58 tok/s | **58.49 tok/s** (+9.2%) |
+| 4K | `--mtp-max-t 4` | 45.75 tok/s | **58.64 tok/s** (+28%) |
+
+Output token-for-token identical before/after in every arm (256/256); prefill unchanged (512–533 tok/s both
+sides). Serve caveat: Qwopus `--serve` takes the repl loop, which already had the guard — the artifact-serve
+loop (`!native_serve`, Strata-format packs) has the same fix by inspection but no such pack is on this machine
+to A/B it. Non-greedy sanity (`--temperature 0.7`): 170 rounds, drafts accepted 87/172 MTP + 18/20 suffix —
+drafting still runs exactly as before.
+
 ## Interleaved multi-column MMVQ — `MNTQ_MMVQ_IL`, `MNTQ_MMVQ_IL_ROWS`
 
 Ported from Xolotl's interleaved MMVQ design (`STRATA_MMVQ_IL`). The verify window's Q8_1 activations are copied once

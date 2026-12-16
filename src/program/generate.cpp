@@ -8959,7 +8959,9 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 ++rounds;
                 const Clock::time_point tw2 = Clock::now();
-                const bool drafted = eos || produced_n >= max_new ||
+                // Greedy: every window is T=1 (above), so the drafts would be computed and thrown away every
+                // round (measured 1.66 ms/token at --mtp-max-t 2 on Qwopus) - skip the draft, as the repl loop does.
+                const bool drafted = eos || produced_n >= max_new || req_sp.greedy ||
                                      draft_after_commit(T, outv.data(), p, a, drafts.data(), dprob.data(),
                                                         (float) req_spec_min_p, err);
                 {
@@ -9905,7 +9907,9 @@ int main(int argc, char** argv) {
                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 break;
             }
-            const bool drafted = !use_mtp || (int64_t) produced.size() >= o.max_new ||
+            // Greedy: T=1 every round (above), so a draft here would be computed and thrown away (measured
+            // 1.66 ms/token at --mtp-max-t 2, 4.89 at 4, on Qwopus) - skip it, as the repl loop does.
+            const bool drafted = !use_mtp || sp.greedy || (int64_t) produced.size() >= o.max_new ||
                                  draft_after_commit(T, outv.data(), p, a, drafts.data(), dprob.data(), err);
             if (adapt_thr.joinable()) adapt_thr.join();
             if (!adapt_ok) return 1;
