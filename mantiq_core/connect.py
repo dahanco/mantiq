@@ -57,14 +57,18 @@ class ConnectTarget:
 
     @property
     def input_limit(self) -> int:
-        """OpenCode's limit.input: the window minus the output room, so compaction fires in time."""
-        return max(1024, self.context - self.output_cap)
+        """OpenCode's limit.input: compaction fires near the full window (a fixed 4,096 output reserve),
+        independent of output_cap - with a full-context output cap the old `context - output_cap` would
+        shrink this to almost nothing and compact far too early."""
+        return max(4096, self.context - 4096)
 
     @property
     def output_cap(self) -> int:
-        """The longest reply a config lets the app ask for (Strata's tested formula: 4,096 up to a 32K
-        window, then an eighth of the window)."""
-        return max(OUTPUT_CAP, self.context // 8)
+        """The longest reply a config lets the app ask for: the full remaining context (less a 2,048
+        reserve), so a large write/edit is not cut at an artificial eighth-of-the-window cap.  The
+        server fits prompt + max_tokens into the context at runtime (its overflow clamp), so a generous
+        cap here never 400s - the reply simply gets the room the prompt leaves."""
+        return max(OUTPUT_CAP, self.context - 2048)
 
 
 @dataclass(frozen=True)

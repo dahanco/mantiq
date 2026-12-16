@@ -115,7 +115,14 @@ class ResolveTargetTest(unittest.TestCase):
     def test_defaults(self):
         t = resolve_target(None, [])
         self.assertEqual((t.base_url, t.model, t.context), ("http://127.0.0.1:7711/v1", "qwen35moe", 32768))
-        self.assertEqual(t.input_limit, 32768 - t.output_cap)
+        self.assertEqual(t.input_limit, 32768 - 4096)
+        self.assertEqual(t.output_cap, 32768 - 2048)
+
+    def test_output_cap_uses_full_remaining_context(self):
+        t = resolve_target("http://127.0.0.1:7711", [])
+        big = ConnectTarget(base_url=t.base_url, model=t.model, context=49152)
+        self.assertEqual(big.output_cap, 49152 - 2048)
+        self.assertEqual(big.input_limit, 49152 - 4096)
 
 
 class WriteConfigTest(unittest.TestCase):
@@ -132,7 +139,8 @@ class WriteConfigTest(unittest.TestCase):
             self.assertEqual(provider["options"]["apiKey"], "mantiq-local")
             limit = provider["models"]["qwen35moe"]["limit"]
             self.assertEqual(limit["context"], 32768)
-            self.assertEqual(limit["input"], 32768 - limit["output"])
+            self.assertEqual(limit["input"], 32768 - 4096)
+            self.assertEqual(limit["output"], 32768 - 2048)
             self.assertEqual(data["model"], "mantiq/qwen35moe")
 
     def test_merge_preserves_other_providers_and_backs_up(self):
