@@ -14,7 +14,7 @@ foreach ($f in @('mntq.py','setup.py','chat.py','START-MNTQ.bat','VERSION','CMak
                  'LICENSE','LICENSE.deepseek-v41','LICENSE.minimax-m31','LICENSE.qwen-community-1.0','README.md')) {
     Copy-Item (Join-Path $src $f) $dst
 }
-foreach ($d in @('serve','tools','src','include','cmake','assets')) {
+foreach ($d in @('mantiq_core','serve','tools','src','include','cmake','assets')) {
     robocopy (Join-Path $src $d) (Join-Path $dst $d) /E /XD __pycache__ /NFL /NDL /NJH /NJS /NP | Out-Null
 }
 robocopy (Join-Path $src 'third_party\ggml')      (Join-Path $dst 'third_party\ggml')      /E /NFL /NDL /NJH /NJS /NP | Out-Null
