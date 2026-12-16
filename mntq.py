@@ -806,6 +806,17 @@ def add_model_flow(a) -> Path | None:
             else:
                 warn(f"{cfg_path.name}: the q4_lite engine is not built, so it keeps the canonical engine - "
                      "run build-q4lite.bat to merge the two engines (it also serves Qwen4)")
+        # a ggml-lane's config whose exe names a build folder this tree does not carry (the CUDA default
+        # build/mntq.exe, written when a backend switch did not reach the setup's own globals): point it at
+        # this backend's engine, which the tree does carry, so re-adding the model repairs the config
+        cfg_now = read_json(cfg_path)
+        if is_ggml_engine(cfg_now.get("backend")) and not Path(cfg_now.get("exe") or "").is_file():
+            _fixed = get_build_paths(cfg_now["backend"]).exe
+            if _fixed.is_file():
+                cfg_now["exe"] = str(_fixed)
+                cfg_now["lib_dirs"] = [str(_fixed.parent)]
+                atomic_write_json(cfg_path, cfg_now)
+                ok(f"{cfg_path.name}: engine corrected to this tree's {_fixed.name} ({_fixed.parent})")
         ok(f"{cfg_path.name} is already in the list: nothing was added")
         return cfg_path
     files = gguf_shards(src)

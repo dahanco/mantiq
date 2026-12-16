@@ -87,12 +87,15 @@ def get_build_paths(backend: str) -> BuildPaths:
 def _sync_build_globals(paths: BuildPaths) -> None:
     """Publish `paths` as the legacy BUILD/EXE/STAMP/DS4_EXE/MM3_EXE globals in every loaded mantiq_core
     module (and in the root mntq module, when it is the importer): the split package has one namespace per
-    module, so a backend switch must reach them all the way the monolith's globals reached every function."""
+    module, so a backend switch must reach them all the way the monolith's globals reached every function.
+    Run as a script the root module is __main__, not mntq: it is synced too when its file is mntq.py, or
+    the setup code defined there keeps the default (CUDA) build paths on a CPU install."""
     values = {"BUILD": paths.build_dir, "EXE": paths.exe, "STAMP": paths.stamp,
               "DS4_EXE": paths.ds4_exe, "MM3_EXE": paths.mm3_exe}
     for mod in list(sys.modules.values()):
         name = getattr(mod, "__name__", "")
-        if mod is None or not (name == "mntq" or name.startswith("mantiq_core")):
+        is_main_mntq = name == "__main__" and Path(str(getattr(mod, "__file__", ""))).name == "mntq.py"
+        if mod is None or not (name == "mntq" or name.startswith("mantiq_core") or is_main_mntq):
             continue
         for key, value in values.items():
             setattr(mod, key, value)
