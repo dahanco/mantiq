@@ -11,9 +11,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from serve.frontend import OutputParser, anthropic_to_messages, openai_to_messages
 from serve.responses import normalize_request
-from serve.server import (ContextOverflow, HARNESS_STEP_DEFAULT, HARNESS_THINK_MAX, LlamaServerEngine, Service,
-                          force_tool_choice_setting, harness_request, harness_step_think, harness_think_cap,
-                          loop_guard_api_setting, sampling_defaults_from_config, think_budget_plan, tool_continuation)
+from serve.server import (
+    HARNESS_STEP_DEFAULT,
+    HARNESS_THINK_MAX,
+    ContextOverflow,
+    LlamaServerEngine,
+    Service,
+    force_tool_choice_setting,
+    harness_request,
+    harness_step_think,
+    harness_think_cap,
+    loop_guard_api_setting,
+    sampling_defaults_from_config,
+    think_budget_plan,
+    tool_continuation,
+)
 
 TOOLS = [{"type": "function", "function": {"name": "read", "description": "Read a file",
                                            "parameters": {"type": "object",
@@ -421,6 +433,7 @@ class HarnessThinkCapTest(unittest.TestCase):
 
     def test_prepare_moves_client_budget_and_builds_act_note(self):
         import types
+
         from serve.server import HARNESS_ACT_NOTE
         svc = object.__new__(Service)
         svc.loop_guard = False

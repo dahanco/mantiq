@@ -1,0 +1,81 @@
+# Tool configuration for the Mantiq installer packages (mntq.py + mantiq_core).
+# The application itself is launched from the repository root (START-MNTQ.bat / mntq.sh);
+# this file only configures ruff, mypy and pytest - there is no packaging metadata.
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+# Vendored code (llama.cpp's gguf-py, the wheels' sources) is not ours to lint.
+extend-exclude = [
+    ".venv",
+    "third_party",
+    "build",
+    "build-*",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = [
+    # Line length is a guideline for new code in this tree: the preserved legacy
+    # sources carry long lines (help texts, URLs, kernel comments) that narrowing
+    # would churn without changing behaviour.
+    "E501",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# The re-export architecture is intentional: mntq.py re-exports the mantiq_core
+# surface for serve/, tools/ and tests/, and the core modules layer their
+# namespaces with star imports governed by each module's __all__ table.
+"mntq.py" = ["F401", "F403", "F405"]
+"mantiq_core/*.py" = ["F401", "F403", "F405"]
+# Layer order in the package init is load-bearing documentation (constants at
+# the bottom of the graph): do not let isort alphabetise it.
+"mantiq_core/__init__.py" = ["I001"]
+"tests/test_mntq_refactored.py" = ["F401"]
+# Legacy preserved trees (serve/, tools/): percent-formatting, old-style
+# annotations, unsorted legacy import blocks and compatibility re-exports.
+# These rules stay enabled for mntq.py, mantiq_core/ and tests/; tightening
+# them here is a separate, behaviour-verified pass, not a lint-by-numbers one.
+"serve/**" = ["UP031", "UP006", "UP007", "UP035", "UP037", "UP045", "UP015", "UP024",
+              "I001", "E401", "E402", "E701", "E702", "E731", "E741",
+              "B007", "B023", "B904", "B905", "F401", "F811", "F841"]
+"tools/**" = ["UP031", "UP006", "UP007", "UP035", "UP037", "UP045", "UP015", "UP024",
+              "I001", "E401", "E402", "E701", "E702", "E731", "E741",
+              "B007", "B023", "B904", "B905", "F401", "F811", "F841"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+warn_redundant_casts = true
+warn_unused_ignores = false
+warn_no_return = true
+# The bulk of the tree is the preserved, dynamically-typed installer code
+# (config dicts whose values are Any/object, sys.path imports from tools/,
+# ctypes boundaries): check the typed definitions everywhere, but do not
+# demand annotations on the legacy untyped bodies, and do not re-litigate the
+# legacy dict-indexing corrections below.  Structural codes (name-defined,
+# misc generic inference, ...) stay enabled everywhere, and the root module
+# override re-enables even these codes for mntq.py's own new code.
+check_untyped_defs = false
+disallow_untyped_defs = false
+disable_error_code = ["arg-type", "index", "union-attr", "operator", "assignment",
+                      "attr-defined", "return-value", "var-annotated",
+                      "comparison-overlap", "no-any-return"]
+
+[[tool.mypy.overrides]]
+# The root module's own (new) code is held to the full bar.
+module = ["mntq"]
+strict_equality = true
+warn_return_any = true
+disable_error_code = []
+
+[[tool.mypy.overrides]]
+# Dynamic installer boundaries imported at runtime from tools/ and setup.py.
+module = ["setup", "mntq_import", "mntq_names", "mntq_quants",
+          "calibrate_glm", "calibrate_ds4_tp", "calibrate_draft",
+          "calibrate_ds4", "calibrate_mm3_prefill", "gguf_reader",
+          "serve.*", "tools.*"]
+ignore_errors = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

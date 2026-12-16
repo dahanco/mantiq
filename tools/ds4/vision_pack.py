@@ -272,7 +272,7 @@ def pack_mmproj(d: pathlib.Path, src: pathlib.Path, repo: str = "", revision: st
         want = np.concatenate([bf16(n)[0] for n in (names[name] if name in names else [MMPROJ_MARKS[name]])])
         if not np.array_equal(back[o:o + nb].view(np.uint16), want):
             raise SystemExit(f"vision.bin: {name} differs from the mmproj after the copy")
-    del back, raw
+    del back   # (raw's memmap of src needs no release: only part's locks its replace below)
     part.replace(d / "vision.bin")
     info = {"from": {"repo": repo, "revision": revision, "files": [src.name]}, "config": geo, "tensors": entries}
     (d / "vision.json").write_text(json.dumps(info))

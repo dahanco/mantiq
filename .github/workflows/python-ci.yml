@@ -1,0 +1,39 @@
+# Every push and pull request: lint, type-check and unit tests for the Python
+# installer (mntq.py + mantiq_core). No GPU, no model downloads - the suite is
+# pure-Python (serve/ frontend & session logic, mntq re-exports and menus).
+name: python-ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.12"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install tools and the installer's runtime packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install ruff mypy pytest
+          pip install "numpy" "jinja2" "regex" "pyyaml" "tqdm" "requests" "pillow" "psutil" "jsonschema>=4.18,<5"
+      - name: Ruff
+        run: ruff check .
+      - name: Mypy
+        run: mypy mntq.py mantiq_core
+      - name: Tests
+        run: python -m unittest discover -s tests -v

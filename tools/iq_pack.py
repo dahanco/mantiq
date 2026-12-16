@@ -658,7 +658,7 @@ def main() -> int:
     if len(model.paths) > 1:
         print("model shards: " + ", ".join(p.name for p in model.paths))
     if a.base:
-        if any(w[3] != src for w in model.where.values() if not w[1].name in NOT_IN_PACK):
+        if any(w[3] != src for w in model.where.values() if w[1].name not in NOT_IN_PACK):
             print("--base needs a model whose tensors are all in shard 1")
             return 1
         rc = index_from_base(a, src, base, out, g, {t.name: t for t in g.tensors}, mm)

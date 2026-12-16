@@ -10,9 +10,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from serve import sessioncache                # noqa: E402
-from serve.responses import normalize_request  # noqa: E402
+from serve import sessioncache  # noqa: E402
 from serve.response_jobs import BackgroundJobs  # noqa: E402
+from serve.responses import normalize_request  # noqa: E402
 
 
 class IdentityTest(unittest.TestCase):

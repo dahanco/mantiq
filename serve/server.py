@@ -4669,6 +4669,8 @@ class Service:
         # reasoning, the first token that ends one is followed by the end of the thinking - this call stops there and
         # the next goes on with it (the engine's own close, its think_budget, comes later, for reasoning with none)
         soft, think_end = (sampling or {}).get("_think_soft"), (sampling or {}).get("_think_end")
+        _p = (sampling or {}).get("_priority")   # the handlers' service_tier stamp (FairLock's pick), as the caller reads it
+        req_priority = _p if isinstance(_p, int) and not isinstance(_p, bool) else 0
         if not isinstance(think_end, int):
             think_end = self.think_end_id        # (no budget this request: the model's own end-of-thinking token)
         # the dashboard's "Skip thinking" (StreamJob.escape, a threading.Event): one-shot, cleared when it fires

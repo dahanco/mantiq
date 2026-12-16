@@ -14,12 +14,26 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from serve.frontend import Event, ToolCall, anthropic_to_messages, openai_to_messages
 from serve import sessioncache
-from serve.server import (Service, anti_loop_plan, anthropic_collect, anthropic_events, check_request_sampling,
-                          clamp_engine_threads, fold_pp_reuse, harness_anti_loop_setting, max_cache_ram_mb_setting,
-                          max_probe_loops_setting, openai_chunks, openai_collect, ram_reserve_mb_setting,
-                          request_timings, think_budget_plan, tool_continuation)
+from serve.frontend import Event, ToolCall, anthropic_to_messages, openai_to_messages
+from serve.server import (
+    Service,
+    anthropic_collect,
+    anthropic_events,
+    anti_loop_plan,
+    check_request_sampling,
+    clamp_engine_threads,
+    fold_pp_reuse,
+    harness_anti_loop_setting,
+    max_cache_ram_mb_setting,
+    max_probe_loops_setting,
+    openai_chunks,
+    openai_collect,
+    ram_reserve_mb_setting,
+    request_timings,
+    think_budget_plan,
+    tool_continuation,
+)
 
 TOOLS_REQ = [{"type": "function", "function": {"name": "bash", "description": "Run a shell command",
                                                "parameters": {"type": "object",

@@ -5,7 +5,6 @@ engine's source hash, the shards check and the console messages.  Importing it r
 START-MNTQ.bat start mntq.py."""
 from __future__ import annotations
 
-import argparse
 import ctypes
 import hashlib
 import http.client
@@ -517,7 +516,7 @@ def download(url, dst: Path, what=None, headers=None):
         ok(f"{what or dst.name} already downloaded")
         return
     have = part.stat().st_size if part.exists() else 0
-    for attempt in range(30):
+    for _attempt in range(30):
         if total and have >= total:                    # killed between the last byte and the rename: no 416 loop
             break
         try:

@@ -1,4 +1,6 @@
-import os, zipfile, hashlib
+import hashlib
+import os
+import zipfile
 
 for name in ("Mantiq-Portable-CPU", "Mantiq-Portable-CUDA"):
     root = rf"C:\tmp3\dist\{name}"

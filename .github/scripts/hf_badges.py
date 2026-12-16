@@ -1,7 +1,9 @@
 # The README's download badges: each model's all-time Hugging Face downloads written as a small SVG into OUT_DIR, so the
 # README shows files from this repository's `badges` branch and never waits on an outside badge service (GitHub's image
 # proxy gives up after a few seconds, and a slow one showed as a bare link).  Run daily by .github/workflows/badges.yml.
-import json, sys, urllib.request
+import json
+import sys
+import urllib.request
 from pathlib import Path
 
 OUT = Path(sys.argv[1] if len(sys.argv) > 1 else "badges")
