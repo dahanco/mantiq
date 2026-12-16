@@ -20,7 +20,7 @@ scripts if the checkout moves.
 6. Re-run `decode_mntq.ps1 -Exe ...\build-cuda\Release\mntq.exe` and the 5-turn prompt-cache harness against the
    shipping binary. Confirm the output hash `02039B7067E348731EC4A6B9A29B10D0CC3EBC725693DC80A93DE29AA1D9BB49`,
    chunk 4096, arena 1936 MiB, and that each turn after the first reuses the cached prefix.
-7. Fill the hashes in `release\_release_notes_220.md`, tag `v2.2.0`, push, and create the GitHub release with both
+7. Fill the hashes in `release\_release_notes_221.md`, tag `v2.2.1`, push, and create the GitHub release with both
    zips and both sidecars.
 
 ## Notes
