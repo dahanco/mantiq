@@ -13,7 +13,7 @@ if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
 New-Item -ItemType Directory -Path $dst | Out-Null
 
 # ---- the program's own files (the engine's source is kept: the start checks its hash, nothing is built)
-foreach ($f in @('mntq.py','setup.py','chat.py','START-MNTQ.bat','VERSION','CMakeLists.txt',
+foreach ($f in @('mntq.py','setup.py','START-MNTQ.bat','VERSION','CMakeLists.txt',
                  'LICENSE','LICENSE.deepseek-v41','LICENSE.minimax-m31','LICENSE.qwen-community-1.0','README.md')) {
     Copy-Item (Join-Path $src $f) $dst
 }
