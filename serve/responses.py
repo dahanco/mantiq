@@ -6,6 +6,7 @@ import json
 import time
 import uuid
 
+from serve.frontend import cut_arguments, declared_parameters
 from serve.response_store import ResponseStore  # compatibility import for existing callers
 from serve.response_schema import ResponseValidation, OutputValidationError, with_system_note
 
@@ -248,7 +249,15 @@ def normalize_request(req):
                 raise ValueError(f"duplicate function call_id: {call_id}")
             name = _string(item.get("name"), "function_call.name")
             args = _string(item.get("arguments"), "function_call.arguments", empty=True)
-            _arguments(args or "{}")
+            try:
+                _arguments(args or "{}")
+            except ValueError:
+                # a call max_tokens cut short, replayed in history: show the members it still holds
+                declared = declared_parameters(req.get("tools"), name)
+                cut = cut_arguments(args) if declared is None or "arguments" not in declared else None
+                if cut is None:
+                    raise
+                args = json.dumps(cut, ensure_ascii=False)
             turn = assistant_turn()
             turn.setdefault("tool_calls", []).append({"id": call_id, "type": "function",
                                                        "function": {"name": name, "arguments": args}})

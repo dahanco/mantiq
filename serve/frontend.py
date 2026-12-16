@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import copy
+import math
 import os
 import re
 import threading
@@ -526,7 +527,8 @@ def openai_to_messages(req: dict, deepseek: bool = False, string_tool_args: bool
                         arguments = json.loads(arguments)
                     except ValueError:
                         break
-                function["arguments"] = arguments if isinstance(arguments, dict) else {"arguments": original}
+                function["arguments"] = arguments if isinstance(arguments, dict) else tool_arguments(
+                    original, declared_parameters(req.get("tools"), function.get("name")))
         # Unlike the legacy adapter, preserve tool IDs, namespaces, content_blocks,
         # mid-system roles, latest_reminder and task fields for the reference encoder.
         declared = copy.deepcopy(req.get("tools") or [])
@@ -578,7 +580,7 @@ def openai_to_messages(req: dict, deepseek: bool = False, string_tool_args: bool
                 fn = c.get("function", c)
                 args = fn.get("arguments")
                 if isinstance(args, str) and not string_tool_args:   # the template iterates the mapping (GLM's)
-                    args = json.loads(args) if args.strip() else {}
+                    args = tool_arguments(args, declared_parameters(req.get("tools"), fn.get("name")))
                 elif string_tool_args and isinstance(args, str) and not args.strip():
                     args = "{}"                         # an empty string would leave the template's JSON form invalid
                 call = {"function": {"name": fn.get("name"), "arguments": args if args is not None else {}}}
@@ -651,6 +653,8 @@ def anthropic_to_messages(req: dict, deepseek: bool = False, string_tool_args: b
                 reasoning.append(block.get("thinking", ""))
             elif kind == "tool_use":
                 args = block.get("input")
+                if isinstance(args, str) and not string_tool_args:   # a cut call replayed as text: show its members
+                    args = tool_arguments(args, declared_parameters(req.get("tools"), block.get("name")))
                 if string_tool_args:
                     args = json.dumps(args if args is not None else {}, ensure_ascii=False)   # llama.cpp's form
                 call = {"id": block.get("id", ""), "type": "function",
@@ -747,19 +751,351 @@ def _bool_text(value: str):
     return (lv == "true") if lv in ("true", "false") else None
 
 
+# ------------------------------------------------------------------------------------------------ lenient JSON recovery
+# Ported from Strata's terminal/serve/frontend.py (MIT): a model that writes a tool call it then loses to a token
+# cap, a trailing comma, single quotes or Python spellings must not lose the call (or leak its markup as text).
+_JSON_FENCE = re.compile(r"```[ \t]*(?:json)?[ \t]*\r?\n\s*", re.I)
+LENIENT_MAX = 1 << 20           # the longest value lenient_json will try (it is a python loop)
+
+
+class _Lenient:
+    """A JSON reader for the slips a model makes inside an array or object argument (#4427): a trailing or doubled comma,
+    single quotes and Python's True/False/None, a bare string between two members of an object (`"status": "pending",
+    "in_progress", "pending": false`), brackets left open at the end, extra closers at the end.  It is only asked about
+    text json.loads has refused.  It never guesses at a value: a string cut short, an unknown word, a missing colon
+    after a key, anything else raises ValueError."""
+
+    _WORDS = {"true": True, "false": False, "null": None, "True": True, "False": False, "None": None}
+    _ESC = {'"': '"', "'": "'", "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+    _TOKEN = re.compile(r"[^\s,\]}:]+")
+
+    def __init__(self, text: str):
+        self.s, self.i = text, 0
+        self.cut_ok = False        # cut_arguments: a string the text ends inside is returned as far as it goes (and `cut` says so)
+        self.cut = False
+
+    def peek(self) -> str:
+        s, n = self.s, len(self.s)
+        while self.i < n and s[self.i] in " \t\r\n":
+            self.i += 1
+        return s[self.i:self.i + 1]
+
+    def string(self) -> str:
+        s, q = self.s, self.s[self.i]
+        self.i += 1
+        out = []
+        while self.i < len(s):
+            c = s[self.i]
+            if c == q:
+                self.i += 1
+                return "".join(out)
+            if c == "\\":
+                self.i += 1
+                e = s[self.i:self.i + 1]
+                if self.cut_ok and (not e or (e == "u" and len(s) - self.i - 1 < 4 and re.fullmatch(r"[0-9a-fA-F]*", s[self.i + 1:]))):
+                    self.i = len(s)                 # cut inside an escape: the half escape is not text
+                    self.cut = True
+                    return "".join(out)
+                if e == "u" and re.fullmatch(r"[0-9a-fA-F]{4}", s[self.i + 1:self.i + 5]):
+                    out.append(chr(int(s[self.i + 1:self.i + 5], 16)))
+                    self.i += 5
+                    continue
+                if e not in self._ESC:
+                    raise ValueError("bad escape")
+                out.append(self._ESC[e])
+            else:
+                out.append(c)
+            self.i += 1
+        if self.cut_ok:
+            self.cut = True
+            return "".join(out)
+        raise ValueError("string not closed")
+
+    def value(self, depth: int = 0):
+        if depth > 64:
+            raise ValueError("too deep")
+        c = self.peek()
+        if c == "{":
+            return self.obj(depth + 1)
+        if c == "[":
+            return self.arr(depth + 1)
+        if c in ('"', "'"):
+            return self.string()
+        m = self._TOKEN.match(self.s, self.i)
+        if not m:
+            raise ValueError("no value")
+        self.i = m.end()
+        if m.group() in self._WORDS:
+            return self._WORDS[m.group()]
+        return json.loads(m.group())            # a number, or ValueError
+
+    def obj(self, depth: int):
+        self.i += 1
+        out: dict = {}
+        while True:
+            c = self.peek()
+            if not c or c == "}":               # (no closer: the brackets were left open at the end)
+                self.i += 1
+                return out
+            if c == ",":
+                self.i += 1
+                continue
+            if c not in ('"', "'"):
+                raise ValueError("object member")
+            key = self.string()
+            if self.peek() == ":":
+                self.i += 1
+                out[key] = self.value(depth)
+            elif self.peek() not in (",", "}", ""):     # a bare string where a member belongs is dropped
+                raise ValueError("object member")
+
+    def arr(self, depth: int):
+        self.i += 1
+        out: list = []
+        while True:
+            c = self.peek()
+            if not c or c == "]":
+                self.i += 1
+                return out
+            if c == ",":
+                self.i += 1
+                continue
+            out.append(self.value(depth))
+            if self.peek() not in (",", "]", ""):
+                raise ValueError("array element")
+
+
+def lenient_json(text: str):
+    """The JSON array or object `text` was meant to be, read past the slips of _Lenient; ValueError for anything else
+    (and for text that is not an array or object).  Valid JSON is not its business: callers try json.loads first."""
+    t = text.strip()
+    m = _JSON_FENCE.match(t)
+    if m:
+        t = t[m.end():].rstrip()
+        t = t[:-3].rstrip() if t.endswith("```") else t
+    if not t.startswith(("[", "{")) or len(t) > LENIENT_MAX:
+        raise ValueError("not an array or object")
+    r = _Lenient(t)
+    v = r.value()
+    if t[r.i:].strip("]}) \t\r\n"):
+        raise ValueError("text after the value")
+    return v
+
+
+def cut_arguments(text: str):
+    """The members a call's JSON-object arguments got before the output ended inside them (a client replays what it was
+    sent, and max_tokens cuts a call short), as a dict: every complete `"key": value` pair, and a string value the text
+    ends inside as far as it goes.  A value that is cut short and is not a string (a number, an array, an object) and a
+    cut key are left out.  {} when nothing is recoverable (`{`, `{"pa`); None when the text is not an object cut short
+    (it does not start with `{` and then a key or the end: `{cut`, prose, a list).
+    It reads with _Lenient, so the slips that class forgives (single quotes, a trailing comma) are forgiven here too."""
+    t = text.strip()
+    if not t.startswith("{") or len(t) > LENIENT_MAX:
+        return None
+    r = _Lenient(t)
+    r.cut_ok = True
+    r.i = 1
+    first = r.peek()
+    if first and first not in ('"', "'"):
+        return None                             # `{cut`, `{malformed_json`: not a JSON object cut short, kept as text (#510)
+    out: dict = {}
+    while True:
+        c = r.peek()
+        if not c or c == "}":
+            break
+        if c == ",":
+            r.i += 1
+            continue
+        if c not in ('"', "'"):
+            break
+        try:
+            key = r.string()
+            if r.cut or r.peek() != ":":
+                break
+            r.i += 1
+            value = r.value()
+        except (ValueError, RecursionError):
+            break
+        if r.cut:
+            if isinstance(value, str):
+                out[key] = value
+            break
+        if r.i >= len(t) and not isinstance(value, str):
+            break                               # a number or word the text ends in: it may be cut
+        out[key] = value
+    return out
+
+
+def declared_type(prop, depth: int = 0):
+    """A parameter's declared JSON type(s) for coerce_value: its "type", or the union of its anyOf / oneOf
+    branches' types (["boolean", "null"] for {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, a nested branch
+    included).  None when a branch names no type (a $ref, an open schema): the value is then read as with no schema."""
+    if not isinstance(prop, dict) or depth > 8:
+        return None
+    t = prop.get("type")
+    if t is not None:
+        return t
+    for key in ("anyOf", "oneOf"):
+        branches = prop.get(key)
+        if isinstance(branches, list) and branches:
+            out = []
+            for b in branches:
+                bt = declared_type(b, depth + 1)
+                if bt is None:
+                    return None
+                for x in bt if isinstance(bt, list) else [bt]:
+                    if x not in out:
+                        out.append(x)
+            return out[0] if len(out) == 1 else out
+    return None
+
+
+_SKIP = object()          # coerce_value's "leave this parameter out"
+
+
+def _declares(declared, kind: str) -> bool:
+    return declared == kind or (isinstance(declared, list) and kind in declared)
+
+
+def coerce_value(value: str, declared, notes: list | None = None):
+    """A non-string parameter's text -> its value by the tool's declared type: JSON when it parses; else an array or an
+    object read with lenient_json (a note says so in `notes`); else the text itself, as before.  An array or object that
+    arrived as a JSON string of itself is decoded once more.  A declared non-string parameter written empty or as
+    a null placeholder (null / None) is null when its type allows null, else _SKIP (left out, not sent as the text)."""
+    if declared == "string" or declared == ["string"]:
+        return value
+    boolean = declared == "boolean" or (isinstance(declared, list) and "boolean" in declared and "string" not in declared)
+    if boolean and value.strip().lower() in ("true", "false"):
+        return value.strip().lower() == "true"         # the model's Python spelling (True / False) of a declared boolean is the boolean
+    s = value.strip()
+    if declared is not None and not _declares(declared, "string") and (not s or s.lower() in ("null", "none")):
+        return None if _declares(declared, "null") else _SKIP
+    try:
+        v = json.loads(value)
+    except ValueError:
+        if not _declares(declared, "string"):
+            # Python-form numbers JSON refuses (+10, 010, .5) are the declared integer / number
+            if _declares(declared, "integer") and re.fullmatch(r"[+-]?[0-9]+", s):
+                return int(s)
+            if _declares(declared, "number") and re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", s):
+                n = float(s)
+                if math.isfinite(n):
+                    return n
+        if not value.lstrip().startswith(("[", "{", "`")) or _declares(declared, "string"):
+            return value
+        try:
+            v = lenient_json(value)
+        except (ValueError, RecursionError):
+            # cut short at the token cap inside a string: the members it still holds are the value
+            # (a call the client can still run beats the raw cut text under a declared object parameter)
+            v = cut_arguments(value) if declared is None or _declares(declared, "object") else None
+            if v is None:
+                return value
+        if notes is not None:
+            notes.append("a damaged JSON " + ("array" if isinstance(v, list) else "object") + " argument was read as written")
+        return v
+    if isinstance(v, str) and (_declares(declared, "array") or _declares(declared, "object")) and v.lstrip().startswith(("[", "{")):
+        try:
+            return json.loads(v)
+        except ValueError:
+            return coerce_value(v, declared, notes)
+    return v
+
+
+def declared_parameters(tools, name):
+    """The parameter names a request declares for the tool `name` (the OpenAI, Anthropic and Responses tool shapes, a
+    Responses namespace included): a set, empty when the tool declares none; None when the request does not declare it."""
+    for t in tools if isinstance(tools, list) else ():
+        if not isinstance(t, dict):
+            continue
+        fn = t["function"] if isinstance(t.get("function"), dict) else t
+        if isinstance(t.get("tools"), list):                          # a namespace of tools
+            found = declared_parameters(t["tools"], name)
+            if found is not None:
+                return found
+        if isinstance(name, str) and name and (fn.get("name") == name or (isinstance(fn.get("name"), str) and name.endswith("." + fn["name"]))):
+            schema = fn.get("parameters") or fn.get("input_schema")
+            props = schema.get("properties") if isinstance(schema, dict) else None
+            return set(props) if isinstance(props, dict) else set()
+    return None
+
+
+def tool_arguments(raw, declared=None) -> dict:
+    """A call's arguments from a client's history -> the mapping the template renders (all three APIs).  A JSON object
+    (as text or already parsed) is used as it is; empty is {}.  Text that starts like an object but is not valid JSON, a
+    call max_tokens cut short, gives the members it still holds (cut_arguments): the model sees the call it wrote, with
+    its parameters, not a parameter called "arguments" it would then write itself.  `declared` = the tool's parameter names
+    (declared_parameters), None when unknown: a tool that really has a parameter "arguments" keeps the old form.
+    Anything else (a list, a number, prose) is kept as text under "arguments" instead of refusing the whole
+    conversation (#510)."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            if declared is None or "arguments" not in declared:
+                cut = cut_arguments(raw)
+                if cut is not None:
+                    return cut
+            return {"arguments": raw}
+        return value if isinstance(value, dict) else {"arguments": raw}
+    return {"arguments": json.dumps(raw, ensure_ascii=False)}
+
+
+def json_tool_call(body: str, schemas: dict) -> ToolCall | None:
+    """`{"name": N, "arguments": {...}}` (or "parameters", or the arguments as a JSON string) of a declared tool -> its
+    call; anything else -> None.  The object may sit in a Markdown fence (```json ... ```)."""
+    body = body.strip()
+    m = _JSON_FENCE.match(body)
+    if m:
+        body = body[m.end():].rstrip()
+        body = body[:-3] if body.endswith("```") else body
+    try:
+        obj = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict) or not isinstance(obj.get("name"), str) or obj["name"] not in schemas:
+        return None
+    args = obj.get("arguments", obj.get("parameters", {}))
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return None
+    if args is None:
+        args = {}
+    return ToolCall(name=obj["name"], arguments=args) if isinstance(args, dict) else None
+
+
 def _arg_value(value: str, declared) -> object:
     """A parameter's text as the client gets it: as written when the schema says string, else JSON-decoded when it
-    parses (numbers, booleans, objects, arrays), else as written."""
-    if declared == "string":
-        return value
-    if declared == "boolean":
-        b = _bool_text(value)
-        if b is not None:
-            return b
+    parses (numbers, booleans, objects, arrays - leniently, past slips and cut tails), else as written."""
+    v = coerce_value(value, declared)
+    return value if v is _SKIP else v
+
+
+def _recover_value(value: str, declared=None):
+    """A streamed raw (non-string) parameter value -> its value: strict JSON, then lenient JSON, then the members a
+    cut object still holds, then a declared boolean's text, else the text itself."""
     try:
         return json.loads(value)
     except ValueError:
-        return value
+        pass
+    try:
+        return lenient_json(value)
+    except (ValueError, RecursionError):
+        pass
+    cut = cut_arguments(value)
+    if cut is not None:
+        return cut
+    if _declares(declared, "boolean"):
+        b = _bool_text(value)
+        if b is not None:
+            return b
+    return value
 
 
 def call_name(body: str) -> str:
@@ -850,13 +1186,23 @@ class MalformedToolCall(ValueError):
         self.body = body
 
 
-def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
+def parse_tool_call(body: str, schema: dict | None = None, schemas: dict | None = None) -> ToolCall:
     """A call body -> ToolCall, in GLM's form (`NAME<arg_key>K</arg_key><arg_value>V</arg_value>...`, what GLM-5.x
-    writes: issue #5) or Qwen's (`<function=NAME>\\n<parameter=P>\\nVALUE\\n</parameter>...</function>`).  Values are
+    writes: issue #5), Qwen's (`<function=NAME>\\n<parameter=P>\\nVALUE\\n</parameter>...</function>`), or a JSON
+    object (`{"name": N, "arguments": {...}}`, fenced or not, of a declared tool in `schemas`).  Values are
     JSON-decoded when the tool's schema says the parameter is not a string (or, without a schema, when they parse as
-    JSON objects/arrays/numbers/booleans)."""
+    JSON objects/arrays/numbers/booleans); damaged or cut values are read leniently (lenient_json/cut_arguments)."""
     body = body.strip()
     props = ((schema or {}).get("parameters") or {}).get("properties") or {}
+    if body.startswith(("{", "`")):
+        known = schemas
+        if known is None:
+            known = {schema["name"]: schema} if isinstance(schema, dict) and isinstance(schema.get("name"), str) else {}
+        got = json_tool_call(body, known)
+        if got is not None:
+            got.name = _schema_tool_name(got.name, (known or {}).get(got.name))
+            got.arguments = {_resolve_param(k, props): v for k, v in got.arguments.items()} if props else got.arguments
+            return got
     if not body.startswith(FUNC_START):
         name = call_name(body)
         rest = body[len(body.split("<", 1)[0]):]
@@ -877,7 +1223,9 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
             value = rest[:end] if end >= 0 else rest
             rest = rest[end + len(ARG_VAL_END):] if end >= 0 else ""
             key = _resolve_param(key, props)
-            args[key] = _arg_value(value, (props.get(key) or {}).get("type"))
+            v = coerce_value(value, declared_type(props.get(key)))
+            if v is not _SKIP:
+                args[key] = v
         return ToolCall(name=_schema_tool_name(name, schema), arguments=args)
     if ">" not in body:
         raise MalformedToolCall(body)
@@ -934,16 +1282,9 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
             value = value[1:]
         if value.endswith("\n"):
             value = value[:-1]
-        declared = (props.get(key) or {}).get("type")
-        if declared == "string":
-            args[key] = value
-        elif declared == "boolean" and _bool_text(value) is not None:
-            args[key] = _bool_text(value)
-        else:
-            try:
-                args[key] = json.loads(value)
-            except ValueError:
-                args[key] = value
+        v = coerce_value(value, declared_type(props.get(key)))
+        if v is not _SKIP:
+            args[key] = v
     return ToolCall(name=name, arguments=args)
 
 
@@ -1394,7 +1735,7 @@ class OutputParser:
         if self.dsml is not None and "::" in name:
             self.scall.namespace = name.split("::", 1)[0]
         props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
-        self.sdeclared = {k: (v or {}).get("type") for k, v in props.items()}
+        self.sdeclared = {k: declared_type(v) for k, v in props.items()}
         out.append(Event("tool_start", call=self.scall))
         args("{")
 
@@ -1455,7 +1796,7 @@ class OutputParser:
                 args(("" if self.sfirst else ",") + json.dumps(pname) + ":")
                 self.sfirst = False
                 self.sp += (len(rest) - len(stripped)) + k1 + len(ARG_KEY_END) + v0 + len(ARG_VAL)
-                if self.sdeclared.get(pname) == "string":
+                if _declares(self.sdeclared.get(pname), "string"):
                     args('"')
                     self.ss, self.sval_started = "str", True     # GLM's values are written as they are
                 elif self.dsml is not None:   # DeepSeek's: a string="true" value arrives JSON-quoted, piece by piece
@@ -1476,7 +1817,7 @@ class OutputParser:
                     self.sfirst = False
                     self.sp += b + 1
                     self.vend, self.vend_alt = "</parameter>", "</" + pname + ">"
-                    if self.sdeclared.get(key) == "string":
+                    if _declares(self.sdeclared.get(key), "string"):
                         args('"')
                         self.ss, self.sval_started = "str", False
                     else:
@@ -1496,7 +1837,7 @@ class OutputParser:
                     self.sfirst = False
                     self.sp += m.end()
                     self.vend, self.vend_alt = "</" + pname + ">", None
-                    if self.sdeclared.get(key) == "string":
+                    if _declares(self.sdeclared.get(key), "string"):
                         args('"')
                         self.ss, self.sval_started = "str", False
                     else:
@@ -1554,14 +1895,7 @@ class OutputParser:
                         value = value[1:]
                     if value.endswith("\n"):
                         value = value[:-1]
-                try:
-                    v = json.loads(value)
-                except ValueError:
-                    v = value
-                    if self.sdeclared.get(self.skey) == "boolean":
-                        b = _bool_text(value)
-                        if b is not None:
-                            v = b
+                v = _recover_value(value, self.sdeclared.get(self.skey))
                 args(json.dumps(v, ensure_ascii=False))
                 self.sp += end + size
                 self.ss = "between"
@@ -1590,7 +1924,8 @@ class OutputParser:
         if self.ss == "str" or (self.ss == "jstr" and self.sval_started):
             tail += '"'
         elif self.ss in ("raw", "jstr"):
-            tail += json.dumps(self.buf[self.sp:].strip("\n"))
+            v = _recover_value(self.buf[self.sp:].strip("\n"), self.sdeclared.get(self.skey))
+            tail += json.dumps(v, ensure_ascii=False) if not isinstance(v, str) else json.dumps(v)
         tail += "}"
         out.append(Event("tool_args", tail, call=self.scall))
         self.ss = "done"
@@ -1724,7 +2059,7 @@ class OutputParser:
                 body = self.buf[:i]
                 self.buf = self.buf[i + len(CALL_END):]
                 try:
-                    call = parse_tool_call(body, self._schema_for(call_name(body)))
+                    call = parse_tool_call(body, self._schema_for(call_name(body)), self.schemas)
                 except MalformedToolCall as e:
                     # a call that does not parse never fails the whole answer (#613: 24K tokens lost to one): one
                     # already announced goes out as written so far, marked incomplete (as one the output ended
@@ -1767,6 +2102,16 @@ class OutputParser:
             self.buf = ""
             self._reset_scan()
             return out
+        if self.state == "call" and not self.strict_tools:
+            try:
+                call = parse_tool_call(self.buf, self._schema_for(call_name(self.buf)), self.schemas)
+            except MalformedToolCall:
+                pass
+            else:
+                out.append(Event("tool_call", call=call, complete=False))
+                self.buf = ""
+                self._reset_scan()
+                return out
         if self.buf:
             if self.strict_tools and self.state == "call":
                 out.append(Event("tool_incomplete", complete=False))
