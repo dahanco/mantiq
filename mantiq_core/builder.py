@@ -25,11 +25,98 @@ import subprocess
 import sys
 import tempfile
 import time
-from pathlib import Path
 from dataclasses import dataclass
+from pathlib import Path
 
 from .constants import *  # noqa: F401,F403
 from .utils import *  # noqa: F401,F403
+
+__all__ = [
+    'BENCH_MIN_ANSWER', 'BENCH_TOPICS', 'BUILD', 'BUILD_DIRS',
+    'BuildPaths', 'CAL', 'CAL4', 'CAL_STORE',
+    'CD', 'CDS', 'CONTEXTS', 'CPF',
+    'CURL_RESUME', 'DEFAULT_CONTEXT', 'DFLASH', 'DL_JOBS',
+    'DL_STUCK', 'DRAFTS', 'DS4', 'DS4_35',
+    'DS4_ABL', 'DS4_ABL_ALIAS', 'DS4_ABL_MODEL_NAME', 'DS4_BY_HAND',
+    'DS4_CONTEXTS', 'DS4_DEFAULT_CONTEXT', 'DS4_DEFAULT_QUANT', 'DS4_EFFORT',
+    'DS4_EXE', 'DS4_EXL3', 'DS4_GGUF_MANIFEST', 'DS4_GGUF_MIN_CC',
+    'DS4_GGUF_PACK_TOOLS', 'DS4_KV_BYTES', 'DS4_MANIFEST', 'DS4_MEMORY_GB',
+    'DS4_MIN_CC', 'DS4_MNTQ', 'DS4_MODEL_NAME', 'DS4_PACK_TOOLS',
+    'DS4_PROFILE', 'DS4_QUANTS', 'DS4_RECOMMENDED_CONTEXT', 'DS4_SAMPLING',
+    'DS4_UD', 'DS4_UD_LISTED', 'EFFORT', 'EXE',
+    'EXL3_GGUF', 'FAMILIES', 'GGML_BACKENDS', 'GGUF_SAMPLING',
+    'GLM_ARCHS', 'GLM_PROFILE_LAYERS', 'Generic', 'HERE',
+    'HF', 'HIP_ARCHS', 'HIP_ARCHS_UNVALIDATED', 'HIP_ARCHS_WAVE64',
+    'KV_STREAMING', 'MAX_GPUS', 'ME', 'MI',
+    'MIN_CC', 'MM3', 'MM3_ALL_PLATFORMS', 'MM3_COMPANIONS',
+    'MM3_CONTEXTS', 'MM3_DEFAULT_CONTEXT', 'MM3_DIR', 'MM3_EFFORT',
+    'MM3_EXE', 'MM3_GGUF_MANIFEST', 'MM3_GGUF_MIN_CC', 'MM3_GGUF_PACK_TOOLS',
+    'MM3_INDEX_BYTES', 'MM3_KV_BYTES', 'MM3_KV_FORMAT', 'MM3_KV_RING',
+    'MM3_MANIFEST', 'MM3_MEMORY_GB', 'MM3_MIN_CC', 'MM3_MIN_CC_NOW',
+    'MM3_MODEL_NAME', 'MM3_PACK_TOOLS', 'MM3_PARALLEL_VRAM_SHARE', 'MM3_PROFILE',
+    'MM3_QUANTS', 'MM3_SAMPLING', 'MM3_TESTED_CONTEXT', 'MM3_TEST_CC_ENV',
+    'MM3_VISION_FILES', 'MM3_WIN_APU_KV_SHARE', 'MODELS', 'MODELS_BY_HAND',
+    'MODEL_NAME', 'MenuChoice', 'N', 'OLD_NAMES',
+    'PACKAGE_MODULES', 'PACK_FILES', 'PACK_SOURCES', 'PARALLEL_FAMILIES',
+    'PLE_TABLE_TYPES', 'PREFILL_BIG_RAM_GB', 'PREFILL_RISK_RAM_GB', 'PROBE_CU',
+    'PROFILE', 'PROFILES', 'PY_PACKAGES', 'Path',
+    'Q', 'QUANT_IN_NAME', 'QWEN', 'QWEN_ARCHS',
+    'QWEN_CONTEXTS', 'QWEN_DEFAULT_CONTEXT', 'QWEN_DISTILL', 'QWEN_DISTILL_FOLDER',
+    'QWEN_DISTILL_MANIFEST', 'QWEN_DISTILL_MODEL_NAME', 'QWEN_DISTILL_SHOWN', 'QWEN_EFFORT',
+    'QWEN_KV', 'QWEN_KV_BYTES', 'QWEN_MANIFEST', 'QWEN_MIN_CC',
+    'QWEN_MODEL_NAME', 'QWEN_MOE_MODELS', 'QWEN_PACK_TOOLS', 'QWEN_PROFILE',
+    'QWEN_SAMPLING', 'QWEN_SHOWN', 'QWEN_SMALL', 'QWEN_SMALL_CONTEXTS',
+    'QWEN_SMALL_FOLDER', 'QWEN_SMALL_KV_BYTES', 'QWEN_SMALL_MANIFEST', 'QWEN_SMALL_MODEL_NAME',
+    'QWEN_SMALL_QUANT', 'QWEN_SMALL_SHOWN', 'QWEN_TRACE', 'REPORT_LINES',
+    'RESTART_EXIT', 'ROOT', 'S', 'SAMPLING',
+    'SAMPLING_OK', 'SHARD_RE', 'STAMP', 'STAT_DECODE',
+    'STOP_WAIT_S', 'SWITCH_FILE', 'Sequence', 'T',
+    'THEROCK_INDEX', 'THEROCK_VERSION', 'TUI_WHEELS', 'TypeVar',
+    'UPDATE_EXIT', 'VALIDATED_CC', 'VBUILD', 'VERIFIED',
+    'VEXE', 'VS2026_HIP_HINT', 'VSTAMP', 'WIN',
+    '_await_port_free', '_number', '_stamp_geometry', '_sync_build_globals',
+    'add_profile', 'annotations', 'arch_setting', 'argparse',
+    'ask', 'ask_text', 'atomic_write_json', 'build_step',
+    'built_backend', 'cached_generator', 'check_parallel', 'choose',
+    'choose_context', 'cmake_steps', 'cmdline', 'compile_engine',
+    'compile_engine_cpu', 'compile_engine_hip', 'compile_engine_metal', 'compile_engine_vulkan',
+    'compile_vision', 'config_family', 'configs', 'configs_by_name',
+    'context_label', 'copy_hip_dlls', 'ctypes', 'cuda_lib_dirs',
+    'dataclass', 'download_dir', 'ds4_seed_profile', 'end_pid',
+    'engine_built', 'engine_name', 'exe_for_target', 'existing',
+    'exl3_folder_family', 'exl3_folder_files', 'extract_flag_int', 'extract_flag_str',
+    'fail', 'file_incomplete', 'find_nvcc', 'fix_config_names',
+    'flag_value', 'folder_sampling', 'free_port', 'get_build_paths',
+    'ggml_engine_label', 'ggml_expert_profile', 'gguf_has_mtp', 'gguf_has_tensor',
+    'gguf_head', 'gguf_metadata', 'gguf_quant_name', 'gguf_sampling',
+    'gguf_shards', 'gguf_tensor', 'glm_expert_profile', 'glm_files',
+    'glm_model_name', 'glm_pack_home', 'glm_sampling', 'glm_shard_dir',
+    'hf_name', 'hf_url', 'hip_clang', 'hip_toolchain',
+    'importlib', 'incomplete', 'is_exl3', 'is_ggml_engine',
+    'json', 'keep_args', 'keep_profile', 'llama_server_exe',
+    'local_first', 'local_shards', 'math', 'mem_gb',
+    'migrate_glm_pack', 'migrate_glm_profile', 'missing_packages', 'mntq_version',
+    'model_file_stem', 'model_files_missing', 'mtp_shard', 'mtp_sidecar',
+    'mtp_source', 'nvcc_candidates', 'nvcc_range', 'ok',
+    'old_names', 'opens_browser', 'opens_dashboard', 'os',
+    'own_sampling', 'own_template', 'pack_expert_count', 'pack_index_files',
+    'pack_source', 'pack_stale', 'parallel_of', 'parse_env',
+    'path_unquoted', 'pick_cmake', 'pick_nvcc', 'platform',
+    'port_holders', 'port_is_free', 'present_menu', 'profile_dims',
+    'profile_experts', 'put_template', 'q4lite_exe', 'quant_of',
+    'qwen4_ple_gguf', 'qwen4_trunk_complete', 'qwen_expert_profile', 'qwen_moe_key',
+    'qwen_moe_model', 'qwen_moe_pack_mtp', 're', 'read_json',
+    'recommended_context', 'refresh_engine', 'refresh_qwen_profiles', 'rename_programs',
+    'rotational', 'run', 'safetensors_short', 'say',
+    'select_build_backend', 'set_arg', 'sha256_ok', 'shard_names',
+    'shard_set', 'shell_join', 'shlex', 'shutil',
+    'signal', 'socket', 'stamp_pack', 'step',
+    'struct', 'subprocess', 'sys', 'tempfile',
+    'time', 'tool_version', 'toolchain_for', 'toolkit_hint',
+    'toolkit_root_defs', 'tools_step', 'tp_keepable', 'venv_tool',
+    'vs_2026', 'vs_env', 'vulkan_sdk', 'warn',
+    'write_expert_profile', 'zfs_arc_gb',
+]
 
 def exe_for_target(target: str) -> Path:
     """The engine binary for a build target name ("mntq" or "mntq-ds4"; EXE's and DS4_EXE's own stems) - resolved
@@ -139,7 +226,7 @@ def hip_clang(root: Path) -> Path | None:
 def vs_2026(vcvars) -> bool:
     """Whether a vcvars64.bat is Visual Studio 2026's or newer (its folder is named by its major version, 18; 2019 and
     2022 by their year)."""
-    from pathlib import PureWindowsPath   # (a Windows path, read the same on any OS: the tests run on Linux too)
+    from pathlib import PureWindowsPath  # (a Windows path, read the same on any OS: the tests run on Linux too)
     return vcvars is not None and any(p.isdigit() and 18 <= int(p) < 1000 for p in PureWindowsPath(str(vcvars)).parts)
 
 
@@ -654,7 +741,7 @@ def build_step(a, pc, llama: Path, target: str = "mntq") -> dict:
             and target in (meta.get("targets") or ["mntq"])
             and (not a.nvcc or a.nvcc == meta.get("nvcc"))
             and (not a.host_compiler or a.host_compiler == meta.get("host_compiler"))):
-        ok(f"engine already compiled for " + ", ".join(f"sm_{x}" for x in meta["archs"]) + f": {exe}")
+        ok("engine already compiled for " + ", ".join(f"sm_{x}" for x in meta["archs"]) + f": {exe}")
         return meta
     nvcc, hc = toolchain_for(pc["archs"], a.nvcc, a.host_compiler)
     pc["nvcc"] = nvcc or pc["nvcc"]

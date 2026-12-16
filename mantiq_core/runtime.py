@@ -26,11 +26,142 @@ import tempfile
 import time
 from pathlib import Path
 
-from .constants import *  # noqa: F401,F403
-from .utils import *  # noqa: F401,F403
 from .builder import *  # noqa: F401,F403
-from .hardware import *  # noqa: F401,F403
+from .constants import *  # noqa: F401,F403
 from .downloader import *  # noqa: F401,F403
+from .hardware import *  # noqa: F401,F403
+from .utils import *  # noqa: F401,F403
+
+__all__ = [
+    'Any', 'BENCH_MIN_ANSWER', 'BENCH_TOPICS', 'BUILD',
+    'BUILD_DIRS', 'BuildPaths', 'CAL', 'CAL4',
+    'CAL_STORE', 'CD', 'CDS', 'CONTEXTS',
+    'CPF', 'CURL_RESUME', 'DEFAULT_CONTEXT', 'DFLASH',
+    'DL_JOBS', 'DL_STUCK', 'DRAFTS', 'DS4',
+    'DS4_35', 'DS4_ABL', 'DS4_ABL_ALIAS', 'DS4_ABL_MODEL_NAME',
+    'DS4_BY_HAND', 'DS4_CONTEXTS', 'DS4_DEFAULT_CONTEXT', 'DS4_DEFAULT_QUANT',
+    'DS4_EFFORT', 'DS4_EXE', 'DS4_EXL3', 'DS4_GGUF_MANIFEST',
+    'DS4_GGUF_MIN_CC', 'DS4_GGUF_PACK_TOOLS', 'DS4_KV_BYTES', 'DS4_MANIFEST',
+    'DS4_MEMORY_GB', 'DS4_MIN_CC', 'DS4_MNTQ', 'DS4_MODEL_NAME',
+    'DS4_PACK_TOOLS', 'DS4_PROFILE', 'DS4_QUANTS', 'DS4_RECOMMENDED_CONTEXT',
+    'DS4_SAMPLING', 'DS4_UD', 'DS4_UD_LISTED', 'EFFORT',
+    'EXE', 'EXL3_GGUF', 'FAMILIES', 'GGML_BACKENDS',
+    'GGUF_SAMPLING', 'GLM_ARCHS', 'GLM_PROFILE_LAYERS', 'Generic',
+    'HERE', 'HF', 'HIP_ARCHS', 'HIP_ARCHS_UNVALIDATED',
+    'HIP_ARCHS_WAVE64', 'KV_STREAMING', 'MAX_GPUS', 'ME',
+    'MI', 'MIN_CC', 'MM3', 'MM3_ALL_PLATFORMS',
+    'MM3_COMPANIONS', 'MM3_CONTEXTS', 'MM3_DEFAULT_CONTEXT', 'MM3_DIR',
+    'MM3_EFFORT', 'MM3_EXE', 'MM3_GGUF_MANIFEST', 'MM3_GGUF_MIN_CC',
+    'MM3_GGUF_PACK_TOOLS', 'MM3_INDEX_BYTES', 'MM3_KV_BYTES', 'MM3_KV_FORMAT',
+    'MM3_KV_RING', 'MM3_MANIFEST', 'MM3_MEMORY_GB', 'MM3_MIN_CC',
+    'MM3_MIN_CC_NOW', 'MM3_MODEL_NAME', 'MM3_PACK_TOOLS', 'MM3_PARALLEL_VRAM_SHARE',
+    'MM3_PROFILE', 'MM3_QUANTS', 'MM3_SAMPLING', 'MM3_TESTED_CONTEXT',
+    'MM3_TEST_CC_ENV', 'MM3_VISION_FILES', 'MM3_WIN_APU_KV_SHARE', 'MODELS',
+    'MODELS_BY_HAND', 'MODEL_NAME', 'MenuChoice', 'N',
+    'OLD_NAMES', 'PACKAGE_MODULES', 'PACK_FILES', 'PACK_SOURCES',
+    'PARALLEL_FAMILIES', 'PLE_TABLE_TYPES', 'PREFILL_BIG_RAM_GB', 'PREFILL_RISK_RAM_GB',
+    'PROBE_CU', 'PROFILE', 'PROFILES', 'PY_PACKAGES',
+    'Path', 'Q', 'QUANT_IN_NAME', 'QWEN',
+    'QWEN_ARCHS', 'QWEN_CONTEXTS', 'QWEN_DEFAULT_CONTEXT', 'QWEN_DISTILL',
+    'QWEN_DISTILL_FOLDER', 'QWEN_DISTILL_MANIFEST', 'QWEN_DISTILL_MODEL_NAME', 'QWEN_DISTILL_SHOWN',
+    'QWEN_EFFORT', 'QWEN_KV', 'QWEN_KV_BYTES', 'QWEN_MANIFEST',
+    'QWEN_MIN_CC', 'QWEN_MODEL_NAME', 'QWEN_MOE_MODELS', 'QWEN_PACK_TOOLS',
+    'QWEN_PROFILE', 'QWEN_SAMPLING', 'QWEN_SHOWN', 'QWEN_SMALL',
+    'QWEN_SMALL_CONTEXTS', 'QWEN_SMALL_FOLDER', 'QWEN_SMALL_KV_BYTES', 'QWEN_SMALL_MANIFEST',
+    'QWEN_SMALL_MODEL_NAME', 'QWEN_SMALL_QUANT', 'QWEN_SMALL_SHOWN', 'QWEN_TRACE',
+    'REPORT_LINES', 'RESTART_EXIT', 'ROOT', 'S',
+    'SAMPLING', 'SAMPLING_OK', 'SHARD_RE', 'STAMP',
+    'STAT_DECODE', 'STOP_WAIT_S', 'SWITCH_FILE', 'Sequence',
+    'T', 'THEROCK_INDEX', 'THEROCK_VERSION', 'TUI_WHEELS',
+    'TypeVar', 'UPDATE_EXIT', 'VALIDATED_CC', 'VBUILD',
+    'VERIFIED', 'VEXE', 'VS2026_HIP_HINT', 'VSTAMP',
+    'WIN', '_all_gpus_within_vram_limit', '_await_port_free', '_number',
+    '_safe_query_gpus', '_safe_query_gpus_or_none', '_safe_total_system_memory_gb', '_stamp_geometry',
+    '_sync_build_globals', '_total_vram_and_ram_gb', 'add_dense_model', 'add_profile',
+    'after_server', 'annotations', 'apple_silicon', 'apu_kind',
+    'arch_setting', 'argparse', 'ask', 'ask_text',
+    'atomic_write_json', 'base_template', 'bench', 'bench_chat',
+    'bench_decode_mean', 'bench_exe', 'bench_gen_line', 'bench_reply',
+    'build_step', 'built_backend', 'busy_gpus', 'cached_generator',
+    'calibrate_config', 'calibrate_ds4_config', 'check_cpu_pc', 'check_hip_pc',
+    'check_metal_pc', 'check_parallel', 'check_pc', 'check_sha256',
+    'check_vulkan_pc', 'choose', 'choose_context', 'choose_ds4_quant',
+    'choose_gpus', 'choose_mm3_quant', 'cmake_steps', 'cmdline',
+    'compile_engine', 'compile_engine_cpu', 'compile_engine_hip', 'compile_engine_metal',
+    'compile_engine_vulkan', 'compile_vision', 'config_family', 'configs',
+    'configs_by_name', 'context_label', 'copy_hip_dlls', 'ctypes',
+    'cuda_lib_dirs', 'curl_drops_auth', 'dataclass', 'delete_model_now',
+    'dense_draft_for', 'disk_of', 'download_dir', 'drafter_file',
+    'drafter_step', 'drafting_choice', 'ds4_abl_engram_gb', 'ds4_abl_engram_step',
+    'ds4_abl_engram_there', 'ds4_abl_recommended', 'ds4_dir', 'ds4_drafter_model',
+    'ds4_drafter_step', 'ds4_earlier', 'ds4_gguf_model', 'ds4_kv_gb',
+    'ds4_link_engram', 'ds4_memory_gb', 'ds4_mntq_drafter_model', 'ds4_mntq_published',
+    'ds4_model', 'ds4_model_step', 'ds4_own_table', 'ds4_pack_has_vision',
+    'ds4_pack_step', 'ds4_quant_drafter', 'ds4_recommended_context', 'ds4_seed_profile',
+    'ds4_shards', 'ds4_share_step', 'ds4_shared_tables', 'ds4_table_dupes',
+    'ds4_table_homes', 'ds4_tier_files', 'ds4_trim_files', 'ds4_tuned',
+    'ds4_unused', 'ds4_upgrade_drop', 'ds4_upgrade_from', 'ds4_upgrade_note',
+    'ds4_upgrade_wanted', 'ds4_vision_blocker', 'ds4_vision_dir', 'ds4_vision_model',
+    'ds4_vision_step', 'end_pid', 'engine_built', 'engine_name',
+    'exe_for_target', 'existing', 'exl3_folder_family', 'exl3_folder_files',
+    'exl3_pack_step', 'external_server_command', 'extract_flag_int', 'extract_flag_str',
+    'fail', 'fetch', 'fetch_files', 'file_incomplete',
+    'file_url', 'find_nvcc', 'first_start_hardware_calibration', 'fix_config_names',
+    'flag_value', 'folder_sampling', 'free_port', 'get_build_paths',
+    'ggml_engine_label', 'ggml_expert_profile', 'gguf_has_mtp', 'gguf_has_tensor',
+    'gguf_head', 'gguf_metadata', 'gguf_quant_name', 'gguf_sampling',
+    'gguf_shards', 'gguf_tensor', 'glm_expert_profile', 'glm_files',
+    'glm_model_name', 'glm_pack_home', 'glm_sampling', 'glm_shard_dir',
+    'gpu_env', 'gpu_env_changes', 'gpu_label', 'hardware_key',
+    'hf_name', 'hf_token', 'hf_url', 'hip_clang',
+    'hip_gpu_report', 'hip_info', 'hip_reserve_mib', 'hip_toolchain',
+    'hip_unified_memory', 'import_catalog', 'import_model', 'importlib',
+    'incomplete', 'install_rocm', 'is_exl3', 'is_ggml_engine',
+    'json', 'keep_args', 'keep_drafting', 'keep_profile',
+    'last_line', 'linked_downloads', 'llama_server_exe', 'load_calibrations',
+    'local_first', 'local_shards', 'math', 'mem_gb',
+    'metal_gpus', 'migrate_glm_pack', 'migrate_glm_profile', 'missing_packages',
+    'mm3_companions_step', 'mm3_context_limit', 'mm3_context_notes', 'mm3_dir',
+    'mm3_gguf_entry', 'mm3_gguf_model_step', 'mm3_gguf_published', 'mm3_gpus',
+    'mm3_kv_format', 'mm3_kv_gb', 'mm3_kv_vram_gb', 'mm3_memory_gb',
+    'mm3_min_cc', 'mm3_model_step', 'mm3_models', 'mm3_own_dir',
+    'mm3_own_step', 'mm3_pack_has_vision', 'mm3_pack_step', 'mm3_recommended_context',
+    'mntq_version', 'model_file_stem', 'model_files_missing', 'model_step',
+    'mtp_shard', 'mtp_sidecar', 'mtp_source', 'needs_prefill_calibration',
+    'needs_speed_calibration', 'nvcc_candidates', 'nvcc_range', 'offer_download',
+    'ok', 'old_names', 'oomd_active', 'opens_browser',
+    'opens_dashboard', 'os', 'own_sampling', 'own_template',
+    'p2p_pairs', 'pack_expert_count', 'pack_index_files', 'pack_source',
+    'pack_stale', 'pack_step', 'parallel_of', 'parse_env',
+    'path_unquoted', 'pick_cmake', 'pick_nvcc', 'platform',
+    'port_holders', 'port_is_free', 'prefill_calibration', 'prefill_tips',
+    'present_menu', 'profile_dims', 'profile_experts', 'put_template',
+    'q4lite_exe', 'quant_of', 'qwen4_ple_gguf', 'qwen4_trunk_complete',
+    'qwen_decode_rate', 'qwen_dir', 'qwen_draft_calibration', 'qwen_entry',
+    'qwen_expert_profile', 'qwen_kv_gb', 'qwen_model_step', 'qwen_moe_dir',
+    'qwen_moe_entry', 'qwen_moe_key', 'qwen_moe_model', 'qwen_moe_model_step',
+    'qwen_moe_pack_mtp', 'qwen_moe_pack_step', 'qwen_pack_step', 'qwen_recommended_context',
+    'qwen_vision_model', 'qwen_vision_step', 're', 'read_json',
+    'recommended_context', 'refresh_engine', 'refresh_qwen_profiles', 'rename_programs',
+    'report', 'rocm_devel_links', 'rocm_devices_missing', 'rocm_pip',
+    'rocm_report', 'rocm_sdk', 'rocm_sdk_site', 'rotational',
+    'run', 'run_server', 'safetensors_short', 'saved_calibration',
+    'say', 'select_build_backend', 'serve_no_model', 'serve_on_screen',
+    'server_command', 'set_arg', 'setup_screen', 'sha256_checked',
+    'sha256_ok', 'shard_names', 'shard_set', 'share_file',
+    'shell_join', 'shlex', 'shutil', 'signal',
+    'skip_start_calibrations', 'socket', 'speed_calibration', 'speed_calibration_ds4',
+    'speed_lines', 'stale_tuning', 'stamp_pack', 'start',
+    'start_llama', 'step', 'stop_signals', 'struct',
+    'subprocess', 'sys', 'tempfile', 'time',
+    'tool_version', 'toolchain_for', 'toolkit_hint', 'toolkit_root_defs',
+    'tools_step', 'tp_keepable', 'unattended_start', 'venv_tool',
+    'vision_encoder_ready', 'vision_step', 'vs_2026', 'vs_env',
+    'vulkan_glslc', 'vulkan_loader', 'vulkan_sdk', 'warn',
+    'windows_rocm', 'write_config', 'write_config_ds4', 'write_config_mm3',
+    'write_config_qwen', 'write_config_qwen_moe', 'write_expert_profile', 'write_run_script',
+    'zfs_arc_gb',
+]
 
 def write_run_script(cfg_path: Path, port: int) -> Path:
     """run-<config>.sh (.bat): this config's start through mntq.py - plain text in a terminal as before, on the screen
@@ -742,7 +873,7 @@ def prefill_calibration(cfg_path: Path, why: str = "") -> bool:
              f" (a model server still running?) - {ME} --calibrate measures it later")
         return False
     say()
-    say(f"  Prefill calibration: how this PC reads prompts fastest" + (f" ({why})" if why else ""))
+    say("  Prefill calibration: how this PC reads prompts fastest" + (f" ({why})" if why else ""))
     say("  The engine reads a ~4K-token text with a few settings - the chunk of tokens a step takes, and the matrix")
     say("  products' library - and keeps the fastest for this PC. One start of the model (two where most experts stay")
     say("  in RAM: a larger chunk's decode is checked against the default's); a few minutes.")
@@ -1638,8 +1769,9 @@ def bench(cfg_path: Path, version: str) -> int:
     except OSError:
         pass
     sys.path.insert(0, str(ROOT))
-    import serve.server as SV                      # the server's own engine command and environment
     import strata_tokenizer as ST
+
+    import serve.server as SV  # the server's own engine command and environment
     args = cfg.get("args") or []
     pack = Path(args[args.index("--glm-pack") + 1]) if "--glm-pack" in args[:-1] else None
     tp = Path(cfg.get("tokenizer") or (pack / "tokenizer" if pack else ""))

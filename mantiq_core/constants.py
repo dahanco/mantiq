@@ -31,16 +31,68 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "tools"))
-import setup as S  # noqa: E402  Strata's installer: PC checks, pip, llama.cpp, downloads (nothing runs on import)
-from setup import ask, fail, ok, run, say, step, warn  # noqa: E402
+import calibrate_draft as CD  # noqa: E402  the speed calibration: DFlash2 or the MTP block on this PC
+import calibrate_ds4 as CDS  # noqa: E402  DeepSeek's: the DSpark drafter or none, on this PC
+import calibrate_ds4_tp as CAL4  # noqa: E402  DeepSeek's: --tp and the CPU threads (./mntq.sh --calibrate)
+import calibrate_glm as CAL  # noqa: E402  the CPU lane's tuning for this PC (./mntq.sh --calibrate)
+import calibrate_mm3_prefill as CPF  # noqa: E402  MiniMax's: how this PC reads prompts fastest (chunk, GEMMs)
 import mntq_import as MI  # noqa: E402  --import-model: model files downloaded some other way, found by size + sha256
 import mntq_names as N  # noqa: E402  the settings' names users see (MNTQ_*) and the older ones the code reads
 import mntq_quants as Q  # noqa: E402  the quants' names users see (MiniMax M3.1 · Maya-XS) and the older ones as aliases
-import calibrate_glm as CAL  # noqa: E402  the CPU lane's tuning for this PC (./mntq.sh --calibrate)
-import calibrate_ds4_tp as CAL4  # noqa: E402  DeepSeek's: --tp and the CPU threads (./mntq.sh --calibrate)
-import calibrate_draft as CD  # noqa: E402  the speed calibration: DFlash2 or the MTP block on this PC
-import calibrate_ds4 as CDS  # noqa: E402  DeepSeek's: the DSpark drafter or none, on this PC
-import calibrate_mm3_prefill as CPF  # noqa: E402  MiniMax's: how this PC reads prompts fastest (chunk, GEMMs)
+
+import setup as S  # noqa: E402  Strata's installer: PC checks, pip, llama.cpp, downloads (nothing runs on import)
+from setup import ask, fail, ok, run, say, step, warn  # noqa: E402
+
+__all__ = [
+    'BENCH_MIN_ANSWER', 'BENCH_TOPICS', 'BUILD', 'BUILD_DIRS',
+    'CAL', 'CAL4', 'CAL_STORE', 'CD',
+    'CDS', 'CONTEXTS', 'CPF', 'CURL_RESUME',
+    'DEFAULT_CONTEXT', 'DFLASH', 'DL_JOBS', 'DL_STUCK',
+    'DRAFTS', 'DS4', 'DS4_35', 'DS4_ABL',
+    'DS4_ABL_ALIAS', 'DS4_ABL_MODEL_NAME', 'DS4_BY_HAND', 'DS4_CONTEXTS',
+    'DS4_DEFAULT_CONTEXT', 'DS4_DEFAULT_QUANT', 'DS4_EFFORT', 'DS4_EXE',
+    'DS4_EXL3', 'DS4_GGUF_MANIFEST', 'DS4_GGUF_MIN_CC', 'DS4_GGUF_PACK_TOOLS',
+    'DS4_KV_BYTES', 'DS4_MANIFEST', 'DS4_MEMORY_GB', 'DS4_MIN_CC',
+    'DS4_MNTQ', 'DS4_MODEL_NAME', 'DS4_PACK_TOOLS', 'DS4_PROFILE',
+    'DS4_QUANTS', 'DS4_RECOMMENDED_CONTEXT', 'DS4_SAMPLING', 'DS4_UD',
+    'DS4_UD_LISTED', 'EFFORT', 'EXE', 'EXL3_GGUF',
+    'FAMILIES', 'GGML_BACKENDS', 'GGUF_SAMPLING', 'GLM_ARCHS',
+    'GLM_PROFILE_LAYERS', 'HERE', 'HF', 'HIP_ARCHS',
+    'HIP_ARCHS_UNVALIDATED', 'HIP_ARCHS_WAVE64', 'KV_STREAMING', 'MAX_GPUS',
+    'ME', 'MI', 'MIN_CC', 'MM3',
+    'MM3_ALL_PLATFORMS', 'MM3_COMPANIONS', 'MM3_CONTEXTS', 'MM3_DEFAULT_CONTEXT',
+    'MM3_DIR', 'MM3_EFFORT', 'MM3_EXE', 'MM3_GGUF_MANIFEST',
+    'MM3_GGUF_MIN_CC', 'MM3_GGUF_PACK_TOOLS', 'MM3_INDEX_BYTES', 'MM3_KV_BYTES',
+    'MM3_KV_FORMAT', 'MM3_KV_RING', 'MM3_MANIFEST', 'MM3_MEMORY_GB',
+    'MM3_MIN_CC', 'MM3_MIN_CC_NOW', 'MM3_MODEL_NAME', 'MM3_PACK_TOOLS',
+    'MM3_PARALLEL_VRAM_SHARE', 'MM3_PROFILE', 'MM3_QUANTS', 'MM3_SAMPLING',
+    'MM3_TESTED_CONTEXT', 'MM3_TEST_CC_ENV', 'MM3_VISION_FILES', 'MM3_WIN_APU_KV_SHARE',
+    'MODELS', 'MODELS_BY_HAND', 'MODEL_NAME', 'N',
+    'OLD_NAMES', 'PACKAGE_MODULES', 'PACK_FILES', 'PACK_SOURCES',
+    'PARALLEL_FAMILIES', 'PLE_TABLE_TYPES', 'PREFILL_BIG_RAM_GB', 'PREFILL_RISK_RAM_GB',
+    'PROBE_CU', 'PROFILE', 'PROFILES', 'PY_PACKAGES',
+    'Path', 'Q', 'QUANT_IN_NAME', 'QWEN',
+    'QWEN_ARCHS', 'QWEN_CONTEXTS', 'QWEN_DEFAULT_CONTEXT', 'QWEN_DISTILL',
+    'QWEN_DISTILL_FOLDER', 'QWEN_DISTILL_MANIFEST', 'QWEN_DISTILL_MODEL_NAME', 'QWEN_DISTILL_SHOWN',
+    'QWEN_EFFORT', 'QWEN_KV', 'QWEN_KV_BYTES', 'QWEN_MANIFEST',
+    'QWEN_MIN_CC', 'QWEN_MODEL_NAME', 'QWEN_MOE_MODELS', 'QWEN_PACK_TOOLS',
+    'QWEN_PROFILE', 'QWEN_SAMPLING', 'QWEN_SHOWN', 'QWEN_SMALL',
+    'QWEN_SMALL_CONTEXTS', 'QWEN_SMALL_FOLDER', 'QWEN_SMALL_KV_BYTES', 'QWEN_SMALL_MANIFEST',
+    'QWEN_SMALL_MODEL_NAME', 'QWEN_SMALL_QUANT', 'QWEN_SMALL_SHOWN', 'QWEN_TRACE',
+    'REPORT_LINES', 'RESTART_EXIT', 'ROOT', 'S',
+    'SAMPLING', 'SAMPLING_OK', 'SHARD_RE', 'STAMP',
+    'STAT_DECODE', 'STOP_WAIT_S', 'SWITCH_FILE', 'THEROCK_INDEX',
+    'THEROCK_VERSION', 'TUI_WHEELS', 'UPDATE_EXIT', 'VALIDATED_CC',
+    'VBUILD', 'VERIFIED', 'VEXE', 'VS2026_HIP_HINT',
+    'VSTAMP', 'WIN', '_number', 'annotations',
+    'argparse', 'ask', 'ctypes', 'fail',
+    'importlib', 'json', 'math', 'ok',
+    'os', 'platform', 'qwen_moe_key', 'qwen_moe_model',
+    'qwen_moe_pack_mtp', 're', 'run', 'say',
+    'shlex', 'shutil', 'signal', 'socket',
+    'step', 'struct', 'subprocess', 'sys',
+    'tempfile', 'time', 'warn',
+]
 
 WIN = S.WIN
 ME = "START-MNTQ.bat" if WIN else "./mntq.sh"      # how this is started, for the messages

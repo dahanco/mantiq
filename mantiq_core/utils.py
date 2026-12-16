@@ -23,9 +23,89 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Generic, TypeVar
 
 from .constants import *  # noqa: F401,F403  (constants, and the installer helpers they re-export)
+
+__all__ = [
+    'BENCH_MIN_ANSWER', 'BENCH_TOPICS', 'BUILD', 'BUILD_DIRS',
+    'CAL', 'CAL4', 'CAL_STORE', 'CD',
+    'CDS', 'CONTEXTS', 'CPF', 'CURL_RESUME',
+    'DEFAULT_CONTEXT', 'DFLASH', 'DL_JOBS', 'DL_STUCK',
+    'DRAFTS', 'DS4', 'DS4_35', 'DS4_ABL',
+    'DS4_ABL_ALIAS', 'DS4_ABL_MODEL_NAME', 'DS4_BY_HAND', 'DS4_CONTEXTS',
+    'DS4_DEFAULT_CONTEXT', 'DS4_DEFAULT_QUANT', 'DS4_EFFORT', 'DS4_EXE',
+    'DS4_EXL3', 'DS4_GGUF_MANIFEST', 'DS4_GGUF_MIN_CC', 'DS4_GGUF_PACK_TOOLS',
+    'DS4_KV_BYTES', 'DS4_MANIFEST', 'DS4_MEMORY_GB', 'DS4_MIN_CC',
+    'DS4_MNTQ', 'DS4_MODEL_NAME', 'DS4_PACK_TOOLS', 'DS4_PROFILE',
+    'DS4_QUANTS', 'DS4_RECOMMENDED_CONTEXT', 'DS4_SAMPLING', 'DS4_UD',
+    'DS4_UD_LISTED', 'EFFORT', 'EXE', 'EXL3_GGUF',
+    'FAMILIES', 'GGML_BACKENDS', 'GGUF_SAMPLING', 'GLM_ARCHS',
+    'GLM_PROFILE_LAYERS', 'Generic', 'HERE', 'HF',
+    'HIP_ARCHS', 'HIP_ARCHS_UNVALIDATED', 'HIP_ARCHS_WAVE64', 'KV_STREAMING',
+    'MAX_GPUS', 'ME', 'MI', 'MIN_CC',
+    'MM3', 'MM3_ALL_PLATFORMS', 'MM3_COMPANIONS', 'MM3_CONTEXTS',
+    'MM3_DEFAULT_CONTEXT', 'MM3_DIR', 'MM3_EFFORT', 'MM3_EXE',
+    'MM3_GGUF_MANIFEST', 'MM3_GGUF_MIN_CC', 'MM3_GGUF_PACK_TOOLS', 'MM3_INDEX_BYTES',
+    'MM3_KV_BYTES', 'MM3_KV_FORMAT', 'MM3_KV_RING', 'MM3_MANIFEST',
+    'MM3_MEMORY_GB', 'MM3_MIN_CC', 'MM3_MIN_CC_NOW', 'MM3_MODEL_NAME',
+    'MM3_PACK_TOOLS', 'MM3_PARALLEL_VRAM_SHARE', 'MM3_PROFILE', 'MM3_QUANTS',
+    'MM3_SAMPLING', 'MM3_TESTED_CONTEXT', 'MM3_TEST_CC_ENV', 'MM3_VISION_FILES',
+    'MM3_WIN_APU_KV_SHARE', 'MODELS', 'MODELS_BY_HAND', 'MODEL_NAME',
+    'MenuChoice', 'N', 'OLD_NAMES', 'PACKAGE_MODULES',
+    'PACK_FILES', 'PACK_SOURCES', 'PARALLEL_FAMILIES', 'PLE_TABLE_TYPES',
+    'PREFILL_BIG_RAM_GB', 'PREFILL_RISK_RAM_GB', 'PROBE_CU', 'PROFILE',
+    'PROFILES', 'PY_PACKAGES', 'Path', 'Q',
+    'QUANT_IN_NAME', 'QWEN', 'QWEN_ARCHS', 'QWEN_CONTEXTS',
+    'QWEN_DEFAULT_CONTEXT', 'QWEN_DISTILL', 'QWEN_DISTILL_FOLDER', 'QWEN_DISTILL_MANIFEST',
+    'QWEN_DISTILL_MODEL_NAME', 'QWEN_DISTILL_SHOWN', 'QWEN_EFFORT', 'QWEN_KV',
+    'QWEN_KV_BYTES', 'QWEN_MANIFEST', 'QWEN_MIN_CC', 'QWEN_MODEL_NAME',
+    'QWEN_MOE_MODELS', 'QWEN_PACK_TOOLS', 'QWEN_PROFILE', 'QWEN_SAMPLING',
+    'QWEN_SHOWN', 'QWEN_SMALL', 'QWEN_SMALL_CONTEXTS', 'QWEN_SMALL_FOLDER',
+    'QWEN_SMALL_KV_BYTES', 'QWEN_SMALL_MANIFEST', 'QWEN_SMALL_MODEL_NAME', 'QWEN_SMALL_QUANT',
+    'QWEN_SMALL_SHOWN', 'QWEN_TRACE', 'REPORT_LINES', 'RESTART_EXIT',
+    'ROOT', 'S', 'SAMPLING', 'SAMPLING_OK',
+    'SHARD_RE', 'STAMP', 'STAT_DECODE', 'STOP_WAIT_S',
+    'SWITCH_FILE', 'Sequence', 'T', 'THEROCK_INDEX',
+    'THEROCK_VERSION', 'TUI_WHEELS', 'TypeVar', 'UPDATE_EXIT',
+    'VALIDATED_CC', 'VBUILD', 'VERIFIED', 'VEXE',
+    'VS2026_HIP_HINT', 'VSTAMP', 'WIN', '_await_port_free',
+    '_number', 'add_profile', 'annotations', 'argparse',
+    'ask', 'ask_text', 'atomic_write_json', 'check_parallel',
+    'choose', 'choose_context', 'config_family', 'configs',
+    'configs_by_name', 'context_label', 'ctypes', 'dataclass',
+    'download_dir', 'ds4_seed_profile', 'end_pid', 'existing',
+    'exl3_folder_family', 'exl3_folder_files', 'extract_flag_int', 'extract_flag_str',
+    'fail', 'file_incomplete', 'fix_config_names', 'flag_value',
+    'folder_sampling', 'free_port', 'ggml_engine_label', 'ggml_expert_profile',
+    'gguf_has_mtp', 'gguf_has_tensor', 'gguf_head', 'gguf_metadata',
+    'gguf_quant_name', 'gguf_sampling', 'gguf_shards', 'gguf_tensor',
+    'glm_expert_profile', 'glm_files', 'glm_model_name', 'glm_pack_home',
+    'glm_sampling', 'glm_shard_dir', 'hf_name', 'hf_url',
+    'importlib', 'incomplete', 'is_exl3', 'is_ggml_engine',
+    'json', 'keep_args', 'keep_profile', 'llama_server_exe',
+    'local_first', 'local_shards', 'math', 'mem_gb',
+    'migrate_glm_pack', 'migrate_glm_profile', 'missing_packages', 'mntq_version',
+    'model_file_stem', 'model_files_missing', 'mtp_shard', 'mtp_sidecar',
+    'mtp_source', 'ok', 'old_names', 'opens_browser',
+    'opens_dashboard', 'os', 'own_sampling', 'own_template',
+    'pack_expert_count', 'pack_index_files', 'pack_source', 'pack_stale',
+    'parallel_of', 'parse_env', 'pick_cmake', 'platform',
+    'port_holders', 'port_is_free', 'present_menu', 'profile_dims',
+    'profile_experts', 'put_template', 'quant_of', 'qwen4_ple_gguf',
+    'qwen4_trunk_complete', 'qwen_expert_profile', 'qwen_moe_key', 'qwen_moe_model',
+    'qwen_moe_pack_mtp', 're', 'read_json', 'recommended_context',
+    'refresh_qwen_profiles', 'rename_programs', 'rotational', 'run',
+    'safetensors_short', 'say', 'set_arg', 'sha256_ok',
+    'shard_names', 'shard_set', 'shlex', 'shutil',
+    'signal', 'socket', 'stamp_pack', 'step',
+    'struct', 'subprocess', 'sys', 'tempfile',
+    'time', 'tool_version', 'tp_keepable', 'venv_tool',
+    'warn', 'write_expert_profile', 'zfs_arc_gb',
+]
 
 def atomic_write_json(path: Path, data: dict, indent: int = 1) -> None:
     """Write `data` as JSON to `path` atomically: a temporary file in the same directory, flushed and
@@ -183,7 +263,7 @@ def refresh_qwen_profiles(only: Path | None = None) -> bool:
             try:
                 p = subprocess.run([cfg.get("exe") or str(EXE), *cargs],
                                    cwd=cfg.get("cwd") or str(ROOT), env=env,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   capture_output=True,
                                    text=True, timeout=1800)
             except (OSError, ValueError, TypeError, subprocess.SubprocessError) as e:                   # no engine, no GPU: leave this model's profile alone
                 warn(f"{cfg_path.name}: the capture could not run ({e}); profile left unchanged")
@@ -198,7 +278,7 @@ def refresh_qwen_profiles(only: Path | None = None) -> bool:
         r = subprocess.run([sys.executable, str(ROOT / "tools" / "make_profile.py"), str(used),
                             "--base", str(profile), "--reorder", "--n-layer", str(dims[0]),
                             "--n-expert", str(dims[1]), "--out", str(new_profile)],
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                           capture_output=True, text=True)
         if r.returncode != 0 or profile_dims(new_profile) != dims:
             warn(f"{cfg_path.name}: the profile rebuild failed; profile left unchanged")
             failed += 1
@@ -429,6 +509,36 @@ def pick_cmake():
     return None
 
 
+T = TypeVar("T")
+
+
+@dataclass(frozen=True, slots=True)
+class MenuChoice(Generic[T]):
+    """One menu entry: its presentation row bound to the typed payload the menu returns.
+
+    The row is the (title, badge, description) triple choose() shows; `value` is what the caller gets
+    back for that row, so a row and its payload can never drift apart by index."""
+    value: T
+    title: str
+    badge: str | None = None
+    description: str | None = None
+
+    def row(self) -> tuple[str, str | None, str | None]:
+        """The (label, note, about) triple choose() presents."""
+        return (self.title, self.badge, self.description)
+
+
+def present_menu(title: str, subtitle: Sequence[str], choices: Sequence[MenuChoice[T]],
+                 default_value: T, auto_yes: bool) -> T:
+    """Ask with choose() over `choices` and return the chosen payload: the default is the choice whose
+    value equals `default_value` (the first choice when none does).  No caller arithmetic on indices."""
+    if not choices:
+        raise ValueError("present_menu needs at least one choice")
+    default_index = next((i for i, c in enumerate(choices) if c.value == default_value), 0)
+    pick = choose(title, list(subtitle), [c.row() for c in choices], default_index, auto_yes)
+    return choices[pick].value
+
+
 def choose(question: str, intro: list, options: list, default: int, yes: bool, outro: list = ()) -> int:
     """The answer's index among `options`, each (label, note or None, about or None): a menu on the setup's screen
     (tools/setup_tui.py; `about` shows under the highlighted one), else the numbered list and the number typed."""
@@ -615,6 +725,7 @@ def gguf_head(path: Path) -> tuple:
     architecture are read (gguf-py writes it first), so a folder of big files is scanned quickly.  ("", 0) when it
     is not a GGUF file or the key does not come early."""
     import struct
+
     from gguf_reader import GGUF_MAGIC, GGUF_META
     try:
         with open(path, "rb") as f:
@@ -1034,9 +1145,34 @@ def keep_args(old: list, new: list, flags: tuple) -> list:
     return kept
 
 
-def flag_value(args: list, flag: str):
-    """The value after `flag` in an argument list, or None."""
-    return args[args.index(flag) + 1] if flag in args[:-1] else None
+def extract_flag_str(args: Sequence[str], flag: str) -> str | None:
+    """The value of `flag` in an argument list, or None: `["--flag", "val"]` and `["--flag=val"]` both
+    read (the first occurrence wins, as the old args.index(flag) did).  A trailing bare flag has no
+    value and reads as absent."""
+    prefix = flag + "="
+    for i, arg in enumerate(args):
+        if arg == flag:
+            return args[i + 1] if i + 1 < len(args) else None
+        if arg.startswith(prefix):
+            return arg[len(prefix):]
+    return None
+
+
+def extract_flag_int(args: Sequence[str], flag: str, default: int | None = None) -> int | None:
+    """extract_flag_str as an int: the default when the flag is absent or its value is not a number
+    (a hand-edited config used to raise ValueError out of the setup's first lines)."""
+    value = extract_flag_str(args, flag)
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def flag_value(args: Sequence[str], flag: str) -> str | None:
+    """The value of `flag` in an argument list, or None (see extract_flag_str)."""
+    return extract_flag_str(args, flag)
 
 
 def tp_keepable(old: dict, pc: dict) -> bool:
@@ -1303,7 +1439,7 @@ def qwen4_ple_gguf(src: Path, files: list, types: tuple | None = PLE_TABLE_TYPES
     meta = gguf_metadata(src)
     head_dim = int(meta.get("qwen4exp.embedding_length_per_layer_input") or 0)
     off, siz = meta.get("qwen4exp.ple.head_offsets"), meta.get("qwen4exp.ple.head_vocab_sizes")
-    need_rows = max((o + s for o, s in zip(off or [], siz or [])), default=0)
+    need_rows = max((o + s for o, s in zip(off or [], siz or [], strict=False)), default=0)
 
     def usable(p: Path) -> bool:
         t = gguf_tensor(p, "per_layer_token_embd.weight")

@@ -78,22 +78,654 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
-# Backward-compatible re-exports: everything the monolithic mntq.py defined is
-# still reachable as mntq.<name> (serve/, tools/ and tests/ import it that way),
-# now defined in mantiq_core (see mantiq_core/__init__.py for the map).
-from mantiq_core.constants import _number  # noqa: F401
-from mantiq_core.constants import *  # noqa: F401,F403
-from mantiq_core.utils import _await_port_free  # noqa: F401
-from mantiq_core.utils import *  # noqa: F401,F403
-from mantiq_core.builder import _stamp_geometry, _sync_build_globals  # noqa: F401
-from mantiq_core.builder import *  # noqa: F401,F403
-from mantiq_core.hardware import *  # noqa: F401,F403
-from mantiq_core.downloader import *  # noqa: F401,F403
-from mantiq_core.runtime import *  # noqa: F401,F403
+from mantiq_core.builder import (  # noqa: F401
+    BuildPaths,
+    _stamp_geometry,
+    _sync_build_globals,
+    arch_setting,
+    build_step,
+    built_backend,
+    cached_generator,
+    cmake_steps,
+    cmdline,
+    compile_engine,
+    compile_engine_cpu,
+    compile_engine_hip,
+    compile_engine_metal,
+    compile_engine_vulkan,
+    compile_vision,
+    copy_hip_dlls,
+    cuda_lib_dirs,
+    engine_built,
+    engine_name,
+    exe_for_target,
+    find_nvcc,
+    get_build_paths,
+    hip_clang,
+    hip_toolchain,
+    nvcc_candidates,
+    nvcc_range,
+    path_unquoted,
+    pick_nvcc,
+    q4lite_exe,
+    refresh_engine,
+    select_build_backend,
+    shell_join,
+    toolchain_for,
+    toolkit_hint,
+    toolkit_root_defs,
+    tools_step,
+    vs_2026,
+    vs_env,
+    vulkan_sdk,
+)
 
-def choose_draft(a, pc: dict, inst: dict) -> str:
+# Re-exports (backward compatible): every symbol the monolithic mntq.py defined is still
+# reachable as mntq.<name>, now defined in mantiq_core (see mantiq_core/__init__.py for the
+# map).  Imports are explicit and grouped by defining module; __all__ below is the root
+# module's deterministic export list (core modules carry their own __all__ tables).
+from mantiq_core.constants import (  # noqa: F401
+    BENCH_MIN_ANSWER,
+    BENCH_TOPICS,
+    BUILD,
+    BUILD_DIRS,
+    CAL,
+    CAL4,
+    CAL_STORE,
+    CD,
+    CDS,
+    CONTEXTS,
+    CPF,
+    CURL_RESUME,
+    DEFAULT_CONTEXT,
+    DFLASH,
+    DL_JOBS,
+    DL_STUCK,
+    DRAFTS,
+    DS4,
+    DS4_35,
+    DS4_ABL,
+    DS4_ABL_ALIAS,
+    DS4_ABL_MODEL_NAME,
+    DS4_BY_HAND,
+    DS4_CONTEXTS,
+    DS4_DEFAULT_CONTEXT,
+    DS4_DEFAULT_QUANT,
+    DS4_EFFORT,
+    DS4_EXE,
+    DS4_EXL3,
+    DS4_GGUF_MANIFEST,
+    DS4_GGUF_MIN_CC,
+    DS4_GGUF_PACK_TOOLS,
+    DS4_KV_BYTES,
+    DS4_MANIFEST,
+    DS4_MEMORY_GB,
+    DS4_MIN_CC,
+    DS4_MNTQ,
+    DS4_MODEL_NAME,
+    DS4_PACK_TOOLS,
+    DS4_PROFILE,
+    DS4_QUANTS,
+    DS4_RECOMMENDED_CONTEXT,
+    DS4_SAMPLING,
+    DS4_UD,
+    DS4_UD_LISTED,
+    EFFORT,
+    EXE,
+    EXL3_GGUF,
+    FAMILIES,
+    GGML_BACKENDS,
+    GGUF_SAMPLING,
+    GLM_ARCHS,
+    GLM_PROFILE_LAYERS,
+    HERE,
+    HF,
+    HIP_ARCHS,
+    HIP_ARCHS_UNVALIDATED,
+    HIP_ARCHS_WAVE64,
+    KV_STREAMING,
+    MAX_GPUS,
+    ME,
+    MI,
+    MIN_CC,
+    MM3,
+    MM3_ALL_PLATFORMS,
+    MM3_COMPANIONS,
+    MM3_CONTEXTS,
+    MM3_DEFAULT_CONTEXT,
+    MM3_DIR,
+    MM3_EFFORT,
+    MM3_EXE,
+    MM3_GGUF_MANIFEST,
+    MM3_GGUF_MIN_CC,
+    MM3_GGUF_PACK_TOOLS,
+    MM3_INDEX_BYTES,
+    MM3_KV_BYTES,
+    MM3_KV_FORMAT,
+    MM3_KV_RING,
+    MM3_MANIFEST,
+    MM3_MEMORY_GB,
+    MM3_MIN_CC,
+    MM3_MIN_CC_NOW,
+    MM3_MODEL_NAME,
+    MM3_PACK_TOOLS,
+    MM3_PARALLEL_VRAM_SHARE,
+    MM3_PROFILE,
+    MM3_QUANTS,
+    MM3_SAMPLING,
+    MM3_TEST_CC_ENV,
+    MM3_TESTED_CONTEXT,
+    MM3_VISION_FILES,
+    MM3_WIN_APU_KV_SHARE,
+    MODEL_NAME,
+    MODELS,
+    MODELS_BY_HAND,
+    OLD_NAMES,
+    PACK_FILES,
+    PACK_SOURCES,
+    PACKAGE_MODULES,
+    PARALLEL_FAMILIES,
+    PLE_TABLE_TYPES,
+    PREFILL_BIG_RAM_GB,
+    PREFILL_RISK_RAM_GB,
+    PROBE_CU,
+    PROFILE,
+    PROFILES,
+    PY_PACKAGES,
+    QUANT_IN_NAME,
+    QWEN,
+    QWEN_ARCHS,
+    QWEN_CONTEXTS,
+    QWEN_DEFAULT_CONTEXT,
+    QWEN_DISTILL,
+    QWEN_DISTILL_FOLDER,
+    QWEN_DISTILL_MANIFEST,
+    QWEN_DISTILL_MODEL_NAME,
+    QWEN_DISTILL_SHOWN,
+    QWEN_EFFORT,
+    QWEN_KV,
+    QWEN_KV_BYTES,
+    QWEN_MANIFEST,
+    QWEN_MIN_CC,
+    QWEN_MODEL_NAME,
+    QWEN_MOE_MODELS,
+    QWEN_PACK_TOOLS,
+    QWEN_PROFILE,
+    QWEN_SAMPLING,
+    QWEN_SHOWN,
+    QWEN_SMALL,
+    QWEN_SMALL_CONTEXTS,
+    QWEN_SMALL_FOLDER,
+    QWEN_SMALL_KV_BYTES,
+    QWEN_SMALL_MANIFEST,
+    QWEN_SMALL_MODEL_NAME,
+    QWEN_SMALL_QUANT,
+    QWEN_SMALL_SHOWN,
+    QWEN_TRACE,
+    REPORT_LINES,
+    RESTART_EXIT,
+    ROOT,
+    SAMPLING,
+    SAMPLING_OK,
+    SHARD_RE,
+    STAMP,
+    STAT_DECODE,
+    STOP_WAIT_S,
+    SWITCH_FILE,
+    THEROCK_INDEX,
+    THEROCK_VERSION,
+    TUI_WHEELS,
+    UPDATE_EXIT,
+    VALIDATED_CC,
+    VBUILD,
+    VERIFIED,
+    VEXE,
+    VS2026_HIP_HINT,
+    VSTAMP,
+    WIN,
+    N,
+    Q,
+    S,
+    _number,
+    annotations,
+    ask,
+    fail,
+    ok,
+    qwen_moe_key,
+    qwen_moe_model,
+    qwen_moe_pack_mtp,
+    run,
+    say,
+    step,
+    warn,
+)
+from mantiq_core.downloader import (  # noqa: F401
+    base_template,
+    check_sha256,
+    choose_ds4_quant,
+    choose_mm3_quant,
+    curl_drops_auth,
+    disk_of,
+    drafter_step,
+    ds4_abl_engram_gb,
+    ds4_abl_engram_step,
+    ds4_abl_engram_there,
+    ds4_abl_recommended,
+    ds4_dir,
+    ds4_drafter_model,
+    ds4_drafter_step,
+    ds4_earlier,
+    ds4_gguf_model,
+    ds4_kv_gb,
+    ds4_link_engram,
+    ds4_memory_gb,
+    ds4_mntq_drafter_model,
+    ds4_mntq_published,
+    ds4_model,
+    ds4_model_step,
+    ds4_own_table,
+    ds4_pack_has_vision,
+    ds4_pack_step,
+    ds4_quant_drafter,
+    ds4_recommended_context,
+    ds4_shards,
+    ds4_share_step,
+    ds4_shared_tables,
+    ds4_table_dupes,
+    ds4_table_homes,
+    ds4_tier_files,
+    ds4_trim_files,
+    ds4_unused,
+    ds4_upgrade_drop,
+    ds4_upgrade_from,
+    ds4_upgrade_note,
+    ds4_upgrade_wanted,
+    ds4_vision_blocker,
+    ds4_vision_dir,
+    ds4_vision_model,
+    ds4_vision_step,
+    exl3_pack_step,
+    fetch,
+    fetch_files,
+    file_url,
+    hf_token,
+    import_catalog,
+    import_model,
+    linked_downloads,
+    mm3_companions_step,
+    mm3_context_limit,
+    mm3_context_notes,
+    mm3_dir,
+    mm3_gguf_entry,
+    mm3_gguf_model_step,
+    mm3_gguf_published,
+    mm3_kv_format,
+    mm3_kv_gb,
+    mm3_kv_vram_gb,
+    mm3_memory_gb,
+    mm3_model_step,
+    mm3_models,
+    mm3_own_dir,
+    mm3_own_step,
+    mm3_pack_has_vision,
+    mm3_pack_step,
+    mm3_recommended_context,
+    model_step,
+    offer_download,
+    pack_step,
+    qwen_dir,
+    qwen_entry,
+    qwen_kv_gb,
+    qwen_model_step,
+    qwen_moe_dir,
+    qwen_moe_entry,
+    qwen_moe_model_step,
+    qwen_moe_pack_step,
+    qwen_pack_step,
+    qwen_recommended_context,
+    qwen_vision_model,
+    qwen_vision_step,
+    sha256_checked,
+    share_file,
+    vision_encoder_ready,
+    vision_step,
+)
+from mantiq_core.hardware import (  # noqa: F401
+    Any,
+    _all_gpus_within_vram_limit,
+    _safe_query_gpus,
+    _safe_query_gpus_or_none,
+    _safe_total_system_memory_gb,
+    _total_vram_and_ram_gb,
+    apple_silicon,
+    apu_kind,
+    check_cpu_pc,
+    check_hip_pc,
+    check_metal_pc,
+    check_pc,
+    check_vulkan_pc,
+    choose_gpus,
+    gpu_env,
+    gpu_env_changes,
+    gpu_label,
+    hip_gpu_report,
+    hip_info,
+    hip_reserve_mib,
+    hip_unified_memory,
+    install_rocm,
+    metal_gpus,
+    mm3_gpus,
+    mm3_min_cc,
+    oomd_active,
+    p2p_pairs,
+    rocm_devel_links,
+    rocm_devices_missing,
+    rocm_pip,
+    rocm_report,
+    rocm_sdk,
+    rocm_sdk_site,
+    vulkan_glslc,
+    vulkan_loader,
+    windows_rocm,
+)
+from mantiq_core.runtime import (  # noqa: F401
+    add_dense_model,
+    after_server,
+    bench,
+    bench_chat,
+    bench_decode_mean,
+    bench_exe,
+    bench_gen_line,
+    bench_reply,
+    busy_gpus,
+    calibrate_config,
+    calibrate_ds4_config,
+    delete_model_now,
+    dense_draft_for,
+    drafter_file,
+    drafting_choice,
+    ds4_tuned,
+    external_server_command,
+    first_start_hardware_calibration,
+    hardware_key,
+    keep_drafting,
+    last_line,
+    load_calibrations,
+    needs_prefill_calibration,
+    needs_speed_calibration,
+    prefill_calibration,
+    prefill_tips,
+    qwen_decode_rate,
+    qwen_draft_calibration,
+    report,
+    run_server,
+    saved_calibration,
+    serve_no_model,
+    serve_on_screen,
+    server_command,
+    setup_screen,
+    skip_start_calibrations,
+    speed_calibration,
+    speed_calibration_ds4,
+    speed_lines,
+    stale_tuning,
+    start,
+    start_llama,
+    stop_signals,
+    unattended_start,
+    write_config,
+    write_config_ds4,
+    write_config_mm3,
+    write_config_qwen,
+    write_config_qwen_moe,
+    write_run_script,
+)
+from mantiq_core.utils import (  # noqa: F401
+    Generic,
+    MenuChoice,
+    Sequence,
+    T,
+    TypeVar,
+    _await_port_free,
+    add_profile,
+    ask_text,
+    atomic_write_json,
+    check_parallel,
+    choose,
+    choose_context,
+    config_family,
+    configs,
+    configs_by_name,
+    context_label,
+    download_dir,
+    ds4_seed_profile,
+    end_pid,
+    existing,
+    exl3_folder_family,
+    exl3_folder_files,
+    extract_flag_int,
+    extract_flag_str,
+    file_incomplete,
+    fix_config_names,
+    flag_value,
+    folder_sampling,
+    free_port,
+    ggml_engine_label,
+    ggml_expert_profile,
+    gguf_has_mtp,
+    gguf_has_tensor,
+    gguf_head,
+    gguf_metadata,
+    gguf_quant_name,
+    gguf_sampling,
+    gguf_shards,
+    gguf_tensor,
+    glm_expert_profile,
+    glm_files,
+    glm_model_name,
+    glm_pack_home,
+    glm_sampling,
+    glm_shard_dir,
+    hf_name,
+    hf_url,
+    incomplete,
+    is_exl3,
+    is_ggml_engine,
+    keep_args,
+    keep_profile,
+    llama_server_exe,
+    local_first,
+    local_shards,
+    mem_gb,
+    migrate_glm_pack,
+    migrate_glm_profile,
+    missing_packages,
+    mntq_version,
+    model_file_stem,
+    model_files_missing,
+    mtp_shard,
+    mtp_sidecar,
+    mtp_source,
+    old_names,
+    opens_browser,
+    opens_dashboard,
+    own_sampling,
+    own_template,
+    pack_expert_count,
+    pack_index_files,
+    pack_source,
+    pack_stale,
+    parallel_of,
+    parse_env,
+    pick_cmake,
+    port_holders,
+    port_is_free,
+    present_menu,
+    profile_dims,
+    profile_experts,
+    put_template,
+    quant_of,
+    qwen4_ple_gguf,
+    qwen4_trunk_complete,
+    qwen_expert_profile,
+    read_json,
+    recommended_context,
+    refresh_qwen_profiles,
+    rename_programs,
+    rotational,
+    safetensors_short,
+    set_arg,
+    sha256_ok,
+    shard_names,
+    shard_set,
+    stamp_pack,
+    tool_version,
+    tp_keepable,
+    venv_tool,
+    write_expert_profile,
+    zfs_arc_gb,
+)
+
+__all__ = [
+    'Any', 'BENCH_MIN_ANSWER', 'BENCH_TOPICS', 'BUILD',
+    'BUILD_DIRS', 'BuildPaths', 'CAL', 'CAL4',
+    'CAL_STORE', 'CD', 'CDS', 'CONTEXTS',
+    'CPF', 'CURL_RESUME', 'DEFAULT_CONTEXT', 'DFLASH',
+    'DL_JOBS', 'DL_STUCK', 'DRAFTS', 'DS4',
+    'DS4_35', 'DS4_ABL', 'DS4_ABL_ALIAS', 'DS4_ABL_MODEL_NAME',
+    'DS4_BY_HAND', 'DS4_CONTEXTS', 'DS4_DEFAULT_CONTEXT', 'DS4_DEFAULT_QUANT',
+    'DS4_EFFORT', 'DS4_EXE', 'DS4_EXL3', 'DS4_GGUF_MANIFEST',
+    'DS4_GGUF_MIN_CC', 'DS4_GGUF_PACK_TOOLS', 'DS4_KV_BYTES', 'DS4_MANIFEST',
+    'DS4_MEMORY_GB', 'DS4_MIN_CC', 'DS4_MNTQ', 'DS4_MODEL_NAME',
+    'DS4_PACK_TOOLS', 'DS4_PROFILE', 'DS4_QUANTS', 'DS4_RECOMMENDED_CONTEXT',
+    'DS4_SAMPLING', 'DS4_UD', 'DS4_UD_LISTED', 'EFFORT',
+    'EXE', 'EXL3_GGUF', 'FAMILIES', 'GGML_BACKENDS',
+    'GGUF_SAMPLING', 'GLM_ARCHS', 'GLM_PROFILE_LAYERS', 'Generic',
+    'HERE', 'HF', 'HIP_ARCHS', 'HIP_ARCHS_UNVALIDATED',
+    'HIP_ARCHS_WAVE64', 'KV_STREAMING', 'MAX_GPUS', 'ME',
+    'MI', 'MIN_CC', 'MM3', 'MM3_ALL_PLATFORMS',
+    'MM3_COMPANIONS', 'MM3_CONTEXTS', 'MM3_DEFAULT_CONTEXT', 'MM3_DIR',
+    'MM3_EFFORT', 'MM3_EXE', 'MM3_GGUF_MANIFEST', 'MM3_GGUF_MIN_CC',
+    'MM3_GGUF_PACK_TOOLS', 'MM3_INDEX_BYTES', 'MM3_KV_BYTES', 'MM3_KV_FORMAT',
+    'MM3_KV_RING', 'MM3_MANIFEST', 'MM3_MEMORY_GB', 'MM3_MIN_CC',
+    'MM3_MIN_CC_NOW', 'MM3_MODEL_NAME', 'MM3_PACK_TOOLS', 'MM3_PARALLEL_VRAM_SHARE',
+    'MM3_PROFILE', 'MM3_QUANTS', 'MM3_SAMPLING', 'MM3_TESTED_CONTEXT',
+    'MM3_TEST_CC_ENV', 'MM3_VISION_FILES', 'MM3_WIN_APU_KV_SHARE', 'MODELS',
+    'MODELS_BY_HAND', 'MODEL_NAME', 'MenuChoice', 'N',
+    'OLD_NAMES', 'PACKAGE_MODULES', 'PACK_FILES', 'PACK_SOURCES',
+    'PARALLEL_FAMILIES', 'PLE_TABLE_TYPES', 'PREFILL_BIG_RAM_GB', 'PREFILL_RISK_RAM_GB',
+    'PROBE_CU', 'PROFILE', 'PROFILES', 'PY_PACKAGES',
+    'Path', 'Q', 'QUANT_IN_NAME', 'QWEN',
+    'QWEN_ARCHS', 'QWEN_CONTEXTS', 'QWEN_DEFAULT_CONTEXT', 'QWEN_DISTILL',
+    'QWEN_DISTILL_FOLDER', 'QWEN_DISTILL_MANIFEST', 'QWEN_DISTILL_MODEL_NAME', 'QWEN_DISTILL_SHOWN',
+    'QWEN_EFFORT', 'QWEN_KV', 'QWEN_KV_BYTES', 'QWEN_MANIFEST',
+    'QWEN_MIN_CC', 'QWEN_MODEL_NAME', 'QWEN_MOE_MODELS', 'QWEN_PACK_TOOLS',
+    'QWEN_PROFILE', 'QWEN_SAMPLING', 'QWEN_SHOWN', 'QWEN_SMALL',
+    'QWEN_SMALL_CONTEXTS', 'QWEN_SMALL_FOLDER', 'QWEN_SMALL_KV_BYTES', 'QWEN_SMALL_MANIFEST',
+    'QWEN_SMALL_MODEL_NAME', 'QWEN_SMALL_QUANT', 'QWEN_SMALL_SHOWN', 'QWEN_TRACE',
+    'REPORT_LINES', 'RESTART_EXIT', 'ROOT', 'S',
+    'SAMPLING', 'SAMPLING_OK', 'SHARD_RE', 'STAMP',
+    'STAT_DECODE', 'STOP_WAIT_S', 'SWITCH_FILE', 'Sequence',
+    'SetupContext', 'T', 'THEROCK_INDEX', 'THEROCK_VERSION',
+    'TUI_WHEELS', 'TypeVar', 'UPDATE_EXIT', 'VALIDATED_CC',
+    'VBUILD', 'VERIFIED', 'VEXE', 'VS2026_HIP_HINT',
+    'VSTAMP', 'WIN', '_all_gpus_within_vram_limit', '_await_port_free',
+    '_console_window', '_finalize_glm_setup', '_number', '_offer_drafting_measure',
+    '_resolve_models_directory', '_resolve_previous_config', '_safe_query_gpus', '_safe_query_gpus_or_none',
+    '_safe_total_system_memory_gb', '_stamp_geometry', '_sync_build_globals', '_total_vram_and_ram_gb',
+    'add_dense_model', 'add_glm_model_flow', 'add_model_flow', 'add_model_setup',
+    'add_profile', 'after_server', 'annotations', 'apple_silicon',
+    'apu_kind', 'arch_setting', 'argparse', 'ask',
+    'ask_text', 'atomic_write_json', 'base_template', 'bench',
+    'bench_chat', 'bench_decode_mean', 'bench_exe', 'bench_gen_line',
+    'bench_reply', 'build_step', 'built_backend', 'busy_gpus',
+    'cached_generator', 'calibrate_config', 'calibrate_ds4_config', 'check_cpu_pc',
+    'check_hip_pc', 'check_metal_pc', 'check_parallel', 'check_pc',
+    'check_sha256', 'check_vulkan_pc', 'choose', 'choose_context',
+    'choose_draft', 'choose_ds4_quant', 'choose_family', 'choose_gpus',
+    'choose_mm3_quant', 'choose_model', 'cmake_steps', 'cmdline',
+    'compile_engine', 'compile_engine_cpu', 'compile_engine_hip', 'compile_engine_metal',
+    'compile_engine_vulkan', 'compile_vision', 'config_family', 'configs',
+    'configs_by_name', 'context_label', 'copy_hip_dlls', 'ctypes',
+    'cuda_lib_dirs', 'curl_drops_auth', 'dataclass', 'delete_model_now',
+    'dense_draft_for', 'disk_of', 'download_dir', 'drafter_file',
+    'drafter_step', 'drafting_choice', 'ds4_abl_engram_gb', 'ds4_abl_engram_step',
+    'ds4_abl_engram_there', 'ds4_abl_recommended', 'ds4_dir', 'ds4_drafter_model',
+    'ds4_drafter_step', 'ds4_earlier', 'ds4_gguf_model', 'ds4_kv_gb',
+    'ds4_link_engram', 'ds4_memory_gb', 'ds4_mntq_drafter_model', 'ds4_mntq_published',
+    'ds4_model', 'ds4_model_step', 'ds4_own_table', 'ds4_pack_has_vision',
+    'ds4_pack_step', 'ds4_quant_drafter', 'ds4_recommended_context', 'ds4_seed_profile',
+    'ds4_shards', 'ds4_share_step', 'ds4_shared_tables', 'ds4_table_dupes',
+    'ds4_table_homes', 'ds4_tier_files', 'ds4_trim_files', 'ds4_tuned',
+    'ds4_unused', 'ds4_upgrade_drop', 'ds4_upgrade_from', 'ds4_upgrade_note',
+    'ds4_upgrade_wanted', 'ds4_vision_blocker', 'ds4_vision_dir', 'ds4_vision_model',
+    'ds4_vision_step', 'end_pid', 'engine_built', 'engine_name',
+    'exe_for_target', 'existing', 'exl3_folder_family', 'exl3_folder_files',
+    'exl3_pack_step', 'external_server_command', 'extract_flag_int', 'extract_flag_str',
+    'fail', 'fetch', 'fetch_files', 'field',
+    'file_incomplete', 'file_url', 'find_nvcc', 'first_start_hardware_calibration',
+    'fix_config_names', 'flag_value', 'folder_sampling', 'free_port',
+    'get_build_paths', 'ggml_engine_label', 'ggml_expert_profile', 'gguf_has_mtp',
+    'gguf_has_tensor', 'gguf_head', 'gguf_metadata', 'gguf_quant_name',
+    'gguf_sampling', 'gguf_shards', 'gguf_tensor', 'glm_expert_profile',
+    'glm_files', 'glm_model_name', 'glm_pack_home', 'glm_sampling',
+    'glm_shard_dir', 'gpu_env', 'gpu_env_changes', 'gpu_label',
+    'hardware_key', 'hf_name', 'hf_token', 'hf_url',
+    'hip_clang', 'hip_gpu_report', 'hip_info', 'hip_reserve_mib',
+    'hip_toolchain', 'hip_unified_memory', 'import_catalog', 'import_model',
+    'importlib', 'incomplete', 'install_rocm', 'is_exl3',
+    'is_ggml_engine', 'json', 'keep_args', 'keep_drafting',
+    'keep_profile', 'last_line', 'linked_downloads', 'llama_server_exe',
+    'load_calibrations', 'local_first', 'local_shards', 'main',
+    'math', 'mem_gb', 'metal_gpus', 'migrate_glm_pack',
+    'migrate_glm_profile', 'missing_packages', 'mm3_companions_step', 'mm3_context_limit',
+    'mm3_context_notes', 'mm3_dir', 'mm3_gguf_entry', 'mm3_gguf_model_step',
+    'mm3_gguf_published', 'mm3_gpus', 'mm3_kv_format', 'mm3_kv_gb',
+    'mm3_kv_vram_gb', 'mm3_memory_gb', 'mm3_min_cc', 'mm3_model_step',
+    'mm3_models', 'mm3_own_dir', 'mm3_own_step', 'mm3_pack_has_vision',
+    'mm3_pack_step', 'mm3_recommended_context', 'mntq_version', 'model_file_stem',
+    'model_files_missing', 'model_option', 'model_step', 'mtp_shard',
+    'mtp_sidecar', 'mtp_source', 'needs_prefill_calibration', 'needs_speed_calibration',
+    'normalize_model_names', 'nvcc_candidates', 'nvcc_range', 'offer_download',
+    'ok', 'old_names', 'oomd_active', 'open_start_terminal',
+    'opens_browser', 'opens_dashboard', 'os', 'own_sampling',
+    'own_template', 'p2p_pairs', 'pack_expert_count', 'pack_index_files',
+    'pack_source', 'pack_stale', 'pack_step', 'parallel_of',
+    'parse_env', 'path_unquoted', 'pick_cmake', 'pick_nvcc',
+    'platform', 'port_holders', 'port_is_free', 'prefill_calibration',
+    'prefill_tips', 'present_menu', 'profile_dims', 'profile_experts',
+    'put_template', 'q4lite_exe', 'quant_of', 'qwen4_ple_gguf',
+    'qwen4_trunk_complete', 'qwen_decode_rate', 'qwen_dir', 'qwen_draft_calibration',
+    'qwen_entry', 'qwen_expert_profile', 'qwen_kv_gb', 'qwen_model_step',
+    'qwen_moe_dir', 'qwen_moe_entry', 'qwen_moe_key', 'qwen_moe_model',
+    'qwen_moe_model_step', 'qwen_moe_pack_mtp', 'qwen_moe_pack_step', 'qwen_pack_step',
+    'qwen_recommended_context', 'qwen_vision_model', 'qwen_vision_step', 're',
+    'read_json', 'recommended_context', 'refresh_engine', 'refresh_qwen_profiles',
+    'rename_programs', 'report', 'rocm_devel_links', 'rocm_devices_missing',
+    'rocm_pip', 'rocm_report', 'rocm_sdk', 'rocm_sdk_site',
+    'rotational', 'run', 'run_server', 'safetensors_short',
+    'saved_calibration', 'say', 'select_build_backend', 'serve_no_model',
+    'serve_on_screen', 'server_command', 'set_arg', 'set_up',
+    'set_up_and_serve', 'set_up_ds4', 'set_up_mm3', 'set_up_qwen',
+    'set_up_qwen_moe', 'setup_screen', 'sha256_checked', 'sha256_ok',
+    'shard_names', 'shard_set', 'share_file', 'shell_join',
+    'shlex', 'shutil', 'signal', 'skip_start_calibrations',
+    'socket', 'speed_calibration', 'speed_calibration_ds4', 'speed_lines',
+    'stale_tuning', 'stamp_pack', 'start', 'start_llama',
+    'step', 'stop_signals', 'struct', 'subprocess',
+    'sys', 'tempfile', 'time', 'tool_version',
+    'toolchain_for', 'toolkit_hint', 'toolkit_root_defs', 'tools_step',
+    'tp_keepable', 'unattended_start', 'venv_tool', 'vision_encoder_ready',
+    'vision_step', 'vs_2026', 'vs_env', 'vulkan_glslc',
+    'vulkan_loader', 'vulkan_sdk', 'warn', 'windows_rocm',
+    'write_config', 'write_config_ds4', 'write_config_mm3', 'write_config_qwen',
+    'write_config_qwen_moe', 'write_expert_profile', 'write_run_script', 'zfs_arc_gb',
+]
+
+def choose_draft(a: argparse.Namespace, pc: dict, inst: dict) -> str:
     """"mtp" (the model's own MTP block; the default) or "dflash2" (a DFlash2 drafter, downloaded in step 5): --draft,
     else asked - the earlier setup's answer is the default.  AMD (HIP) setups keep MTP, except one Ryzen AI Max APU
     (hip_unified_memory: Strix / Gorgon Halo), where DFlash2 is measured (a Radeon 8060S with every expert in its
@@ -110,28 +742,36 @@ def choose_draft(a, pc: dict, inst: dict) -> str:
         return "mtp"
     if pc.get("backend") != "hip" and pc.get("archs") and min(int(x) for x in pc["archs"]) < 80:
         return "mtp"
-    default = inst.get("draft") if inst.get("draft") in DRAFTS else "mtp"
+    default: str = inst.get("draft") if inst.get("draft") in DRAFTS else "mtp"
     metal = pc.get("backend") == "metal"
     ggml = is_ggml_engine(pc.get("backend"))
-    mtp_where = ("" if ggml else
-                 " It drafts on this one GPU (an APU that holds the model in its memory)." if one_apu else
-                 " On two GPUs or more; one GPU decodes without drafting.")
-    rows = [("the model's MTP block", "default",
-             "The model's own draft block guesses the next token, which the model then checks." + mtp_where),
-            (f"a DFlash2 drafter (download {DFLASH['bytes'] / 1e9:.1f} GB from Hugging Face)", None,
-             "A small drafter made for GLM-5.3-Flash drafts up to 7 tokens a round, which the model then checks: the "
-             + ("same answers either way. Not measured on a Mac: which one is faster is yours to try. " if metal else
-             "same answers either way. Not measured on " + ggml_engine_label(pc.get("backend")) +
-             ": which one is faster is yours to try. " if ggml else
-             "same answers, faster. Mantiq-L: +44% on nine GPUs and +12% on two against the MTP block, +19% on one RTX 3090. A speed "
-             "calibration then measures it against the MTP block on this PC (5-20 minutes) and keeps it only if it "
-             "is faster here. ") + f"The drafter's license is {DFLASH['license']}: non-commercial use only.")]
-    pick = choose("Drafting?", ["How the model drafts tokens ahead (the answers are the same either way):"], rows,
-                  DRAFTS.index(default), a.yes)
-    return DRAFTS[pick]
+    if ggml:
+        mtp_where = ""
+    elif one_apu:
+        mtp_where = " It drafts on this one GPU (an APU that holds the model in its memory)."
+    else:
+        mtp_where = " On two GPUs or more; one GPU decodes without drafting."
+    if metal:
+        dflash_note = "same answers either way. Not measured on a Mac: which one is faster is yours to try. "
+    elif ggml:
+        dflash_note = ("same answers either way. Not measured on " + ggml_engine_label(pc.get("backend")) +
+                       ": which one is faster is yours to try. ")
+    else:
+        dflash_note = ("same answers, faster. Mantiq-L: +44% on nine GPUs and +12% on two against the MTP block, "
+                       "+19% on one RTX 3090. A speed calibration then measures it against the MTP block on this PC "
+                       "(5-20 minutes) and keeps it only if it is faster here. ")
+    choices = [
+        MenuChoice("mtp", "the model's MTP block", "default",
+                   "The model's own draft block guesses the next token, which the model then checks." + mtp_where),
+        MenuChoice("dflash2", f"a DFlash2 drafter (download {DFLASH['bytes'] / 1e9:.1f} GB from Hugging Face)", None,
+                   "A small drafter made for GLM-5.3-Flash drafts up to 7 tokens a round, which the model then "
+                   f"checks: the {dflash_note}The drafter's license is {DFLASH['license']}: non-commercial use only."),
+    ]
+    return present_menu("Drafting?", ["How the model drafts tokens ahead (the answers are the same either way):"],
+                        choices, default, a.yes)
 
 
-def choose_family(a, prev: dict) -> tuple:
+def choose_family(a: argparse.Namespace, prev: dict) -> tuple[str, str | None]:
     """("glm" | "deepseek" | "minimax" | "qwen", the qwen family's key or None): what the options say (--model,
     --gguf-dir, --draft), else asked - the model set up before is the default, and a first setup's is Qwen-3.8-35B-A3B
     (Distill), the list's first.  The qwen family has three published models, told apart by the key: the distill's
@@ -151,6 +791,7 @@ def choose_family(a, prev: dict) -> tuple:
         return "glm", None
     if a.model_dir:                                    # (an EXL3 folder of GLM or MiniMax; else DeepSeek's files)
         return (exl3_folder_family(a.model_dir) or "deepseek"), None
+    default: tuple[str, str | None]
     if prev and config_family(prev) == "qwen":
         model = qwen_moe_model(prev)
         default = ("qwen", QWEN_MOE_MODELS[model]["key"] if model else "q5_k_m")
@@ -158,29 +799,26 @@ def choose_family(a, prev: dict) -> tuple:
         default = (config_family(prev), None)
     else:
         default = ("qwen", QWEN_DISTILL)               # (a first setup: the list's first, preselected)
-    try:
-        have = sum(g["vram_gb"] for g in S.gpus() if g.get("vram_gb")) + mem_gb()[0]
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):  # noqa: BLE001 - no NVIDIA tools: no figure for this PC
-        have = None
+    have = _total_vram_and_ram_gb()   # (no reading from the tools: no figure for this PC)
     here = f" (this PC: {have:.0f} GB)" if have else ""
     distill, small, cyber = qwen_moe_entry(QWEN_DISTILL), qwen_moe_entry(QWEN_SMALL), qwen_entry()
-    rows = [(Q.shown("qwen", QWEN_DISTILL, distill["download_gb"]), "new",
+    choices = [MenuChoice(("qwen", QWEN_DISTILL), Q.shown("qwen", QWEN_DISTILL, distill["download_gb"]), "new",
              f"{QWEN_DISTILL_SHOWN}: 35B, 8 of 256 experts a token - the list's first and a first setup's default; "
              "empero-ai's distillation of Qwen3.8-35B-A3B (Apache-2.0) in its own GGUF, on Mantiq's own Qwen path; "
              f"NVIDIA from V100 on or AMD, Linux or Windows; the whole model in about {distill['memory_gb']:.0f} GB of "
              f"VRAM and RAM together{here}, with less the others read from the SSD; tool calls, its thinking levels and "
              "up to a 256K context; text only."),
-            (Q.shown("qwen", QWEN_SMALL_QUANT, small["download_gb"]), "new",
+            MenuChoice(("qwen", QWEN_SMALL_QUANT), Q.shown("qwen", QWEN_SMALL_QUANT, small["download_gb"]), "new",
              f"{QWEN_SMALL_SHOWN}: 35B, 8 of 256 experts a token - the list's smallest; "
              "EschaLabs' Qwen3.5/3.6-MoE fine-tune (Apache-2.0) in peasantsmith's GGUF, on Mantiq's own Qwen path; "
              f"NVIDIA from V100 on or AMD, Linux or Windows; the whole model in about {small['memory_gb']:.0f} GB of "
              f"VRAM and RAM together{here}, with less the others read from the SSD; tool calls, its thinking levels and "
              "up to a 256K context; text only."),
-            ("GLM-5.3-Flash", None,
+            MenuChoice(("glm", None), "GLM-5.3-Flash", None,
              "Z.ai's GLM-5.3-Flash in Mantiq's GGUF quants (GLM-5.3-Flash-Maya-S to -Mantiq-L, 95-156 GB) or "
              "turboderp's EXL3 quants: from one GPU up, the experts that do not fit in VRAM from RAM and the SSD; "
              "NVIDIA (AMD: experimental); pictures with its vision encoder."),
-            (DS4, "experimental",
+            MenuChoice(("deepseek", None), DS4, "experimental",
              "DeepSeek's DeepSeek-V4.1-Flash-1017 (748B) on its own engine: unsloth's GGUF (UD-Q8_K_XL, 508 GB; "
              "NVIDIA from V100 on or AMD, Linux or Windows), orcarouter's abliterated one (Mix-128G or "
              "Mix-256G, its refusals removed) or LibertAIDAI's EXL3 quants at 2.9 or "
@@ -188,7 +826,7 @@ def choose_family(a, prev: dict) -> tuple:
              "pictures from RTX 30 / A100 on); "
              f"fast with about {DS4_MEMORY_GB} GB of VRAM and RAM together{here}, with less the experts that do not "
              "fit are read from the SSD; tensor parallel across pairs of equal GPUs, a 256K context."),
-            (MM3, "new",
+            MenuChoice(("minimax", None), MM3, "new",
              "MiniMax's MiniMax-M3.1-Flash (428B, 23B active per token) on its own engine: Mia-AiLab's EXL3 quant at "
              f"3.5 bits (197 GB); NVIDIA {mm3_gpus()}{' on Linux and Windows (Windows: new)' if MM3_ALL_PLATFORMS else ' on Linux'}; about "
              f"{MM3_MEMORY_GB} GB of VRAM and RAM together{here}; the layers split across the GPUs, the experts that "
@@ -196,18 +834,15 @@ def choose_family(a, prev: dict) -> tuple:
              "up to a 1M context" + ("; or Mantiq's own GGUF quants (MiniMax-M3.1-Flash-Mantiq-XS ~93 GB, -Mantiq-S ~122 "
                                      "GB: NVIDIA from V100 on and AMD)"
                                      if any(map(mm3_gguf_published, ("gguf-xs", "gguf-s"))) else "") + "."),
-            (Q.shown("qwen", "q5_k_m", cyber["download_gb"]), "new",
+            MenuChoice(("qwen", "q5_k_m"), Q.shown("qwen", "q5_k_m", cyber["download_gb"]), "new",
              f"{QWEN_SHOWN}: 180B, 10 of 512 experts a token; Blackfrost-AI's cybersecurity fine-tune of Qwen3.8-Flash-Next "
              "in peasantsmith's GGUF, on Mantiq's own Qwen path; NVIDIA from V100 on or AMD, Linux or Windows; all its "
              f"experts in about {cyber['memory_gb']:.0f} GB of VRAM and RAM together{here}, with less the others "
              "read from the SSD; tool calls, its three reasoning efforts, MTP drafting, up to a 256K context; text only.")]
-    picks = [("qwen", QWEN_DISTILL), ("qwen", QWEN_SMALL_QUANT), ("glm", None), ("deepseek", None), ("minimax", None),
-             ("qwen", "q5_k_m")]
-    pick = choose("Model?", ["Which model to set up:"], rows, picks.index(default), a.yes)
-    return picks[pick]
+    return present_menu("Model?", ["Which model to set up:"], choices, default, a.yes)
 
 
-def choose_model(a, models: Path, inst: dict) -> tuple:
+def choose_model(a: argparse.Namespace, models: Path, inst: dict) -> tuple:
     """("download", one of MODELS) or ("local", the model's first .gguf file): --gguf-dir, --model, else asked among
     the downloads - the earlier download is the default.  ("exl3", the folder): --model-dir naming an EXL3 folder of
     GLM-5.3-Flash."""
@@ -230,80 +865,101 @@ def choose_model(a, models: Path, inst: dict) -> tuple:
             and not (metal and is_exl3(q))]   # (a chosen-by-hand download: only where it is installed; Metal: GGUFs)
     # cards of 24 GB or less: Mantiq-S24 (its 4-bit attention leaves ~1.5 GB more of the card for experts - decode about
     # 14% faster there), else Mantiq-S
-    try:
-        cards = [g for g in S.gpus() if g.get("vram_gb")]
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):  # noqa: BLE001 - no NVIDIA tools (AMD): no card-based recommendation
-        cards = []
-    rec = "Mantiq-S24" if cards and all(g["vram_gb"] <= 24.5 for g in cards) and "Mantiq-S24" in MODELS else opts[0]
+    rec = "Mantiq-S24" if _all_gpus_within_vram_limit(24.5) and "Mantiq-S24" in MODELS else opts[0]
     default = inst["quant"] if inst.get("quant") in MODELS else rec
-    rows = []
+    choices: list[MenuChoice[str]] = []
     for q in opts:
         m, d = MODELS[q], download_dir(models, q)
         have = all(p.exists() for p in local_shards(m, d))
-        rows.append((f"{Q.shown('glm', q)}: " + (f"downloaded, in {d}" if have else
-                                                 f"download {m['download_gb']:.1f} GB from Hugging Face"),
-                     ("recommended for cards of 24 GB or less" if q == "Mantiq-S24" else "recommended") if q == rec
-                     else "experimental" if is_exl3(q) else None, m["about"]))
-    pick = choose("Which GLM-5.3-Flash?", ["The model to download (GLM-5.3-Flash GGUF files you already have: "
-                                           "--gguf-dir <file or folder>):"], rows, opts.index(default), a.yes)
-    return "download", opts[pick]
+        title = f"{Q.shown('glm', q)}: " + (f"downloaded, in {d}" if have else
+                                            f"download {m['download_gb']:.1f} GB from Hugging Face")
+        if q == rec:
+            badge = "recommended for cards of 24 GB or less" if q == "Mantiq-S24" else "recommended"
+        elif is_exl3(q):
+            badge = "experimental"
+        else:
+            badge = None
+        choices.append(MenuChoice(q, title, badge, str(m["about"])))
+    return "download", present_menu("Which GLM-5.3-Flash?",
+                                    ["The model to download (GLM-5.3-Flash GGUF files you already have: "
+                                     "--gguf-dir <file or folder>):"], choices, default, a.yes)
 
 
-def set_up(a, prev: dict) -> Path | None:
-    """Steps 1-8, then the tuning: the config written, or None when the model was not downloaded.  `prev`: the
-    config of the setup before (its answers are the defaults).  The model comes first: GLM-5.3-Flash or DeepSeek-V4.1-
-    Flash-1017 (set_up_ds4), each then with the answers of its own setup before."""
-    family, qkey = choose_family(a, prev)
-    check_parallel(a, family)
-    model = qwen_moe_key(qkey) if family == "qwen" else None
+@dataclass
+class SetupContext:
+    """One setup run's resolved state: the parsed args, the previous config its answers come from, and
+    what the PC check found.  The set_up* pipelines build one of these instead of threading loose locals
+    (inst, prev_args, pc, metal...) through their stages."""
+    args: argparse.Namespace
+    prev: dict
+    family: str = ""
+    qwen_model: str | None = None
+    pc_info: dict | None = None
+    is_ggml_backend: bool = False
+
+    @property
+    def installer_meta(self) -> dict:
+        """The previous config's installer record ({} when it has none)."""
+        return self.prev.get("installer") or {}
+
+    @property
+    def prev_args(self) -> list:
+        """The previous config's engine flags."""
+        return list(self.prev.get("args") or [])
+
+    def previous_context(self) -> int | None:
+        """The previous config's --max-context, or None (absent or unreadable)."""
+        return extract_flag_int(self.prev_args, "--max-context")
+
+    def previous_parallel(self) -> int:
+        """The previous config's --parallel, kept when unreadable or absent (1)."""
+        value = extract_flag_int(self.prev_args, "--parallel", 1)
+        return 1 if value is None else value
+
+
+def _resolve_previous_config(args: argparse.Namespace, prev: dict, family: str,
+                             qwen_model: str | None = None) -> dict:
+    """The config this setup starts from: `prev` when it is already this family's (for qwen, also this
+    qwen model - each published qwen model keeps its own answers), else the newest config of the family
+    on this backend, else {}."""
     if family == "qwen":
-        # (the qwen family's three published models: each setup starts from its own config, never another's answers)
-        if Q.qwen_model(prev) != model:
-            prev = next((c for c in map(read_json, configs()) if config_family(c) == "qwen" and
-                         Q.qwen_model(c) == model and c.get("backend", "cuda") == a.backend), {})
-    elif config_family(prev) != family:
-        prev = next((c for c in map(read_json, configs()) if config_family(c) == family and
-                     c.get("backend", "cuda") == a.backend), {})
-    if family == "deepseek":
-        return set_up_ds4(a, prev)
-    if family == "minimax":
-        return set_up_mm3(a, prev)
-    if family == "qwen":
-        return set_up_qwen_moe(a, prev, model) if model else set_up_qwen(a, prev)
-    inst = prev.get("installer") or {}
-    prev_args = prev.get("args") or []
-    prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
-    pc = check_pc(a)                                   # 1
-    metal = is_ggml_engine(pc["backend"])
-    step(2, "your choices")                            # 2
-    # the models folder: --models-dir, else the one set up before (a config from before the option has its data
-    # folder, whose models/ held the downloads), else Mantiq-data/models next to this folder
-    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
-              Path(inst["models_dir"]) if inst.get("models_dir") else
-              Path(inst["data_dir"]) / "models" if inst.get("data_dir") else ROOT.parent / "Mantiq-data" / "models")
-    choice = choose_model(a, models, inst)
-    if choice[0] == "download":
-        ok(f"model: {Q.shown('glm', choice[1])}, in {download_dir(models, choice[1])}")
+        if Q.qwen_model(prev) != qwen_model:
+            return next((c for c in map(read_json, configs()) if config_family(c) == "qwen" and
+                         Q.qwen_model(c) == qwen_model and c.get("backend", "cuda") == args.backend), {})
+        return prev
+    if config_family(prev) != family:
+        return next((c for c in map(read_json, configs()) if config_family(c) == family and
+                     c.get("backend", "cuda") == args.backend), {})
+    return prev
+
+
+def _resolve_models_directory(args: argparse.Namespace, installer_meta: dict, use_data_dir: bool = False) -> Path:
+    """Where downloads live: --models-dir, else the folder set up before, else Mantiq-data/models next to
+    this folder.  `use_data_dir` (the GLM setup alone) also honours a pre-option config's data_dir."""
+    if args.models_dir:
+        return Path(args.models_dir).expanduser().resolve()
+    if installer_meta.get("models_dir"):
+        return Path(installer_meta["models_dir"])
+    if use_data_dir and installer_meta.get("data_dir"):
+        return Path(installer_meta["data_dir"]) / "models"
+    return ROOT.parent / "Mantiq-data" / "models"
+
+
+def _offer_drafting_measure(a: argparse.Namespace, cfg_path: Path, label: str, minutes: str,
+                            measure_step: str, measure) -> None:
+    """The drafting choice every family ends with: measure it on this PC, or keep it on/off as chosen."""
+    how = drafting_choice(a, label, minutes)
+    if how != "measure":
+        keep_drafting(cfg_path, how == "on")
     else:
-        ok(f"model: {choice[1]} (yours)")
-    ctx = choose_context(a, prev_ctx, recommended=recommended_context(choice, pc))
-    ok(f"context: {ctx} tokens")
-    draft = choose_draft(a, pc, inst)
-    ok("drafting: " + ("a DFlash2 drafter (downloaded with the model)" if draft == "dflash2" else "the MTP block"))
-    llama = tools_step(a)                              # 3
-    meta = build_step(a, pc, llama)                    # 4
-    got = model_step(a, models, choice)                # 5
-    if got is None:
-        return None
-    d, shards, quant = got
-    dflash = drafter_step(models) if draft == "dflash2" else None
-    # 6: the pack every engine reads its model through - models_cfg/packs/<the model>, the same files whether the
-    # CUDA / HIP engine loads it (--glm-pack) or the ggml ones read the GGUF files themselves and take only
-    # its tokenizer and its expert-profile.bin from there
-    pack = pack_step(a, d, shards, llama, quant)
-    vision = vision_step(a, pc, meta, llama, d, quant)  # 7
-    cfg_path = write_config(a, pc, meta, pack, quant, ctx, models, vision, choice, dflash,
-                            shards[0], d)   # 8   (gguf: the model's first file - Metal runs it, every engine names the config after it)
+        if S.UI is not None:                       # (the screen shows it in the tuning's tab)
+            S.UI.step(9, measure_step)
+        measure(cfg_path)
+
+
+def _finalize_glm_setup(a: argparse.Namespace, pc: dict, cfg_path: Path, dflash: Path | None, metal: bool) -> None:
+    """The GLM setup's after-config steps: the DFlash2 answer (measured on CUDA/HIP, never on the ggml
+    engines) and the tuning offer."""
     if dflash is not None and metal:                   # (the speed calibration is CUDA's: here the choice is yours)
         ok("DFlash2 drafts on the " + ("CPU engine" if pc["backend"] == "cpu" else
                                        "Vulkan engine" if pc["backend"] == "vulkan" else "Mac") +
@@ -335,31 +991,81 @@ def set_up(a, prev: dict) -> Path | None:
     if tuned is False:
         say()
         warn("this PC is NOT tuned (the reason is above): ./mntq.sh --calibrate tries again")
+
+
+def set_up(a: argparse.Namespace, prev: dict) -> Path | None:
+    """Steps 1-8, then the tuning: the config written, or None when the model was not downloaded.  `prev`: the
+    config of the setup before (its answers are the defaults).  The model comes first: GLM-5.3-Flash or DeepSeek-V4.1-
+    Flash-1017 (set_up_ds4), each then with the answers of its own setup before."""
+    family, qkey = choose_family(a, prev)
+    check_parallel(a, family)
+    model = qwen_moe_key(qkey) if family == "qwen" else None
+    # (each family - and each published qwen model - starts from its own config, never another's answers)
+    prev = _resolve_previous_config(a, prev, family, model)
+    setup_ctx = SetupContext(args=a, prev=prev, family=family, qwen_model=model)
+    if family == "deepseek":
+        return set_up_ds4(a, prev)
+    if family == "minimax":
+        return set_up_mm3(a, prev)
+    if family == "qwen":
+        return set_up_qwen_moe(a, prev, model) if model else set_up_qwen(a, prev)
+    inst = setup_ctx.installer_meta
+    prev_ctx = setup_ctx.previous_context()
+    pc = check_pc(a)                                   # 1
+    setup_ctx.pc_info, setup_ctx.is_ggml_backend = pc, is_ggml_engine(pc["backend"])
+    metal = setup_ctx.is_ggml_backend
+    step(2, "your choices")                            # 2
+    # the models folder: --models-dir, else the one set up before (a config from before the option has its data
+    # folder, whose models/ held the downloads), else Mantiq-data/models next to this folder
+    models = _resolve_models_directory(a, inst, use_data_dir=True)
+    choice = choose_model(a, models, inst)
+    if choice[0] == "download":
+        ok(f"model: {Q.shown('glm', choice[1])}, in {download_dir(models, choice[1])}")
+    else:
+        ok(f"model: {choice[1]} (yours)")
+    ctx = choose_context(a, prev_ctx, recommended=recommended_context(choice, pc))
+    ok(f"context: {ctx} tokens")
+    draft = choose_draft(a, pc, inst)
+    ok("drafting: " + ("a DFlash2 drafter (downloaded with the model)" if draft == "dflash2" else "the MTP block"))
+    llama = tools_step(a)                              # 3
+    meta = build_step(a, pc, llama)                    # 4
+    got = model_step(a, models, choice)                # 5
+    if got is None:
+        return None
+    d, shards, quant = got
+    dflash = drafter_step(models) if draft == "dflash2" else None
+    # 6: the pack every engine reads its model through - models_cfg/packs/<the model>, the same files whether the
+    # CUDA / HIP engine loads it (--glm-pack) or the ggml ones read the GGUF files themselves and take only
+    # its tokenizer and its expert-profile.bin from there
+    pack = pack_step(a, d, shards, llama, quant)
+    vision = vision_step(a, pc, meta, llama, d, quant)  # 7
+    cfg_path = write_config(a, pc, meta, pack, quant, ctx, models, vision, choice, dflash,
+                            shards[0], d)   # 8   (gguf: the model's first file - Metal runs it, every engine names the config after it)
+    _finalize_glm_setup(a, pc, cfg_path, dflash, metal)
     return cfg_path
 
 
-def set_up_ds4(a, prev: dict) -> Path | None:
+def set_up_ds4(a: argparse.Namespace, prev: dict) -> Path | None:
     """DeepSeek-V4.1-Flash-1017's steps 1-8: the PC (Linux, RTX 30 / A100 or newer, the memory), the context, its
     engine (build/mntq-ds4), the files, the pack, the config.  No tuning: the engine balances its own split."""
-    inst = prev.get("installer") or {}
-    prev_args = prev.get("args") or []
-    prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
+    setup_ctx = SetupContext(args=a, prev=prev, family="deepseek")
+    inst, prev_ctx = setup_ctx.installer_meta, setup_ctx.previous_context()
     quant = choose_ds4_quant(a, prev)
     gguf = quant not in DS4_EXL3
     pc = check_pc(a, "deepseek", gguf, quant)          # 1
+    setup_ctx.pc_info = pc
     step(2, "your choices")                            # 2
     ok(f"files: {Q.shown('deepseek', quant)}" + (" (Mantiq's quant)" if quant in DS4_MNTQ else
                                                  " (a gated repo: your Hugging Face token)" if quant in DS4_ABL else
                                                  " (unsloth's GGUF)" if gguf else
                                                  f" (LibertAIDAI's EXL3 quant at {DS4_EXL3[quant]['bits']} bits)"))
     vram = sum(g.get("vram_gb", 0) for g in pc["gpus"])
-    par = getattr(a, "parallel", None) or int(flag_value(prev_args, "--parallel") or 1)   # (--parallel: kept)
+    par = getattr(a, "parallel", None) or setup_ctx.previous_parallel()   # (--parallel: kept)
     rec = ds4_recommended_context(vram, mem_gb()[0], ds4_memory_gb(quant), len(pc["gpus"]), par)
     ctx = choose_context(a, prev_ctx, DS4_CONTEXTS, rec)
     ok(f"context: {ctx} tokens" + (" (recommended for this PC's memory)" if ctx == rec else "") +
        (f", for each of {par} conversations at once (--parallel)" if par > 1 else ""))
-    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
-              Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Mantiq-data" / "models")
+    models = _resolve_models_directory(a, inst)
     d = ds4_dir(a, models, prev, quant)
     ok(f"model folder: {d}")
     llama = tools_step(a, PY_PACKAGES + ["tokenizers"])   # 3 (the pack's Engram token map normalizes with it)
@@ -431,28 +1137,23 @@ def set_up_ds4(a, prev: dict) -> Path | None:
         ds4_table_dupes(pack, d)
     cfg_path = write_config_ds4(a, pc, meta, pack, ctx, models, d, quant, vision)   # 8
     if (drafter or not gguf) and CDS.has_drafter(read_json(cfg_path)):
-        how = drafting_choice(a, "The DSpark drafter", "10-30")
-        if how != "measure":
-            keep_drafting(cfg_path, how == "on")
-        else:
-            if S.UI is not None:
-                S.UI.step(9, "speed calibration: the DSpark drafter or none")
-            speed_calibration(cfg_path)
+        _offer_drafting_measure(a, cfg_path, "The DSpark drafter", "10-30",
+                                "speed calibration: the DSpark drafter or none", speed_calibration)
     return cfg_path
 
 
-def set_up_mm3(a, prev: dict) -> Path | None:
+def set_up_mm3(a: argparse.Namespace, prev: dict) -> Path | None:
     """MiniMax-M3.1-Flash's steps 1-8: the files (EXL3, or Mantiq's GGUF quants), the PC (NVIDIA - mm3_gpus(); a GGUF also
     AMD; the memory), the context (recommended by this PC's memory), its engine (build/mntq-mm3), the files, the pack,
     pictures, the config."""
-    inst = prev.get("installer") or {}
-    prev_args = prev.get("args") or []
-    prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
+    setup_ctx = SetupContext(args=a, prev=prev, family="minimax")
+    inst, prev_args, prev_ctx = setup_ctx.installer_meta, setup_ctx.prev_args, setup_ctx.previous_context()
     quant = choose_mm3_quant(a, prev)
     gguf = quant != "exl3"
     own = mm3_own_dir(a, quant)                        # --model-dir: an EXL3 folder of your own, not the pinned download
     need = mm3_memory_gb(quant, own)
     pc = check_pc(a, "minimax", gguf=gguf)             # 1
+    setup_ctx.pc_info = pc
     total, _ = mem_gb()
     vram = sum(g["vram_gb"] for g in pc["gpus"])
     name = MM3 if not gguf else Q.shown("minimax", quant)
@@ -462,15 +1163,14 @@ def set_up_mm3(a, prev: dict) -> Path | None:
     step(2, "your choices")                            # 2
     ok(f"files: {name}" + (" (Mantiq's quant)" if gguf else " (your EXL3 folder)" if own else " (Mia-AiLab's EXL3 quant)"))
     fmt = mm3_kv_format(prev_args)                     # (a setup again keeps the config's --kv-cache)
-    par = getattr(a, "parallel", None) or int(flag_value(prev_args, "--parallel") or 1)   # (--parallel: kept)
+    par = getattr(a, "parallel", None) or setup_ctx.previous_parallel()   # (--parallel: kept)
     apu = apu_kind(pc["gpus"])
     rec = mm3_recommended_context(vram, total, fmt, need, par, apu)
     ctx = choose_context(a, prev_ctx, MM3_CONTEXTS, rec)
     ok(f"context: {ctx} tokens" + (" (recommended for this PC's memory)" if ctx == rec else "") +
        (f", for each of {par} conversations at once (--parallel)" if par > 1 else ""))
     mm3_context_notes(ctx, vram, total, fmt, need, par, apu)
-    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
-              Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Mantiq-data" / "models")
+    models = _resolve_models_directory(a, inst)
     d = mm3_dir(a, models, prev, quant)
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
@@ -503,17 +1203,12 @@ def set_up_mm3(a, prev: dict) -> Path | None:
     if par > 1:                                        # (the engine drafts for one conversation only: nothing to measure)
         ok(f"DSpark: off while {par} conversations are answered at once; --parallel 1 brings it back")
     elif CDS.has_drafter(read_json(cfg_path)):         # 9: the DSpark drafter, measured on this PC (or chosen)
-        how = drafting_choice(a, "MiniMax's DSpark drafter", "10-30")
-        if how != "measure":
-            keep_drafting(cfg_path, how == "on")
-        else:
-            if S.UI is not None:
-                S.UI.step(9, "speed calibration: the DSpark drafter or none")
-            speed_calibration(cfg_path)
+        _offer_drafting_measure(a, cfg_path, "MiniMax's DSpark drafter", "10-30",
+                                "speed calibration: the DSpark drafter or none", speed_calibration)
     return cfg_path
 
 
-def set_up_qwen(a, prev: dict) -> Path | None:
+def set_up_qwen(a: argparse.Namespace, prev: dict) -> Path | None:
     """CYBER-FROST-3.8-PS's steps 1-8: the PC (NVIDIA from V100, or AMD), the context (recommended by this PC's VRAM),
     the engine (build/mntq), the file (pinned, sha256-checked), the pack and the MTP drafter, the config; then the
     drafter measured."""
@@ -524,11 +1219,11 @@ def set_up_qwen(a, prev: dict) -> Path | None:
         fail(f"{QWEN_SHOWN} runs on Mantiq's CUDA or HIP engine only: its pack and its MTP drafter are that engine's",
              f"on {ggml_engine_label(a.backend)} add a Qwen3.5/3.6-MoE GGUF file you already "
              f"have instead: {ME} --add-local-model <file.gguf>")
-    inst = prev.get("installer") or {}
-    prev_args = prev.get("args") or []
-    prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
+    setup_ctx = SetupContext(args=a, prev=prev, family="qwen")
+    inst, prev_ctx = setup_ctx.installer_meta, setup_ctx.previous_context()
     m = qwen_entry()
     pc = check_pc(a, "qwen")                           # 1
+    setup_ctx.pc_info = pc
     total, _ = mem_gb()
     vram = sum(g["vram_gb"] for g in pc["gpus"])
     if vram + total < m["memory_gb"]:
@@ -541,8 +1236,7 @@ def set_up_qwen(a, prev: dict) -> Path | None:
     ctx = choose_context(a, prev_ctx, QWEN_CONTEXTS, rec)
     ok(f"context: {ctx} tokens" + (" (recommended for this PC's VRAM)" if ctx == rec else "") +
        f"; its KV cache: {qwen_kv_gb(ctx):.1f} GB of VRAM")
-    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
-              Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Mantiq-data" / "models")
+    models = _resolve_models_directory(a, inst)
     d = qwen_dir(a, models, prev)
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
@@ -554,17 +1248,12 @@ def set_up_qwen(a, prev: dict) -> Path | None:
     vision = qwen_vision_step(a, pc, meta, llama, d, files[0])   # 7
     cfg_path = write_config_qwen(a, pc, meta, pack, files[0], ctx, models, d, vision)   # 8
     if "mtp_calibration" not in (read_json(cfg_path).get("installer") or {}) or a.calibrate:
-        how = drafting_choice(a, "the MTP drafter", "10-40")
-        if how != "measure":
-            keep_drafting(cfg_path, how == "on")
-        else:
-            if S.UI is not None:
-                S.UI.step(9, "speed calibration: the MTP drafter or none")
-            qwen_draft_calibration(cfg_path)
+        _offer_drafting_measure(a, cfg_path, "the MTP drafter", "10-40",
+                                "speed calibration: the MTP drafter or none", qwen_draft_calibration)
     return cfg_path
 
 
-def set_up_qwen_moe(a, prev: dict, model: str) -> Path | None:
+def set_up_qwen_moe(a: argparse.Namespace, prev: dict, model: str) -> Path | None:
     """A qwen35moe model's steps 1-6 and 8: the PC (NVIDIA from V100, or AMD), the context (recommended by this PC's
     VRAM), the engine (build/mntq), the file (pinned, sha256-checked), the pack and its MTP drafter, the config; then
     the drafter measured, when the model file carried a NextN block to build one from.  Text only (no vision tower)."""
@@ -574,11 +1263,11 @@ def set_up_qwen_moe(a, prev: dict, model: str) -> Path | None:
         fail(f"{e['shown']} runs on Mantiq's CUDA or HIP engine only: its pack and its MTP drafter are that engine's",
              f"on {ggml_engine_label(a.backend)} add a Qwen3.5/3.6-MoE GGUF file you already "
              f"have instead: {ME} --add-local-model <file.gguf>")
-    inst = prev.get("installer") or {}
-    prev_args = prev.get("args") or []
-    prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
+    setup_ctx = SetupContext(args=a, prev=prev, family="qwen", qwen_model=model)
+    inst, prev_ctx = setup_ctx.installer_meta, setup_ctx.previous_context()
     m = qwen_moe_entry(model)
     pc = check_pc(a, "qwen")                           # 1
+    setup_ctx.pc_info = pc
     total, _ = mem_gb()
     vram = sum(g["vram_gb"] for g in pc["gpus"])
     if vram + total < m["memory_gb"]:
@@ -591,8 +1280,7 @@ def set_up_qwen_moe(a, prev: dict, model: str) -> Path | None:
     ctx = choose_context(a, prev_ctx, QWEN_SMALL_CONTEXTS, rec)
     ok(f"context: {ctx} tokens" + (" (recommended for this PC's VRAM)" if ctx == rec else "") +
        f"; its KV cache: {qwen_kv_gb(ctx, QWEN_SMALL_KV_BYTES):.1f} GB of VRAM")
-    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
-              Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Mantiq-data" / "models")
+    models = _resolve_models_directory(a, inst)
     d = qwen_moe_dir(a, models, prev, model)
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
@@ -606,13 +1294,8 @@ def set_up_qwen_moe(a, prev: dict, model: str) -> Path | None:
     cfg_path = write_config_qwen_moe(a, pc, meta, pack, files[0], ctx, models, d, model)   # 8
     if (pack / "mtp" / "dense.txt").exists() and \
             ("mtp_calibration" not in (read_json(cfg_path).get("installer") or {}) or a.calibrate):
-        how = drafting_choice(a, "the MTP drafter", "10-40")
-        if how != "measure":
-            keep_drafting(cfg_path, how == "on")
-        else:
-            if S.UI is not None:
-                S.UI.step(9, "speed calibration: the MTP drafter or none")
-            qwen_draft_calibration(cfg_path)
+        _offer_drafting_measure(a, cfg_path, "the MTP drafter", "10-40",
+                                "speed calibration: the MTP drafter or none", qwen_draft_calibration)
     return cfg_path
 
 

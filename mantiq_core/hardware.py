@@ -25,10 +25,107 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Any
 
+from .builder import *  # noqa: F401,F403
 from .constants import *  # noqa: F401,F403
 from .utils import *  # noqa: F401,F403
-from .builder import *  # noqa: F401,F403
+
+__all__ = [
+    'Any', 'BENCH_MIN_ANSWER', 'BENCH_TOPICS', 'BUILD',
+    'BUILD_DIRS', 'BuildPaths', 'CAL', 'CAL4',
+    'CAL_STORE', 'CD', 'CDS', 'CONTEXTS',
+    'CPF', 'CURL_RESUME', 'DEFAULT_CONTEXT', 'DFLASH',
+    'DL_JOBS', 'DL_STUCK', 'DRAFTS', 'DS4',
+    'DS4_35', 'DS4_ABL', 'DS4_ABL_ALIAS', 'DS4_ABL_MODEL_NAME',
+    'DS4_BY_HAND', 'DS4_CONTEXTS', 'DS4_DEFAULT_CONTEXT', 'DS4_DEFAULT_QUANT',
+    'DS4_EFFORT', 'DS4_EXE', 'DS4_EXL3', 'DS4_GGUF_MANIFEST',
+    'DS4_GGUF_MIN_CC', 'DS4_GGUF_PACK_TOOLS', 'DS4_KV_BYTES', 'DS4_MANIFEST',
+    'DS4_MEMORY_GB', 'DS4_MIN_CC', 'DS4_MNTQ', 'DS4_MODEL_NAME',
+    'DS4_PACK_TOOLS', 'DS4_PROFILE', 'DS4_QUANTS', 'DS4_RECOMMENDED_CONTEXT',
+    'DS4_SAMPLING', 'DS4_UD', 'DS4_UD_LISTED', 'EFFORT',
+    'EXE', 'EXL3_GGUF', 'FAMILIES', 'GGML_BACKENDS',
+    'GGUF_SAMPLING', 'GLM_ARCHS', 'GLM_PROFILE_LAYERS', 'Generic',
+    'HERE', 'HF', 'HIP_ARCHS', 'HIP_ARCHS_UNVALIDATED',
+    'HIP_ARCHS_WAVE64', 'KV_STREAMING', 'MAX_GPUS', 'ME',
+    'MI', 'MIN_CC', 'MM3', 'MM3_ALL_PLATFORMS',
+    'MM3_COMPANIONS', 'MM3_CONTEXTS', 'MM3_DEFAULT_CONTEXT', 'MM3_DIR',
+    'MM3_EFFORT', 'MM3_EXE', 'MM3_GGUF_MANIFEST', 'MM3_GGUF_MIN_CC',
+    'MM3_GGUF_PACK_TOOLS', 'MM3_INDEX_BYTES', 'MM3_KV_BYTES', 'MM3_KV_FORMAT',
+    'MM3_KV_RING', 'MM3_MANIFEST', 'MM3_MEMORY_GB', 'MM3_MIN_CC',
+    'MM3_MIN_CC_NOW', 'MM3_MODEL_NAME', 'MM3_PACK_TOOLS', 'MM3_PARALLEL_VRAM_SHARE',
+    'MM3_PROFILE', 'MM3_QUANTS', 'MM3_SAMPLING', 'MM3_TESTED_CONTEXT',
+    'MM3_TEST_CC_ENV', 'MM3_VISION_FILES', 'MM3_WIN_APU_KV_SHARE', 'MODELS',
+    'MODELS_BY_HAND', 'MODEL_NAME', 'MenuChoice', 'N',
+    'OLD_NAMES', 'PACKAGE_MODULES', 'PACK_FILES', 'PACK_SOURCES',
+    'PARALLEL_FAMILIES', 'PLE_TABLE_TYPES', 'PREFILL_BIG_RAM_GB', 'PREFILL_RISK_RAM_GB',
+    'PROBE_CU', 'PROFILE', 'PROFILES', 'PY_PACKAGES',
+    'Path', 'Q', 'QUANT_IN_NAME', 'QWEN',
+    'QWEN_ARCHS', 'QWEN_CONTEXTS', 'QWEN_DEFAULT_CONTEXT', 'QWEN_DISTILL',
+    'QWEN_DISTILL_FOLDER', 'QWEN_DISTILL_MANIFEST', 'QWEN_DISTILL_MODEL_NAME', 'QWEN_DISTILL_SHOWN',
+    'QWEN_EFFORT', 'QWEN_KV', 'QWEN_KV_BYTES', 'QWEN_MANIFEST',
+    'QWEN_MIN_CC', 'QWEN_MODEL_NAME', 'QWEN_MOE_MODELS', 'QWEN_PACK_TOOLS',
+    'QWEN_PROFILE', 'QWEN_SAMPLING', 'QWEN_SHOWN', 'QWEN_SMALL',
+    'QWEN_SMALL_CONTEXTS', 'QWEN_SMALL_FOLDER', 'QWEN_SMALL_KV_BYTES', 'QWEN_SMALL_MANIFEST',
+    'QWEN_SMALL_MODEL_NAME', 'QWEN_SMALL_QUANT', 'QWEN_SMALL_SHOWN', 'QWEN_TRACE',
+    'REPORT_LINES', 'RESTART_EXIT', 'ROOT', 'S',
+    'SAMPLING', 'SAMPLING_OK', 'SHARD_RE', 'STAMP',
+    'STAT_DECODE', 'STOP_WAIT_S', 'SWITCH_FILE', 'Sequence',
+    'T', 'THEROCK_INDEX', 'THEROCK_VERSION', 'TUI_WHEELS',
+    'TypeVar', 'UPDATE_EXIT', 'VALIDATED_CC', 'VBUILD',
+    'VERIFIED', 'VEXE', 'VS2026_HIP_HINT', 'VSTAMP',
+    'WIN', '_all_gpus_within_vram_limit', '_await_port_free', '_number',
+    '_safe_query_gpus', '_safe_query_gpus_or_none', '_safe_total_system_memory_gb', '_stamp_geometry',
+    '_sync_build_globals', '_total_vram_and_ram_gb', 'add_profile', 'annotations',
+    'apple_silicon', 'apu_kind', 'arch_setting', 'argparse',
+    'ask', 'ask_text', 'atomic_write_json', 'build_step',
+    'built_backend', 'cached_generator', 'check_cpu_pc', 'check_hip_pc',
+    'check_metal_pc', 'check_parallel', 'check_pc', 'check_vulkan_pc',
+    'choose', 'choose_context', 'choose_gpus', 'cmake_steps',
+    'cmdline', 'compile_engine', 'compile_engine_cpu', 'compile_engine_hip',
+    'compile_engine_metal', 'compile_engine_vulkan', 'compile_vision', 'config_family',
+    'configs', 'configs_by_name', 'context_label', 'copy_hip_dlls',
+    'ctypes', 'cuda_lib_dirs', 'dataclass', 'download_dir',
+    'ds4_seed_profile', 'end_pid', 'engine_built', 'engine_name',
+    'exe_for_target', 'existing', 'exl3_folder_family', 'exl3_folder_files',
+    'extract_flag_int', 'extract_flag_str', 'fail', 'file_incomplete',
+    'find_nvcc', 'fix_config_names', 'flag_value', 'folder_sampling',
+    'free_port', 'get_build_paths', 'ggml_engine_label', 'ggml_expert_profile',
+    'gguf_has_mtp', 'gguf_has_tensor', 'gguf_head', 'gguf_metadata',
+    'gguf_quant_name', 'gguf_sampling', 'gguf_shards', 'gguf_tensor',
+    'glm_expert_profile', 'glm_files', 'glm_model_name', 'glm_pack_home',
+    'glm_sampling', 'glm_shard_dir', 'gpu_env', 'gpu_env_changes',
+    'gpu_label', 'hf_name', 'hf_url', 'hip_clang',
+    'hip_gpu_report', 'hip_info', 'hip_reserve_mib', 'hip_toolchain',
+    'hip_unified_memory', 'importlib', 'incomplete', 'install_rocm',
+    'is_exl3', 'is_ggml_engine', 'json', 'keep_args',
+    'keep_profile', 'llama_server_exe', 'local_first', 'local_shards',
+    'math', 'mem_gb', 'metal_gpus', 'migrate_glm_pack',
+    'migrate_glm_profile', 'missing_packages', 'mm3_gpus', 'mm3_min_cc',
+    'mntq_version', 'model_file_stem', 'model_files_missing', 'mtp_shard',
+    'mtp_sidecar', 'mtp_source', 'nvcc_candidates', 'nvcc_range',
+    'ok', 'old_names', 'oomd_active', 'opens_browser',
+    'opens_dashboard', 'os', 'own_sampling', 'own_template',
+    'p2p_pairs', 'pack_expert_count', 'pack_index_files', 'pack_source',
+    'pack_stale', 'parallel_of', 'parse_env', 'path_unquoted',
+    'pick_cmake', 'pick_nvcc', 'platform', 'port_holders',
+    'port_is_free', 'present_menu', 'profile_dims', 'profile_experts',
+    'put_template', 'q4lite_exe', 'quant_of', 'qwen4_ple_gguf',
+    'qwen4_trunk_complete', 'qwen_expert_profile', 'qwen_moe_key', 'qwen_moe_model',
+    'qwen_moe_pack_mtp', 're', 'read_json', 'recommended_context',
+    'refresh_engine', 'refresh_qwen_profiles', 'rename_programs', 'rocm_devel_links',
+    'rocm_devices_missing', 'rocm_pip', 'rocm_report', 'rocm_sdk',
+    'rocm_sdk_site', 'rotational', 'run', 'safetensors_short',
+    'say', 'select_build_backend', 'set_arg', 'sha256_ok',
+    'shard_names', 'shard_set', 'shell_join', 'shlex',
+    'shutil', 'signal', 'socket', 'stamp_pack',
+    'step', 'struct', 'subprocess', 'sys',
+    'tempfile', 'time', 'tool_version', 'toolchain_for',
+    'toolkit_hint', 'toolkit_root_defs', 'tools_step', 'tp_keepable',
+    'venv_tool', 'vs_2026', 'vs_env', 'vulkan_glslc',
+    'vulkan_loader', 'vulkan_sdk', 'warn', 'windows_rocm',
+    'write_expert_profile', 'zfs_arc_gb',
+]
 
 def apple_silicon() -> bool:
     """macOS on an M-series Mac: the machine of the Metal backend."""
@@ -49,6 +146,53 @@ def gpu_label(g) -> str:
     if g.get("unified_memory"):
         return f"GPU {g['index']} ({g['name']}, {g['vram_gb']:.0f} GB shared with the system)"
     return f"GPU {g['index']} ({g['name']}, {g['vram_gb']:.0f} GB)"
+
+
+def _safe_query_gpus() -> list[dict[str, Any]]:
+    """S.gpus() without the exception: [] when no NVIDIA tool answers (an AMD-only PC, a missing
+    nvidia-smi): the caller reads that as no cards, not as a failed setup."""
+    try:
+        return list(S.gpus() or [])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+        return []
+
+
+def _safe_query_gpus_or_none() -> list[dict[str, Any]] | None:
+    """_safe_query_gpus with the failure kept distinct from an empty answer (None), for callers whose
+    old inline try showed no figure at all when the tool raised."""
+    try:
+        return list(S.gpus() or [])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+        return None
+
+
+def _safe_total_system_memory_gb() -> float | None:
+    """mem_gb()'s total without the exception: None when the RAM reading itself fails."""
+    try:
+        return float(mem_gb()[0])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, subprocess.SubprocessError):
+        return None
+
+
+def _total_vram_and_ram_gb() -> float | None:
+    """All GPUs' VRAM plus total RAM (the figure the family menu shows), or None when either reading
+    fails - the old inline try's contract."""
+    gpus = _safe_query_gpus_or_none()
+    mem = _safe_total_system_memory_gb()
+    if gpus is None or mem is None:
+        return None
+    try:
+        return sum(float(g["vram_gb"]) for g in gpus if g.get("vram_gb")) + mem
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _all_gpus_within_vram_limit(max_vram_gb: float) -> bool:
+    """True when at least one GPU answered and every card with a VRAM figure is at most
+    `max_vram_gb` (the Mantiq-S24 recommendation's test): no answer is False, as the old
+    `cards and all(...)` read."""
+    cards = [g for g in _safe_query_gpus() if g.get("vram_gb")]
+    return bool(cards) and all(g["vram_gb"] <= max_vram_gb for g in cards)
 
 
 def hip_unified_memory(g) -> bool:
@@ -139,7 +283,8 @@ def windows_rocm() -> tuple:
             fail(f"AMD's ROCm SDK is missing {len(absent)} GPU library file(s) after rocm-sdk init (e.g. "
                  f"{absent[0]}): rocBLAS would crash on its first call",
                  f"install Mantiq in a shorter folder (e.g. C:\\Mantiq) and run {ME} there")
-        path = lambda what: (S.out([sdk, "path", what]).strip().splitlines() or [""])[-1].strip()
+        def path(what):
+            return (S.out([sdk, "path", what]).strip().splitlines() or [""])[-1].strip()
         root = path("--root")
         if root:
             return Path(root), Path(path("--bin") or Path(root) / "bin")
@@ -236,7 +381,7 @@ def check_hip_pc(a, installed=False, text_only=True) -> dict:
         if not 2 <= len(want) <= MAX_GPUS or len(set(want)) != len(want):
             fail("Mantiq's HIP port runs on one GPU or splits the model across two or more: --gpu 0, or --gpus 0,1,2,3")
         picked = [next((g for g in usable if g["index"] == i), None) for i in want]
-        for i, g in zip(want, picked):
+        for i, g in zip(want, picked, strict=False):
             if g is None:
                 fail(f"GPU {i} is not a supported AMD card")
         # A mixed pair puts the discrete GPU first and the unified-memory APU last.
@@ -780,7 +925,7 @@ def p2p_pairs(indices: list) -> dict:
         if t and all(re.fullmatch(r"GPU\d+", x) for x in t):
             cols = [int(x[3:]) for x in t]
         elif t and cols and re.fullmatch(r"GPU\d+", t[0]) and len(t) > len(cols):
-            rows[int(t[0][3:])] = dict(zip(cols, t[1:len(cols) + 1]))
+            rows[int(t[0][3:])] = dict(zip(cols, t[1:len(cols) + 1], strict=False))
     sel = sorted(set(indices))
     return {f"{i}-{j}": rows[i][j] for n, i in enumerate(sel) for j in sel[n + 1:] if j in rows.get(i, {})}
 
