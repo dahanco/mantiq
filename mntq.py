@@ -1488,7 +1488,7 @@ def add_model_flow(a) -> Path | None:
                 ok(f"{cfg_path.name}: now served by the q4_lite engine ({lite})")
             else:
                 warn(f"{cfg_path.name}: the q4_lite engine is not built, so it keeps the canonical engine - "
-                     "run build-q4lite.bat to merge the two engines (it also serves Qwen4)")
+                     "run build-q4lite-portable.bat to build it (it also serves Qwen4)")
         # a ggml-lane's config whose exe names a build folder this tree does not carry (the CUDA default
         # build/mntq.exe, written when a backend switch did not reach the setup's own globals): point it at
         # this backend's engine, which the tree does carry, so re-adding the model repairs the config
@@ -1770,7 +1770,7 @@ def add_model_flow(a) -> Path | None:
         q4exe = q4lite_exe()
         if q4exe is None:
             fail("the Qwen q4_lite engine is not built (it serves Qwen4 and qwen35moe alike)",
-                 "run build-q4lite.bat, or use a portable package that carries build-q4lite")
+                 "run build-q4lite-portable.bat, or use a portable package that carries build/mntq.exe")
     cfg = {"exe": str(q4exe or EXE), "args": args, "cwd": str(ROOT),
            "env": env0,
            "tokenizer": str(pack / "tokenizer"), "model_name": ("qwen4exp" if q4lite else "qwen35moe"), "gpu": gpus,
