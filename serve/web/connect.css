@@ -1,0 +1,10 @@
+/* Mantiq UI - the Connect page: one card per coding agent (OpenCode, Pi), its saved-config state, a
+   live probe's steps, and the provider JSON to copy.  Card/chip/button styles come from models.css and
+   components.css; this file only adds the page's own rows. */
+
+.cn-steps { display: flex; flex-direction: column; gap: 6px; }
+.cn-step { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; font-size: var(--st-fs-sm); }
+.cn-step b { font-weight: 600; }
+.cn-step__detail { color: var(--st-ink-muted); overflow-wrap: anywhere; }
+.cn-step__meta { margin-left: auto; color: var(--st-ink-muted); font-size: var(--st-fs-xs); font-variant-numeric: tabular-nums; }
+.cn .mdl-cmd { margin: 0; }

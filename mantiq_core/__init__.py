@@ -25,3 +25,4 @@ from .hardware import *  # noqa: F401,F403
 from .downloader import *  # noqa: F401,F403
 from .runtime import *  # noqa: F401,F403
 from .utils import _await_port_free  # noqa: F401
+from .connect import *  # noqa: F401,F403

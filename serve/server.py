@@ -73,6 +73,9 @@ from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import RESTART_EXIT, Updater  # noqa: E402
 import mntq_names  # noqa: E402  (tools/) the settings' names users see (MNTQ_*) and the older ones the code reads
 import mntq_quants  # noqa: E402  (tools/) the quants' names users see (the model first: "GLM-5.3 · Mantiq-S")
+from mantiq_core.connect import (CheckResult, SUPPORTED_HARNESSES, audit_config, config_path_for,  # noqa: E402
+                                 probe_server, probe_tool_call, provider_config, resolve_target,
+                                 write_connect_config)
 
 try:                        # Mantiq's release (the dashboard's About; the engine's INFO carries none)
     MNTQ_VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip() or None
@@ -749,6 +752,18 @@ def think_budget_plan(configured, max_new, tools, sampling, in_think):
         if grace > 0:
             soft, budget = budget, budget + grace
     return budget, soft, harness
+
+
+def _progress_text(phase, generated, max_tokens, think_budget, max_context, rate, elapsed) -> str:
+    """One progress line's text (without the [mntq] prefix).  While thinking, the figure that matters is
+    the active thinking cap/budget (the harness cap, else the config's budget) against the model's
+    context - not the request's max_tokens, which is the whole output's limit and reads as a thinking
+    limit.  With no cap active the request's max_tokens is the honest denominator, named as such."""
+    if phase == "thinking":
+        limit = f"{think_budget} cap" if think_budget else f"{max_tokens} max"
+        ctx = f" (ctx {max_context})" if max_context else ""
+        return f"thinking: {generated} / {limit}{ctx}, {rate:.1f} tok/s, {elapsed:.0f} s"
+    return f"{phase}: {generated} of max {max_tokens} tokens, {rate:.1f} tok/s, {elapsed:.0f} s"
 
 
 def think_stop_tables(tok) -> str:
@@ -4409,8 +4424,10 @@ class Service:
                 slot_log("I", "print_timing", r.task_id,
                          f"n_gen = {s['generated']:6d}, tg = {rate:6.2f} t/s, tg_3s = {rate:6.2f} t/s")
             else:
-                print(f"[mntq] {s['phase']}: {s['generated']} of max {s.get('max_tokens')} tokens, {rate:.1f} tok/s, "
-                      f"{el:.0f} s", flush=True)
+                print("[mntq] " + _progress_text(s["phase"], s["generated"], s.get("max_tokens"),
+                                                  s.get("think_budget") or 0,
+                                                  getattr(self.engine, "max_context", 0) or 0, rate, el),
+                      flush=True)
         return now
 
     @contextlib.contextmanager
@@ -4970,7 +4987,7 @@ class Service:
                 self.ensure_engine()   # after an idle unload, or issue #27: it died in an earlier request
                 with self.status_lock:
                     self.status.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
-                                       started=time.time(), tool=None, tail="", max_tokens=max_new)
+                                       started=time.time(), tool=None, tail="", max_tokens=max_new, think_budget=0)
                     self.latest_request = stat
                     self.active += 1
                     self.touch_telemetry()
@@ -5007,6 +5024,8 @@ class Service:
                 # or tool call after the forced close.  (think_budget_plan has the arithmetic.)
                 in_think = bool(thinking) and self.think_end_id is not None   # (tracked with no budget too, #786)
                 think_budget, soft, harness = think_budget_plan(self.think_budget, max_new, tools, sampling, in_think)
+                with self.status_lock:
+                    self.status["think_budget"] = think_budget   # (the progress line's cap, not max_tokens)
                 budgeted = in_think and think_budget > 0   # (0 = no budget: the end token is still tracked)
                 if budgeted:
                     sampling = {**(sampling or {}), "_think_budget": think_budget, "_think_end": self.think_end_id}
@@ -6764,6 +6783,10 @@ def make_handler(svc: Service):
                 # the Models page's "Add Local Model": the add running now, or the last one
                 if self._authorized():
                     self._json(200, {"add": svc.add_slot().snapshot()})
+            elif path == "/api/connect/status":
+                # the Connect page: each harness's saved config, its audit, and the snippet to copy
+                if self._authorized():
+                    self._connect_status()
             elif path == "/api/savings":
                 # the sidebar's Saved: what the model's own API would have charged for the same tokens, per model
                 if self._authorized():
@@ -6916,6 +6939,9 @@ def make_handler(svc: Service):
                     return
                 if path == "/api/models/add-local":
                     self._models_add()
+                    return
+                if path in ("/api/connect/apply", "/api/connect/check"):
+                    self._connect(path.rsplit("/", 1)[1])
                     return
                 if path == "/api/savings/reset":
                     # it clears every model's count: the app's own page only
@@ -7072,6 +7098,81 @@ def make_handler(svc: Service):
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
             self._json(202, out)
+
+        def _connect_cfg(self) -> dict:
+            """The running server as a resolve_target config dict (model, listen host/port, context, key)."""
+            listen = getattr(svc, "listen", None) or (None, None)
+            ctx = getattr(getattr(svc, "engine", None), "max_context", 0)
+            return {"model_name": getattr(svc, "model", "") or None, "host": listen[0], "port": listen[1],
+                    "args": ["--max-context", str(ctx)] if ctx else [],
+                    "api_key": getattr(svc, "api_key", "") or None}
+
+        def _connect_card(self, harness: str, target) -> dict:
+            path = config_path_for(harness)
+            audit, saved = audit_config(harness, path, target.model)
+            shown = saved or target
+            state = "not-configured"
+            if saved is not None:
+                state = ("connected" if (saved.base_url, saved.model, saved.context) ==
+                         (target.base_url, target.model, target.context) else "needs-update")
+            return {"harness": harness, "path": str(path), "exists": path.is_file(),
+                    "configured": saved is not None, "state": state, "detail": audit.detail,
+                    "target": {"base_url": shown.base_url, "model": shown.model, "context": shown.context,
+                               "input_limit": shown.input_limit, "output_cap": shown.output_cap},
+                    "snippet": provider_config(harness, target)}
+
+        def _connect_status(self):
+            target = resolve_target(None, [self._connect_cfg()])
+            self._json(200, {"harnesses": {h: self._connect_card(h, target) for h in SUPPORTED_HARNESSES},
+                              "target": {"base_url": target.base_url, "model": target.model,
+                                         "context": target.context, "input_limit": target.input_limit,
+                                         "output_cap": target.output_cap}})
+
+        def _connect(self, what: str):
+            # Writing a harness config on this machine / probing with a real tool call: only the app's own page
+            body = self._body()
+            if not self._own_page("a harness can be connected"):
+                return
+            try:
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict):
+                    raise ValueError("the request body must be a JSON object")
+                harness = req.get("harness")
+                if harness not in SUPPORTED_HARNESSES:
+                    raise ValueError(f"harness must be one of {', '.join(SUPPORTED_HARNESSES)}")
+                url = req.get("url") or None
+                if url is not None and not isinstance(url, str):
+                    raise ValueError("url must be a string")
+            except (TypeError, ValueError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            target = resolve_target(url, [self._connect_cfg()])
+            if what == "apply":
+                try:
+                    result = write_connect_config(harness, target)
+                except (TypeError, ValueError, OSError) as e:
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                    return
+                audit, _saved = audit_config(harness, result.path)
+                self._json(200, {"ok": True, "harness": harness, "action": result.action,
+                                  "path": str(result.path),
+                                  "backup_path": str(result.backup) if result.backup else None,
+                                  "audit": {"configured": audit.ok, "detail": audit.detail}})
+                return
+            # check: audit the saved config, then probe the server it names (else the resolved target)
+            started = time.monotonic()
+            audit, saved = audit_config(harness, config_path_for(harness))
+            probe_target = saved or target
+            server = probe_server(probe_target)
+            if server.ok:
+                tool = probe_tool_call(harness, probe_target)
+            else:
+                tool = CheckResult("tool call", False, "not attempted: the server did not answer")
+            steps = [{"name": "Config", "ok": audit.ok, "detail": audit.detail},
+                     {"name": "Server", "ok": server.ok, "detail": server.detail},
+                     {"name": "Tool call", "ok": tool.ok, "detail": tool.detail}]
+            self._json(200, {"ok": all(s["ok"] for s in steps), "harness": harness, "steps": steps,
+                              "elapsed_ms": int((time.monotonic() - started) * 1000)})
 
         def _models(self, what: str):
             # They change which model runs, or how, for every client: only the app's own page

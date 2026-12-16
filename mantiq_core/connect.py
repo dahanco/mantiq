@@ -1,0 +1,369 @@
+"""`mntq.py --connect <harness>`: write Mantiq's provider into OpenCode's or Pi's own config file, and
+`--connect-check`: prove the saved config reaches this server and that a tool call comes back shaped the
+way the harness sends it.  Adapted from Strata's `strata connect` (terminal/strata_cli/launch/harness.py
+and check.py): same merge/backup discipline and probe shape, scoped to the two harnesses Mantiq presets
+(examples/harnesses/) and to Mantiq's own config conventions.  Standard library only.
+
+Layering: depends on constants (ME, say/ok/warn) and utils (atomic_write_json, extract_flag_int) only.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .constants import ME, ok, say, warn
+from .utils import atomic_write_json, extract_flag_int
+
+__all__ = [
+    "CheckResult",
+    "ConnectTarget",
+    "ConnectWriteResult",
+    "SUPPORTED_HARNESSES",
+    "audit_config",
+    "config_path_for",
+    "merge_provider_config",
+    "probe_server",
+    "probe_tool_call",
+    "provider_config",
+    "resolve_target",
+    "run_connect",
+    "write_connect_config",
+]
+
+SUPPORTED_HARNESSES = ("opencode", "pi")
+PLACEHOLDER_KEY = "mantiq-local"      # the key written when the server config names none (not a secret)
+OUTPUT_CAP = 4096                     # the output cap the tested harness configs used
+DEFAULT_CONTEXT = 32768
+TOOL_NAME = "ping_workspace"
+TOOL_PROMPT = 'Call the ping_workspace tool with the message "hello".'
+
+
+@dataclass(frozen=True)
+class ConnectTarget:
+    """The running (or to-be-written) Mantiq server, as a harness config needs to know it."""
+
+    base_url: str                     # http://127.0.0.1:7711/v1
+    model: str
+    context: int = DEFAULT_CONTEXT
+    api_key: str = PLACEHOLDER_KEY
+
+    @property
+    def input_limit(self) -> int:
+        """OpenCode's limit.input: the window minus the output room, so compaction fires in time."""
+        return max(1024, self.context - self.output_cap)
+
+    @property
+    def output_cap(self) -> int:
+        """The longest reply a config lets the app ask for (Strata's tested formula: 4,096 up to a 32K
+        window, then an eighth of the window)."""
+        return max(OUTPUT_CAP, self.context // 8)
+
+
+@dataclass(frozen=True)
+class ConnectWriteResult:
+    path: Path
+    backup: Path | None
+    action: str                       # created | merged | replaced | would_create | would_merge | would_replace | unchanged
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    name: str                         # "config" | "server" | "tool call"
+    ok: bool
+    detail: str
+
+
+def _server_root(url: str) -> str:
+    """The server root without a trailing /v1 (people paste the OpenAI-style base; configs store root+/v1)."""
+    root = url.strip().rstrip("/")
+    return root[:-3].rstrip("/") if root.lower().endswith("/v1") else root
+
+
+def resolve_target(url: str | None = None, config_dicts: Sequence[dict] = ()) -> ConnectTarget:
+    """The target from `--url`, else the most recent installed config (host/port/model/context/key), else
+    the loopback default.  A 0.0.0.0 listen host connects via 127.0.0.1 from this machine."""
+    cfg = next((c for c in config_dicts if isinstance(c, dict) and c), {})
+    if url:
+        root = _server_root(url)
+    else:
+        host = str(cfg.get("host") or "127.0.0.1")
+        if host in ("0.0.0.0", "::", ""):
+            host = "127.0.0.1"
+        port = cfg.get("port") or 7711
+        root = f"http://{host}:{port}"
+    model = str(cfg.get("model_name") or "qwen35moe")
+    context = extract_flag_int(list(cfg.get("args") or []), "--max-context") or int(cfg.get("context") or 0) or DEFAULT_CONTEXT
+    return ConnectTarget(base_url=root + "/v1", model=model, context=int(context),
+                         api_key=str(cfg.get("api_key") or PLACEHOLDER_KEY))
+
+
+def config_path_for(harness: str, *, home: Path | None = None, xdg_config_home: str | None = None) -> Path:
+    """Where the harness keeps its user config: OpenCode under $XDG_CONFIG_HOME/opencode/ (or
+    ~/.config/opencode/ on every platform, Windows included), Pi under ~/.pi/agent/."""
+    home = Path(home) if home is not None else Path.home()
+    if harness == "opencode":
+        base = Path(xdg_config_home) if xdg_config_home else home / ".config"
+        return base / "opencode" / "opencode.json"
+    if harness == "pi":
+        return home / ".pi" / "agent" / "models.json"
+    raise ValueError(f"unknown harness {harness!r}: expected one of {', '.join(SUPPORTED_HARNESSES)}")
+
+
+def _display_name(model: str) -> str:
+    return f"{model} (Mantiq)"
+
+
+def provider_config(harness: str, target: ConnectTarget) -> dict:
+    """The config fragment to merge: only the `mantiq` provider entry (plus OpenCode's $schema marker)."""
+    if harness == "opencode":
+        return {
+            "$schema": "https://opencode.ai/config.json",
+            "provider": {"mantiq": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "Mantiq (local)",
+                "options": {"baseURL": target.base_url, "apiKey": target.api_key},
+                "models": {target.model: {
+                    "name": _display_name(target.model),
+                    "limit": {"context": target.context, "input": target.input_limit,
+                              "output": target.output_cap}}},
+            }},
+        }
+    if harness == "pi":
+        return {"providers": {"mantiq": {
+            "api": "openai-completions",
+            "baseUrl": target.base_url,
+            "apiKey": target.api_key,
+            "compat": {"supportsDeveloperRole": False, "supportsReasoningEffort": False},
+            "models": [{
+                "id": target.model,
+                "name": _display_name(target.model),
+                "reasoning": True,
+                "input": ["text"],
+                "contextWindow": target.context,
+                "maxTokens": target.output_cap,
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            }],
+        }}}
+    raise ValueError(f"unknown harness {harness!r}: expected one of {', '.join(SUPPORTED_HARNESSES)}")
+
+
+def _merge(old, new):
+    if isinstance(old, dict) and isinstance(new, dict):
+        out = dict(old)
+        for k, v in new.items():
+            out[k] = _merge(old[k], v) if k in old else v
+        return out
+    return new
+
+
+def merge_provider_config(old: dict, harness: str, fragment: dict) -> dict:
+    """Deep-merge the mantiq fragment into the user's config (new wins on the mantiq keys, everything
+    else preserved).  OpenCode also gets a default model when none is set."""
+    merged = _merge(old, fragment)
+    if harness == "opencode" and not merged.get("model"):
+        model = next(iter((fragment.get("provider") or {}).get("mantiq", {}).get("models") or {}), None)
+        if model:
+            merged["model"] = f"mantiq/{model}"
+    return merged
+
+
+def write_connect_config(harness: str, target: ConnectTarget, *, dry_run: bool = False,
+                         home: Path | None = None, xdg_config_home: str | None = None,
+                         now: str | None = None) -> ConnectWriteResult:
+    """Write (or, dry-run, only plan) the merged config.  An existing file is copied to
+    `<name>.bak.<YYYYMMDD-HHMMSS>` first; a file that is not JSON is replaced (still backed up)."""
+    path = config_path_for(harness, home=home, xdg_config_home=xdg_config_home)
+    fragment = provider_config(harness, target)
+    existed = path.is_file()
+    merged: dict[str, Any] = merge_provider_config({}, harness, fragment)
+    if existed:
+        try:
+            old = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            old = None
+        if isinstance(old, dict):
+            merged = merge_provider_config(old, harness, fragment)
+            action = "merged"
+        else:
+            action = "replaced"
+    else:
+        action = "created"
+    text = json.dumps(merged, indent=2) + "\n"
+    if existed and path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n") == text:
+        return ConnectWriteResult(path, None, "unchanged")
+    stamp = now or time.strftime("%Y%m%d-%H%M%S")
+    backup = path.with_name(f"{path.name}.bak.{stamp}") if existed else None
+    if dry_run:
+        return ConnectWriteResult(path, backup, "would_" + action.rstrip("d") if action != "merged" else "would_merge")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if backup is not None:
+        shutil.copy2(path, backup)
+    atomic_write_json(path, merged, indent=2)
+    try:
+        os.chmod(path, 0o600)          # it can hold the API key (best effort, POSIX semantics)
+    except OSError:
+        pass
+    return ConnectWriteResult(path, backup, action)
+
+
+def audit_config(harness: str, path: Path, model: str | None = None) -> tuple[CheckResult, ConnectTarget | None]:
+    """Step 1 of the check: the file exists, parses, and carries a usable mantiq provider.  On success
+    the second element is the target *as saved* (base URL, model, key), so the probe proves the saved
+    config, not a fresh guess.  A saved config can hold several models (one entry per model ever
+    connected): `model` picks that model's entry when present, else the first - the dashboard passes
+    the running model, so its card compares the entry that matches what is actually serving."""
+    hint = f"run {ME} --connect {harness} to write it"
+    if not path.is_file():
+        return CheckResult("config", False, f"no config at {path}: {hint}"), None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as e:
+        return CheckResult("config", False, f"{path} is not valid JSON ({e}): {hint}"), None
+    if not isinstance(data, dict):
+        return CheckResult("config", False, f"{path} is not a JSON object: {hint}"), None
+    if harness == "opencode":
+        provider = ((data.get("provider") or {}).get("mantiq") or {})
+        options = provider.get("options") or {}
+        models = provider.get("models") or {}
+        base = options.get("baseURL")
+        model = model if isinstance(models, dict) and model in models else (
+            next(iter(models), None) if isinstance(models, dict) else None)
+        if provider.get("npm") != "@ai-sdk/openai-compatible" or not base or not model:
+            return CheckResult("config", False, f"{path}: no usable mantiq provider (npm/baseURL/models): {hint}"), None
+        limit = (models.get(model) or {}).get("limit") or {}
+        context = int(limit.get("context") or DEFAULT_CONTEXT)
+        return (CheckResult("config", True, f"{path}: mantiq provider for {model} at {base}"),
+                ConnectTarget(base_url=_server_root(str(base)) + "/v1", model=str(model), context=context,
+                              api_key=str(options.get("apiKey") or PLACEHOLDER_KEY)))
+    provider = ((data.get("providers") or {}).get("mantiq") or {})
+    models = provider.get("models") or []
+    entries = [m for m in models if isinstance(m, dict)] if isinstance(models, list) else []
+    first = next((m for m in entries if m.get("id") == model), entries[0] if entries else {})
+    base, model = provider.get("baseUrl"), first.get("id")
+    if not base or not model or provider.get("api") != "openai-completions":
+        return CheckResult("config", False, f"{path}: no usable mantiq provider (baseUrl/api/models): {hint}"), None
+    return (CheckResult("config", True, f"{path}: mantiq provider for {model} at {base}"),
+            ConnectTarget(base_url=_server_root(str(base)) + "/v1", model=str(model),
+                          context=int(first.get("contextWindow") or DEFAULT_CONTEXT),
+                          api_key=str(provider.get("apiKey") or PLACEHOLDER_KEY)))
+
+
+def _request(url: str, target: ConnectTarget, body: dict | None, timeout: float) -> dict:
+    headers = {"Accept": "application/json", "User-Agent": f"mntq-connect-check/{target.model}"}
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode("utf-8")
+    if target.api_key:
+        headers["Authorization"] = "Bearer " + target.api_key
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if body is not None else "GET")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def _why(e: Exception) -> str:
+    if isinstance(e, urllib.error.HTTPError):
+        if e.code in (401, 403):
+            return "the server refused the key: check apiKey in the harness config"
+        if e.code == 404:
+            return "the server answered 404: is this a Mantiq server at that address?"
+        return f"the server answered HTTP {e.code}"
+    if isinstance(e, (urllib.error.URLError, TimeoutError, OSError)):
+        return f"could not reach the server ({e}): start it first ({ME}), then run the check again"
+    return f"{type(e).__name__}: {e}"
+
+
+def probe_server(target: ConnectTarget, *, timeout: float = 5.0) -> CheckResult:
+    """Step 2: GET {base}/models answers (the discovery call both harnesses make first)."""
+    try:
+        data = _request(target.base_url + "/models", target, None, timeout)
+    except Exception as e:  # noqa: BLE001 - a probe reports, it does not raise
+        return CheckResult("server", False, _why(e))
+    ids = [m.get("id") for m in data.get("data") or [] if isinstance(m, dict)]
+    detail = f"{target.base_url}/models answered" + (f" (models: {', '.join(str(i) for i in ids[:4])})" if ids else " (no models listed)")
+    return CheckResult("server", True, detail)
+
+
+def probe_tool_call(harness: str, target: ConnectTarget, *, timeout: float = 240.0) -> CheckResult:
+    """Step 3: one forced tool call, shaped as the harness sends it; the reply must call
+    ping_workspace with the asked-for message."""
+    body = {
+        "model": target.model,
+        "messages": [{"role": "user", "content": TOOL_PROMPT}],
+        "tools": [{"type": "function", "function": {
+            "name": TOOL_NAME, "description": "Acknowledge a message from the workspace",
+            "parameters": {"type": "object", "properties": {"message": {"type": "string"}},
+                           "required": ["message"]}}}],
+        "tool_choice": "required",
+        "max_tokens": 1024,
+        "temperature": 0,
+    }
+    try:
+        data = _request(target.base_url + "/chat/completions", target, body, timeout)
+        message = (data.get("choices") or [{}])[0].get("message") or {}
+        calls = message.get("tool_calls") or []
+    except Exception as e:  # noqa: BLE001 - a probe reports, it does not raise
+        return CheckResult("tool call", False, _why(e))
+    for call in calls:
+        fn = call.get("function") or {}
+        if fn.get("name") != TOOL_NAME:
+            continue
+        try:
+            args = json.loads(fn.get("arguments") or "{}")
+        except ValueError:
+            return CheckResult("tool call", False, f"called {TOOL_NAME} but its arguments are not valid JSON: {str(fn.get('arguments'))[:80]!r}")
+        if isinstance(args, dict) and "hello" in json.dumps(args).lower():
+            return CheckResult("tool call", True, f"called {TOOL_NAME} with {json.dumps(args)}")
+        return CheckResult("tool call", False, f"called {TOOL_NAME} with {json.dumps(args)[:80]}, not the message asked for")
+    asked = ", ".join(str(c.get("function", {}).get("name")) for c in calls if isinstance(c, dict)) or "nothing"
+    text = str(message.get("content") or "")[:60]
+    return CheckResult("tool call", False,
+                       f"called {asked} instead of {TOOL_NAME}; answered: {text!r}" if calls else
+                       f"the model answered in words ({text!r}) and did not call {TOOL_NAME}")
+
+
+def run_connect(harness: str, *, check: bool = False, url: str | None = None, dry_run: bool = False,
+                config_dicts: Sequence[dict] = (), home: Path | None = None,
+                xdg_config_home: str | None = None, timeout: float = 240.0) -> int:
+    """`--connect` (write/merge the provider), `--connect-check` / `--connect --check` (audit + probe).
+    Returns the process exit code: 0 only when the step(s) succeeded."""
+    target = resolve_target(url, config_dicts)
+    if check:
+        path = config_path_for(harness, home=home, xdg_config_home=xdg_config_home)
+        results: list[CheckResult] = []
+        config_result, saved = audit_config(harness, path, target.model)
+        results.append(config_result)
+        probe_target = saved if saved is not None else target
+        if saved is not None:
+            server = probe_server(probe_target)
+            results.append(server)
+            results.append(probe_tool_call(harness, probe_target, timeout=timeout)
+                           if server.ok else
+                           CheckResult("tool call", False, "not attempted: the server did not answer"))
+        for r in results:
+            say(f"[{('OK' if r.ok else 'FAIL')}] {r.name}: {r.detail}")
+        return 0 if all(r.ok for r in results) else 1
+    result = write_connect_config(harness, target, dry_run=dry_run, home=home,
+                                  xdg_config_home=xdg_config_home)
+    verb = {"created": "created", "merged": "merged into", "replaced": "replaced (not JSON) ",
+            "would_create": "would create", "would_merge": "would merge into",
+            "would_replace": "would replace (not JSON) ", "unchanged": "already up to date: "}[result.action]
+    say(f"{verb} {result.path}" + (f"  (backup: {result.backup})" if result.backup else ""))
+    if dry_run:
+        lines = json.dumps(provider_config(harness, target), indent=2).splitlines()
+        say("Dry run: nothing was written. The mantiq entry:")
+        for line in lines:
+            say("  " + line)
+    else:
+        ok("restart the harness (OpenCode / Pi) to pick it up" if result.action != "unchanged"
+           else "the config already held exactly this entry")
+        say(f"  then check it any time: {ME} --connect-check {harness}")
+    return 0
