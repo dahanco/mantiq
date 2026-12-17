@@ -984,8 +984,27 @@ bool GlmMetal::Impl::init_experts(std::string& err) {
                 }
                 exp_scales[(size_t) l * 2 + (size_t) w] = std::move(vals);
             }
+            if (!gpu_dev) {
+                // grid IQ types in the file, their streaming types in a CPU pool: converted at stream time
+                // (expert_pool.cpp); a GPU pool keeps the file's types (ggml-cuda reads them).
+                // MNTQ_IQ_REPACK=0 keeps them all; MNTQ_IQ1S_T=0 keeps IQ1_S.
+                const char* off = std::getenv("MNTQ_IQ_REPACK");
+                if (!off || off[0] != '0') {
+                    switch (t->type) {
+                        case GGML_TYPE_IQ1_S: {
+                            const char* v = std::getenv("MNTQ_IQ1S_T");
+                            if (!v || v[0] != '0') m.type = GGML_TYPE_IQ1_S_T;
+                            break;
+                        }
+                        case GGML_TYPE_IQ2_XXS: m.type = GGML_TYPE_IQ2_XXS_T; break;
+                        case GGML_TYPE_IQ2_XS:  m.type = GGML_TYPE_IQ2_XS_T;  break;
+                        case GGML_TYPE_IQ1_M:   m.type = GGML_TYPE_IQ1_M_T;   break;
+                        default: break;
+                    }
+                }
+            }
             layers[(size_t) l].push_back(m);
-            total += ggml_nbytes(t);
+            total += (size_t) ggml_row_size((ggml_type) m.type, m.ne0) * (size_t) m.ne1 * (size_t) g.n_expert;   // the pool's bytes (a converted type may be larger)
             ++w;
         }
     }

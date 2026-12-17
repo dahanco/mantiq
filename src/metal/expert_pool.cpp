@@ -378,6 +378,21 @@ ReadJob ExpertPool::job(Group& g, const ExpertMatrix& m, int e, int w, int s) co
         j.conv_scale = m.scales ? m.scales[e] : 1.0f;
         j.conv_values = m.ne0 * m.ne1;
     }
+    if (m.type != m.src_type) {   // a grid IQ type in the file, its streaming type in the pool: convert on the way in
+        void (*fn)(const void*, void*, int64_t) = nullptr;
+        switch (m.src_type) {
+            case GGML_TYPE_IQ1_S:   fn = iq1_s_to_iq1_s_t; break;
+            case GGML_TYPE_IQ2_XXS: fn = iq2_xxs_to_iq2_xxs_t; break;
+            case GGML_TYPE_IQ2_XS:  fn = iq2_xs_to_iq2_xs_t; break;
+            case GGML_TYPE_IQ1_M:   fn = iq1_m_to_iq1_m_t; break;
+        }
+        if (fn) {
+            j.conv_t = true;
+            j.src_bytes = m.expert_bytes;
+            j.conv_values = m.ne0 * m.ne1;
+            j.conv_fn = fn;
+        }
+    }
     if (host_ptr_) {
         j.dst = (char*) g.t[w]->data + (size_t) s * g.ebytes[w];
     } else {
@@ -389,8 +404,9 @@ ReadJob ExpertPool::job(Group& g, const ExpertMatrix& m, int e, int w, int s) co
 
 bool ExpertPool::stream(std::vector<ReadJob>& jobs, std::string& err) {
     if (host_ptr_) {   // a host pool: the bytes land in the tensors themselves (NVFP4 slices via scratch)
-        std::vector<ReadJob> plain, conv;
-        for (const ReadJob& j : jobs) (j.conv && !j.src ? conv : plain).push_back(j);
+        std::vector<ReadJob> plain, conv, convt;
+        for (const ReadJob& j : jobs)
+            (j.conv && !j.src ? conv : j.conv_t && !j.src ? convt : plain).push_back(j);
         if (!plain.empty() && !reader_->read(plain, err)) return false;
         const int workers = std::max(1, std::min(io_threads_, 8));
         size_t i = 0;
@@ -429,6 +445,42 @@ bool ExpertPool::stream(std::vector<ReadJob>& jobs, std::string& err) {
             }
             i = j;
         }
+        // grid IQ -> streaming _T slices: read the file slice (src_bytes) into scratch, convert into the pool slice
+        i = 0;
+        while (i < convt.size()) {
+            size_t j = i, scratch_bytes = 0;
+            while (j < convt.size() && (j == i || scratch_bytes + convt[j].src_bytes <= (64ull << 20))) {
+                scratch_bytes += convt[j].src_bytes;
+                ++j;
+            }
+            std::vector<std::vector<uint8_t>> scratch(j - i);
+            std::vector<ReadJob> reads;
+            for (size_t k = i; k < j; ++k) {
+                scratch[k - i].resize(convt[k].src_bytes);
+                ReadJob r = convt[k];
+                r.dst = scratch[k - i].data();
+                r.bytes = convt[k].src_bytes;
+                reads.push_back(r);
+            }
+            if (!reader_->read(reads, err)) return false;
+            std::atomic<size_t> next{i};
+            auto work = [&] {
+                for (;;) {
+                    const size_t k = next.fetch_add(1);
+                    if (k >= j) return;
+                    convt[k].conv_fn(scratch[k - i].data(), convt[k].dst, convt[k].conv_values);
+                }
+            };
+            if (workers <= 1 || j - i < 2) {
+                work();
+            } else {
+                std::vector<std::thread> pool;
+                for (int t = 1; t < workers; ++t) pool.emplace_back(work);
+                work();
+                for (auto& t : pool) t.join();
+            }
+            i = j;
+        }
         return true;
     }
     auto copy_in = [&](const std::vector<ReadJob>& v) {
@@ -450,12 +502,27 @@ bool ExpertPool::stream(std::vector<ReadJob>& jobs, std::string& err) {
     if (!mem.empty()) {
         std::vector<ReadJob> reads;
         for (const ReadJob& j : mem)
-            if (j.src == nullptr) reads.push_back(j);
+            if (j.src == nullptr && !j.conv_t) reads.push_back(j);
         if (!reads.empty() && !reader_->read(reads, err)) return false;
         for (const ReadJob& j : reads)   // NVFP4 slices land converted in the cache entry (in place: same size)
             if (j.conv) nvfp4_to_q4k((const uint8_t*) j.dst, j.conv_values, j.conv_scale, (uint8_t*) j.dst);
+        // _T slices land converted in the cache entry (read at the file's size, converted up)
+        for (const ReadJob& j : mem) {
+            if (!j.conv_t || j.src != nullptr) continue;
+            std::vector<uint8_t> buf(j.src_bytes);
+            ReadJob r = j;
+            r.dst = buf.data();
+            r.bytes = j.src_bytes;
+            if (!reader_->read({r}, err)) return false;
+            j.conv_fn(buf.data(), j.dst, j.conv_values);
+        }
         copy_in(mem);
     }
+    for (const ReadJob& j : staged)   // _T conversion needs a host section (the loader keeps it off device pools)
+        if (j.conv_t) {
+            err = "ExpertPool::stream: a _T slice reached a device pool's staging";
+            return false;
+        }
     for (size_t i = 0; i < staged.size();) {
         std::vector<ReadJob> batch;   // the slices read in one pass, laid out in stage_
         size_t used = 0;
@@ -573,7 +640,7 @@ bool ExpertPool::init(const std::vector<std::vector<ExpertMatrix>>& layers, int 
                 G.type[w] = L.m[w].type;
                 G.ne0[w] = L.m[w].ne0;
                 G.ne1[w] = L.m[w].ne1;
-                G.ebytes[w] = L.m[w].expert_bytes;
+                G.ebytes[w] = (size_t) ggml_row_size((ggml_type) G.type[w], G.ne0[w]) * (size_t) G.ne1[w];   // the pool slice's bytes (a converted type may differ from the file's)
             }
             groups_.push_back(G);
             group_layers.push_back(0);
@@ -859,6 +926,7 @@ bool ExpertPool::ensure(int layer, const int32_t* experts, size_t n, int32_t* sl
                     ReadJob j = job(G, L.m[w], e, w, s);
                     j.src = G.ram + (size_t) cached * G.ram_block + G.ram_off[w];
                     j.conv = false;   // the cache entry already holds the converted bytes
+                    j.conv_t = false;
                     jobs.push_back(j);
                 }
             } else {

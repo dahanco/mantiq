@@ -482,6 +482,80 @@ IQ_BMI2 void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
     }
 }
 
+// IQ1_S_T rows [r0, r1) of NT tokens: the streaming layout's blocks (ggml's vec_dot_iq1_s_t_q8_K reordered so
+// each block's codes and scales decode once for all the tokens). The codes are g+1; subtracting 1 before the madd
+// gives each lane the integer ggml's IQ1_S/T dot has, and the delta term (s1) stays scalar. The float steps keep
+// iq1s_rows_avx2's forms (g_iq1_fma), so own_check finds the form that gives ggml-cpu's T dot its bits.
+template <int NT>
+IQ_BMI2 void iq1st_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0,
+                            int r1) {
+    const bool fa = (g_iq1_fma & 1) != 0, ff = (g_iq1_fma & 2) != 0;
+    const __m256i m1 = _mm256_set1_epi8(1);
+    const __m256i m3 = _mm256_set1_epi8(3);
+    for (int r = r0; r < r1; ++r) {
+        const block_iq1_s_t* x = (const block_iq1_s_t*) (w + (size_t) r * rb);
+        __m256 accf[NT];
+        float acc1[NT];
+        for (int t = 0; t < NT; ++t) {
+            accf[t] = _mm256_setzero_ps();
+            acc1[t] = 0.0f;
+        }
+        for (int i = 0; i < nb; ++i) {
+            __m256i sumi[NT];
+            int s1[NT];   // delta term per token
+            for (int t = 0; t < NT; ++t) {
+                sumi[t] = _mm256_setzero_si256();
+                s1[t] = 0;
+                for (int ib = 0; ib < QK_K / 32; ++ib) {
+                    const int ls = x[i].meta[ib] & 15;
+                    const int bsum = y[t][i].bsums[2 * ib] + y[t][i].bsums[2 * ib + 1];
+                    s1[t] += (x[i].meta[ib] & 16 ? -1 : 1) * ls * bsum;
+                }
+            }
+            for (int h = 0; h < 2; ++h) {
+                const __m256i bits = _mm256_loadu_si256((const __m256i*) (x[i].codes + h * 32));
+                for (int sf = 0; sf < 4; ++sf) {
+                    const __m256i cs = (sf == 0) ? _mm256_and_si256(bits, m3)
+                                                 : _mm256_and_si256(_mm256_srli_epi16(bits, 2 * sf), m3);
+                    const __m256i c = _mm256_set1_epi16((short) (x[i].meta[h * 4 + sf] & 15));
+                    for (int t = 0; t < NT; ++t) {
+                        const __m256i q8b = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + h * 128 + sf * 32));
+                        const __m256i dot = _mm256_sub_epi16(_mm256_maddubs_epi16(cs, q8b), _mm256_maddubs_epi16(m1, q8b));
+                        sumi[t] = _mm256_add_epi32(sumi[t], _mm256_madd_epi16(dot, c));
+                    }
+                }
+            }
+            const float dx = h2f(x[i].d);
+            for (int t = 0; t < NT; ++t) {
+                const float d = y[t][i].d * dx;
+                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi[t]), accf[t]);
+                acc1[t] = fa ? std::fma(d, (float) s1[t], acc1[t]) : acc1[t] + mul_exact(d, (float) s1[t]);
+            }
+        }
+        for (int t = 0; t < NT; ++t)
+            out[t][r - r0] = ff ? std::fma(IQ1S_DELTA, acc1[t], hsum_ggml(accf[t])) : hsum_ggml(accf[t]) + mul_exact(IQ1S_DELTA, acc1[t]);
+    }
+}
+
+void iq1st_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
+    const int nb = n / QK_K;
+    for (int t0 = 0; t0 < nt; t0 += 4) {
+        const block_q8_K* y[4];
+        float* o[4];
+        const int c = nt - t0 < 4 ? nt - t0 : 4;
+        for (int t = 0; t < c; ++t) {
+            y[t] = (const block_q8_K*) act[t0 + t];
+            o[t] = out[t0 + t];
+        }
+        switch (c) {
+            case 1: iq1st_rows_avx2<1>(w, rb, nb, y, o, r0, r1); break;
+            case 2: iq1st_rows_avx2<2>(w, rb, nb, y, o, r0, r1); break;
+            case 3: iq1st_rows_avx2<3>(w, rb, nb, y, o, r0, r1); break;
+            default: iq1st_rows_avx2<4>(w, rb, nb, y, o, r0, r1); break;
+        }
+    }
+}
+
 // ---- the same rows in 512-bit lanes (AVX-512 BW + VBMI, BMI2: Ice Lake and later Intel, Zen 4 / Zen 5), the GLM
 // lane's one-token IQ2_XXS scheme (src/kernels/cpu/iq_avx512_one.cpp) for 3-bit grids: every grid byte is one of 8
 // levels, so an entry is four 3-bit codes (a u16) and the grid's codes fit in registers - IQ3_XXS's 256 in 8 zmm,
@@ -790,6 +864,7 @@ void own_rows(int type, const uint8_t* w, size_t rb, int n, const void* const* a
     }
     if (type == GGML_TYPE_IQ3_S) return iq_rows_n<21>(w, rb, n, act, nt, out, r0, r1);
     if (type == GGML_TYPE_IQ1_S) return iq1s_rows_n(w, rb, n, act, nt, out, r0, r1);
+    if (type == GGML_TYPE_IQ1_S_T) return iq1st_rows_n(w, rb, n, act, nt, out, r0, r1);
     if (type == GGML_TYPE_IQ2_XS) return x512_rows<17>(w, rb, n, act, nt, out, r0, r1);
     if (type == GGML_TYPE_IQ1_M) return x512_rows<29>(w, rb, n, act, nt, out, r0, r1);
 #endif
@@ -919,6 +994,7 @@ bool own(int type) {
         case GGML_TYPE_IQ1_S: k = 4; break;
         case GGML_TYPE_IQ2_XS: k = 5; break;
         case GGML_TYPE_IQ1_M: k = 6; break;
+        case GGML_TYPE_IQ1_S_T: k = 7; break;
         default: return false;
     }
     static int mode = -1;   // DS4_IQ_OWN: -1 measured, 0 never, 1 always
@@ -936,9 +1012,10 @@ bool own(int type) {
         return mode != 0 && isa().avx2;
     }();
     // (IQ2 on an AVX-512 CPU: the GLM lane's AVX-512 rows serve them, unless DS4_IQ_AVX2; IQ1_S has no such rows)
-    if (!allowed || ((k == 2 || k == 3) && isa().w512 && !force_avx2) || (k >= 5 && x512_from(type) == 0)) return false;
-    static std::once_flag once[7];
-    static bool ok[7];
+    if (!allowed || ((k == 2 || k == 3) && isa().w512 && !force_avx2) ||
+        (k >= 5 && k != 7 && x512_from(type) == 0)) return false;   // (k=7, IQ1_S_T: AVX2 rows, no 512 form)
+    static std::once_flag once[8];
+    static bool ok[8];
     std::call_once(once[k], [&] {
         if (x512_from(type) > 0) {   // (the AVX-512 rows without VBMI: chosen by the CPU, x512_from)
             bool good = false;
@@ -968,7 +1045,7 @@ bool own(int type) {
         bool* gflag = k == 0 ? &g_gather18 : k == 1 ? &g_gather21 : k == 2 ? &g_ct16 :
                       k == 4 && isa().bmi2 && !no_pdep ? &g_iq1_pdep : nullptr;   // (the second form)
         bool good = false;
-        if (k == 4) {   // (IQ1_S: the float steps' form that gives ggml-cpu's bits, gcc's FMAs first)
+        if (k == 4 || k == 7) {   // (IQ1_S / IQ1_S_T: the float steps' form that gives ggml-cpu's bits, gcc's FMAs first)
             for (int m : {3, 0, 1, 2}) {
                 g_iq1_fma = m;
                 if ((good = own_check(type))) break;
@@ -999,7 +1076,7 @@ bool own(int type) {
         // prompt - then hits them alike), and ours taken only when clearly faster (10 %): the choice changes no answer,
         // a wrong one costs time (Uranus' Golden Cove: one-shot timings 30-80 % apart run to run, the choice flipping)
         // (IQ1_S timed on 4 tokens: on one, ours does ggml's work and is no faster - it serves 2 tokens or more, own_nt)
-        const int nt = k == 4 ? 4 : 1;
+        const int nt = (k == 4 || k == 7) ? 4 : 1;
         double tn = 1e30, tb = 1e30, tg = 1e30;
         for (int it = 0; it < 5; ++it) {
             tn = std::min(tn, time_variant(type, 0, nt));
@@ -1025,6 +1102,7 @@ std::atomic<bool> g_iq1_on{true};
 // without pdep (iq1_no_pdep): then ours for every call, ggml-cpu's dot taking pdep's microcode on such a CPU
 bool own_nt(int type, int nt) {
     if (type == GGML_TYPE_IQ1_S && !iq1_no_pdep() && (nt < 2 || !g_iq1_on.load(std::memory_order_relaxed))) return false;
+    if (type == GGML_TYPE_IQ1_S_T && nt < 2) return false;   // (one token: ggml-cpu's dot)
 #if defined(IQ_X86)
     if (!own(type)) return false;
     return !x512_type(type) || nt >= x512_from(type);   // (IQ1_M on Zen 4: from 2 tokens)

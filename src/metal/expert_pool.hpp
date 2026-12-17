@@ -32,11 +32,21 @@ struct ReadJob {
     bool conv = false;             // the file slice is NVFP4: convert it to Q4_K (sidecar scale) on the way in
     float conv_scale = 1.0f;       // ... this expert's .scale value
     int64_t conv_values = 0;       // ... over this many values (the slice's ne0*ne1)
+    bool conv_t = false;           // the file slice is a grid IQ type: convert it to its streaming type (bigger pool slice)
+    size_t src_bytes = 0;          // ... the file slice's bytes (conv_t only; bytes is the pool slice's)
+    void (*conv_fn)(const void*, void*, int64_t) = nullptr;   // ... the converter (conv_t only)
 };
 
 // One NVFP4 slice -> Q4_K (same bytes per value), the .scale sidecar folded in before encoding;
 // src and dst may be the same buffer (each 256-value group is read whole before it is written).
 void nvfp4_to_q4k(const uint8_t* src, int64_t n_values, float scale, uint8_t* dst);
+
+// grid IQ types -> their streaming layouts (ggml-quants.c): same weights, bigger blocks;
+// declared at global scope with C linkage in ggml-quants.h - repeated here (void* form) for this header
+extern "C" void iq1_s_to_iq1_s_t(const void* src, void* dst, int64_t k);
+extern "C" void iq2_xxs_to_iq2_xxs_t(const void* src, void* dst, int64_t k);
+extern "C" void iq2_xs_to_iq2_xs_t(const void* src, void* dst, int64_t k);
+extern "C" void iq1_m_to_iq1_m_t(const void* src, void* dst, int64_t k);
 
 // A fixed set of threads doing pread; read() splits the jobs into <= 1 MiB pieces and blocks until all are done.
 class ParallelReader {
