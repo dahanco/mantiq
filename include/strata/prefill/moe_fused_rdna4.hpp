@@ -20,20 +20,20 @@ struct Geometry {
 bool available();
 bool supported(int gu_type, int down_type);
 size_t act_bytes(int64_t rows, int64_t cols);
-void quantize(const float* x, int64_t rows, int64_t cols, void* xa, void* stream);
+bool quantize(const float* x, int64_t rows, int64_t cols, void* xa, void* stream);
 
 // Bounds may start at a nonzero offset. src, ha and out start at this set's row 0.
 // xa is the whole layer's quantized token input; src indexes its token rows.
 // Weights remain in the existing resident/prestaged/ring slots (stride bytes).
-void experts(const uint8_t* wbase, size_t stride, const Geometry& geometry,
+bool experts(const uint8_t* wbase, size_t stride, const Geometry& geometry,
              int n_expert, const int* bounds, const int* host_bounds, void* tiles, const void* xa,
              const int* src, void* ha, float* out, void* stream);
 // the two passes apart (the caller's own buffers between them; src nullptr: xa holds the rows in their order)
-void experts_gate_up(const uint8_t* wbase, size_t stride, const Geometry& geometry, int n_expert, const int* bounds,
+bool experts_gate_up(const uint8_t* wbase, size_t stride, const Geometry& geometry, int n_expert, const int* bounds,
                      const int* host_bounds, void* tiles, const void* xa, const int* src, void* ha, void* stream);
-void experts_down(const uint8_t* wbase, size_t stride, const Geometry& geometry, int n_expert, const int* bounds,
+bool experts_down(const uint8_t* wbase, size_t stride, const Geometry& geometry, int n_expert, const int* bounds,
                   const int* host_bounds, void* tiles, const void* ha, float* out, void* stream);
 // quantize's int8 rows of the rows idx[r] of x (ldx floats apart), packed in that order
-void quantize_rows(const float* x, int64_t ldx, const int* idx, int64_t rows, int64_t cols, void* xa, void* stream);
+bool quantize_rows(const float* x, int64_t ldx, const int* idx, int64_t rows, int64_t cols, void* xa, void* stream);
 
 } // namespace strata::prefill::rdna4

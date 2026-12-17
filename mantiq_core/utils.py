@@ -1019,7 +1019,15 @@ def safetensors_short(path: Path) -> str | None:
         head = None
     if not isinstance(head, dict):
         return "not a whole .safetensors file"
-    need = 8 + n + max((v["data_offsets"][1] for k, v in head.items() if k != "__metadata__"), default=0)
+    ends = []
+    for k, v in head.items():
+        if k == "__metadata__":
+            continue
+        offs = v.get("data_offsets") if isinstance(v, dict) else None
+        if not isinstance(offs, (list, tuple)) or len(offs) != 2 or not all(isinstance(x, int) for x in offs):
+            return "not a whole .safetensors file"
+        ends.append(offs[1])
+    need = 8 + n + (max(ends) if ends else 0)
     return None if have >= need else f"short: {have:,} of {need:,} bytes"
 
 
@@ -1374,7 +1382,7 @@ def gguf_metadata(path: Path) -> dict:
     import gguf_reader as G
     try:
         return G.GGUFFile(Path(path)).metadata
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, struct.error):
         return {}
 
 
@@ -1410,7 +1418,7 @@ def gguf_has_tensor(src, needle: str) -> bool:
     import gguf_reader as G
     try:
         return bool(G.GGUFFile(Path(src)).find(needle))
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, struct.error):
         return False
 
 
@@ -1421,7 +1429,7 @@ def gguf_tensor(src, needle: str):
     import gguf_reader as G
     try:
         hits = G.GGUFFile(Path(src)).find(needle)
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, struct.error):
         return None
     return next((t for t in hits if t.name == needle), hits[0] if hits else None)
 

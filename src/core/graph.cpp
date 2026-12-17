@@ -57,18 +57,18 @@ bool CapturedGraph::end(void* stream, std::string& err) {
 
     nodes_ = 0;
     e = cudaGraphGetNodes(graph_, nullptr, &nodes_);
-    if (e != cudaSuccess) return fail(err, "cudaGraphGetNodes", e);
+    if (e != cudaSuccess) { reset(); return fail(err, "cudaGraphGetNodes", e); }
     // A capture that recorded NOTHING is a wiring mistake, and a graph that replays nothing produces no error
     // and no output - the silent kind of failure this project keeps paying for.
     if (nodes_ == 0) { err = "end: the capture recorded ZERO nodes - the body launched nothing"; reset(); return false; }
 
     e = cudaGraphInstantiate(&exec_, graph_, nullptr, nullptr, 0);
-    if (e != cudaSuccess) return fail(err, "cudaGraphInstantiate", e);
+    if (e != cudaSuccess) { reset(); return fail(err, "cudaGraphInstantiate", e); }
 
     // The completion event is recorded ONCE and reused: `launch` records it again after each replay, which is
     // what makes `wait_ms` a query rather than a sync.
     e = cudaEventCreateWithFlags(&done_, cudaEventDisableTiming);
-    if (e != cudaSuccess) return fail(err, "cudaEventCreateWithFlags", e);
+    if (e != cudaSuccess) { reset(); return fail(err, "cudaEventCreateWithFlags", e); }
     return true;
 }
 

@@ -460,6 +460,21 @@ struct Pack {
                 dfds.push_back(os::open_direct(model_dir + "/" + files[i]));
                 pfds.push_back(os::open_par(model_dir + "/" + files[i]));
             }
+        // every tensor's file/offset/bytes must land inside its file: a corrupt tensors.txt would otherwise
+        // read past a mapping (or into an unrelated file) at the first get()
+        for (const auto& [name, x] : t) {
+            if (x.file < 0 || (size_t) x.file >= files.size()) {
+                err = name + ": bad file index";
+                return false;
+            }
+            const uint64_t sz = (gguf && (size_t) x.file < maps.size() && maps[(size_t) x.file].first != nullptr)
+                                    ? (uint64_t) maps[(size_t) x.file].second
+                                    : os::file_size(fds[(size_t) x.file]);
+            if (x.off > sz || x.bytes > sz - x.off) {
+                err = name + ": outside its file";
+                return false;
+            }
+        }
         // the Engram tables
         std::FILE* e = std::fopen((d + "/engram.bin").c_str(), "rb");
         if (e == nullptr) {
@@ -472,15 +487,20 @@ struct Pack {
                   std::fread(hdr, 4, 6, e) == 6;
         if (ok) {
             eg_vocab = hdr[0], eg_layers = hdr[1], eg_ngram = hdr[2], eg_heads = hdr[3], eg_hd = hdr[4], eg_pad = hdr[5];
-            const int cols = (eg_ngram - 1) * eg_heads;
-            eg_map.resize((size_t) eg_vocab);
-            eg_mult.resize((size_t) eg_layers * eg_ngram);
-            eg_primes.resize((size_t) eg_layers * cols);
-            eg_off.resize((size_t) eg_layers * cols);
-            ok = std::fread(eg_map.data(), 4, eg_map.size(), e) == eg_map.size() &&
-                 std::fread(eg_mult.data(), 8, eg_mult.size(), e) == eg_mult.size() &&
-                 std::fread(eg_primes.data(), 8, eg_primes.size(), e) == eg_primes.size() &&
-                 std::fread(eg_off.data(), 8, eg_off.size(), e) == eg_off.size();
+            // a corrupt header: a non-positive layer/head/ngram count makes cols (and the resize sizes) negative,
+            // which throws length_error, and later indexes the ds4.txt engram_layer_ids list out of bounds
+            ok = eg_vocab > 0 && eg_layers > 0 && eg_ngram >= 1 && eg_heads > 0 && eg_hd > 0;
+            if (ok) {
+                const int cols = (eg_ngram - 1) * eg_heads;
+                eg_map.resize((size_t) eg_vocab);
+                eg_mult.resize((size_t) eg_layers * eg_ngram);
+                eg_primes.resize((size_t) eg_layers * cols);
+                eg_off.resize((size_t) eg_layers * cols);
+                ok = std::fread(eg_map.data(), 4, eg_map.size(), e) == eg_map.size() &&
+                     std::fread(eg_mult.data(), 8, eg_mult.size(), e) == eg_mult.size() &&
+                     std::fread(eg_primes.data(), 8, eg_primes.size(), e) == eg_primes.size() &&
+                     std::fread(eg_off.data(), 8, eg_off.size(), e) == eg_off.size();
+            }
         }
         std::fclose(e);
         if (!ok) {
@@ -3423,6 +3443,13 @@ struct Model::Impl {
         g.from(pk);
         if (g.dim == 0 || g.nl == 0 || (int) g.ratios.size() < g.nl) {
             err = o.pack + "/ds4.txt: incomplete geometry";
+            return false;
+        }
+        // engram.bin's layer count and ds4.txt's engram_layer_ids must agree: the load indexes the latter by the
+        // former, so a mismatch reads out of bounds (and names the wrong checkpoint layers)
+        if (pk.eg_layers > 0 && (int) g.eg_layers.size() != pk.eg_layers) {
+            err = "engram.bin: " + std::to_string(pk.eg_layers) + " layers but ds4.txt lists " +
+                  std::to_string(g.eg_layers.size());
             return false;
         }
         if (g.hd != 512 || g.ix_hd != 128 || g.k_exp > 8 || g.hc > 8) {

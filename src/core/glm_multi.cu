@@ -221,11 +221,12 @@ bool Glm5Model::multi_issue(int s, int32_t token, const strata::kernels::Sampler
     seq_bind_all(s);
     FastState* F = fast_;
     SeqCtx& c = seq_[(size_t) s];
-    const int64_t p = pos_++;
+    const int64_t p = pos_;
     if (p + 1 >= max_ctx_) {
         err = "glm multi: the context is full";
         return false;
     }
+    pos_ = p + 1;   // only advance once the request is known to fit
     const ggml_type_traits* tt = ggml_get_type_traits((ggml_type) pack_emb_type_);
     if (tt == nullptr || tt->to_float == nullptr || pack_emb_src_ == nullptr) {
         err = "glm multi: no embedding dequantizer";

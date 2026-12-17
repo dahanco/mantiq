@@ -583,6 +583,8 @@ struct TpEngine::Impl {
             TK(cudaStreamCreateWithFlags(&m.s, cudaStreamNonBlocking));
             if (cublasCreate(&m.blas) != CUBLAS_STATUS_SUCCESS || cublasSetStream(m.blas, m.s) != CUBLAS_STATUS_SUCCESS ||
                 cublasSetMathMode(m.blas, CUBLAS_PEDANTIC_MATH) != CUBLAS_STATUS_SUCCESS) {
+                if (m.blas) cublasDestroy(m.blas);   // free what this member already created
+                if (m.s) cudaStreamDestroy(m.s);
                 err = "tp: cuBLAS on CUDA" + std::to_string(id);
                 return false;
             }

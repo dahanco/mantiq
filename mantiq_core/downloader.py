@@ -347,6 +347,7 @@ def fetch_files(m: dict, shards: list, missing: list, urls: dict) -> None:
         total = sum(want.values()) if all(want.values()) else m.get("download_gb", 0) * 1e9
         size = lambda s: s.stat().st_size if s.exists() else 0   # noqa: E731
         stuck, after, start_size = {s: 0 for s in missing}, {s: 0.0 for s in missing}, {}
+        errs: dict = {}
         t0, base, last = time.time(), sum(size(s) for s in shards), 0.0
         while queue or running:
             now = time.time()
@@ -355,15 +356,24 @@ def fetch_files(m: dict, shards: list, missing: list, urls: dict) -> None:
                 start_size[s] = size(s)
                 cmd = ["curl", "-sS", "-L", "--fail"] + (["-H", f"@{auth}"] if auth else []) + CURL_RESUME + \
                     ["-o", str(s), urls[s]]
-                running[s] = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                              stderr=subprocess.PIPE)
+                # curl's stderr lands in a temp file, not a pipe: a chatty failure that fills a 64 KB pipe
+                # would block curl forever (poll() would never return and the wait loop would hang)
+                errf = tempfile.TemporaryFile()
+                running[s] = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errf)
+                errs[s] = errf
             time.sleep(1)
             for s, p in list(running.items()):
                 rc = p.poll()
                 if rc is None:
                     continue
                 del running[s]
-                err = (p.communicate()[1] or b"").decode(errors="replace").strip().splitlines()
+                errf = errs.pop(s, None)
+                raw = b""
+                if errf is not None:
+                    errf.seek(0)
+                    raw = errf.read()
+                    errf.close()
+                err = (raw or b"").decode(errors="replace").strip().splitlines()
                 have = size(s)
                 if want[s] is not None and have > want[s]:   # (more than the file: its tail is wrong - start it over)
                     s.unlink()

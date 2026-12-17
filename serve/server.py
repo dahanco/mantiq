@@ -2150,12 +2150,30 @@ class Vision:
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=self.log or subprocess.DEVNULL, text=True, encoding="utf-8",
                                          bufsize=1, env=self.env)
-            line = self.proc.stdout.readline()
+            line = self._readline(120.0)
             if not line.startswith("READY"):
                 raise RuntimeError("the vision encoder did not start: " + line.strip())
         except Exception:
             self._stop()
             raise
+
+    def _readline(self, timeout: float) -> str:
+        """The child's first stdout line, or a RuntimeError once `timeout` s pass: a hung encoder would
+        otherwise block the load (and the whole request) on readline() forever."""
+        box: dict[str, str] = {}
+
+        def _read():
+            try:
+                box["line"] = self.proc.stdout.readline()
+            except Exception:
+                box["line"] = ""
+
+        t = threading.Thread(target=_read, daemon=True)
+        t.start()
+        t.join(timeout)
+        if t.is_alive():
+            raise RuntimeError("the vision encoder did not start within %.0f s" % timeout)
+        return box.get("line", "")
 
     def _stop(self):
         if self.proc is not None:
@@ -2199,12 +2217,37 @@ class Vision:
                     self._stop()
 
     @staticmethod
+    def _assert_public_url(url: str) -> None:
+        """Reject a URL whose host is not a public address. An image URL arrives in a request, so fetching it
+        blindly would let a client reach loopback, a private LAN, or a link-local/metadata address
+        (169.254.169.254) from the server - an SSRF into the host it runs on."""
+        import ipaddress
+        host = urlsplit(url).hostname
+        if not host:
+            raise ValueError("the image URL has no host")
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except OSError as e:
+            raise ValueError(f"the image host could not be resolved ({e})") from None
+        for info in infos:
+            if not ipaddress.ip_address(info[4][0]).is_global:
+                raise ValueError("the image URL must point to a public address")
+
+    @staticmethod
     def load(source: str) -> bytes:
         if source.startswith("data:"):
             return base64.b64decode(source.split(",", 1)[1])
         if source.startswith(("http://", "https://")):
+            Vision._assert_public_url(source)
+
+            class _GuardedRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    Vision._assert_public_url(newurl)   # a public host must not redirect into the LAN
+                    return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+            opener = urllib.request.build_opener(_GuardedRedirect)
             req = urllib.request.Request(source, headers={"User-Agent": "mntq"})
-            with urllib.request.urlopen(req, timeout=60) as r:
+            with opener.open(req, timeout=60) as r:
                 return r.read()
         path = source[7:] if source.startswith("file://") else source
         if path and os.path.isfile(path):
@@ -7025,6 +7068,14 @@ def make_handler(svc: Service):
                 # a field of the wrong shape (Strata: a 400 with the traceback in the log, not a dropped connection)
                 traceback.print_exc()
                 self._fail(400, "invalid_request_error", f"malformed request ({type(e).__name__}: {e})")
+            except OSError as e:
+                # a disk/pipe/network fault mid-request (e.g. a full disk on write, or a helper's pipe): log it
+                # and answer 500 rather than let it escape and drop the connection without a reply
+                traceback.print_exc()
+                try:
+                    self._fail(500, "server_error", f"{type(e).__name__}: {e}")
+                except OSError:
+                    self.close_connection = True   # the peer is gone; nothing more can be sent
 
         def _props(self):
             model = parse_qs(urlsplit(self.path).query).get("model", [svc.model])[0]

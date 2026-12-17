@@ -202,7 +202,7 @@ struct Draft::Impl {
         DK(cudaMalloc(&ds, sc->bytes));
         DK(cudaMemcpy(dw, pk.data(*w), w->bytes, cudaMemcpyHostToDevice));
         DK(cudaMemcpy(ds, pk.data(*sc), sc->bytes, cudaMemcpyHostToDevice));
-        if (!alloc(out, (size_t) N * K, err)) return false;
+        if (!alloc(out, (size_t) N * K, err)) { cudaFree(dw); cudaFree(ds); return false; }
         k::mxfp8_to_bf16(dw, ds, N, K, out, s);
         DK(cudaStreamSynchronize(s));
         cudaFree(dw);

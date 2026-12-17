@@ -801,7 +801,7 @@ struct Builder {
         // hid's rows exist only inside a verify window (accept reads every kept row back); a prompt slice carries
         // just its last row - the one the NextN pairing and the next mtp_step read (hid has max_window rows, a
         // slice can be 1024 tokens: copying T rows into it overruns its buffer)
-        const int rows = window ? T : (g.mtp ? 1 : 1);
+        const int rows = window ? T : 1;
         // the trunk's final mixer, keeping every row a window (or the NextN pairing) needs: the same read the
         // block's own hc_attn does, over this slice's rows
         ggml_tensor* h3 = hc4_read_rows(R, "output_hc", rows, -1);

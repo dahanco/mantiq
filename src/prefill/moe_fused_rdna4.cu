@@ -30,11 +30,12 @@
 namespace strata::prefill::rdna4 {
 namespace {
 
-void ck(cudaError_t e, const char* what) {
+bool ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
         std::fprintf(stderr, "prefill fused experts (native): %s: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
+        return false;
     }
+    return true;
 }
 
 constexpr int kTileRows = 64;
@@ -694,14 +695,14 @@ struct DeviceInfo { bool ready = false, ok = false, halo = false; int sms = 0; }
 DeviceInfo device_info() {
     static DeviceInfo devices[32];
     static std::mutex lock;
-    int dev = 0; ck(cudaGetDevice(&dev), "device");
+    int dev = 0; if (!ck(cudaGetDevice(&dev), "device")) return {};
     std::lock_guard<std::mutex> guard(lock);
     if (dev < 0 || dev >= 32) return {};
     auto& d = devices[dev];
     if (d.ready) return d;
     d.ready = true;
     cudaDeviceProp prop{};
-    ck(cudaGetDeviceProperties(&prop, dev), "properties");
+    if (!ck(cudaGetDeviceProperties(&prop, dev), "properties")) return {};
     // Measured on gfx1151, gfx1100, and RDNA4 (gfx1200/gfx1201); other compiled architectures retain MMQ until validated separately.
     if (std::strncmp(prop.gcnArchName, "gfx1151", 7) != 0 &&
         std::strncmp(prop.gcnArchName, "gfx1100", 7) != 0 &&
@@ -714,7 +715,7 @@ DeviceInfo device_info() {
     }
     d.ok = fa.sharedSizeBytes >= (size_t) 2 * NW_ROWS * WLD;
     d.halo = std::strncmp(prop.gcnArchName, "gfx1151", 7) == 0;
-    ck(cudaDeviceGetAttribute(&d.sms, hipDeviceAttributeMultiprocessorCount, dev), "sms");
+    if (!ck(cudaDeviceGetAttribute(&d.sms, hipDeviceAttributeMultiprocessorCount, dev), "sms")) return {};
     return d;
 }
 } // namespace
@@ -738,26 +739,34 @@ bool supported(int gu, int down) {
 
 size_t act_bytes(int64_t rows, int64_t cols) { return (size_t) rows * (size_t) (cols / 64) * AB; }
 
-void quantize(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
-    if (rows <= 0) return;
+bool quantize(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
+    if (rows <= 0) return true;
     const int64_t nblk = rows * (cols / 64);
     quant_act_nat_kernel<<<(unsigned)((nblk + 7) / 8), 256, 0, (cudaStream_t) stream>>>(x, nblk, (uint8_t*) xa);
-    ck(cudaGetLastError(), "quantize");
+    return ck(cudaGetLastError(), "quantize");
 }
 
 namespace {
 // gate / up (gu), down (dn) or both: the tiles of the experts' rows (each pass enumerates them into tile_scratch)
-void run_experts(const uint8_t* wbase, size_t stride, const Geometry& geo, int ne, const int* bounds,
+bool run_experts(const uint8_t* wbase, size_t stride, const Geometry& geo, int ne, const int* bounds,
                  const int* host_bounds, void* tile_scratch, const void* xa, const int* src, void* ha, float* out,
                  void* stream, bool gu, bool dn) {
-    if (ne <= 0) return;
-    if (ne > 512 || (dn && ((uintptr_t) out & 15))) std::abort();
+    if (ne <= 0) return true;
+    // a validated geometry reaches here (available()/supported() upstream); a guard that would fire is reported
+    // and the set is skipped rather than aborting the whole host process
+    if (ne > 512 || (dn && ((uintptr_t) out & 15))) {
+        std::fprintf(stderr, "prefill fused experts (native): bad expert set (n=%d)\n", ne);
+        return false;
+    }
     const auto d = device_info();
-    if (!d.ok) std::abort();
+    if (!d.ok) {
+        std::fprintf(stderr, "prefill fused experts (native): the device is not covered\n");
+        return false;
+    }
     const int sms = d.sms;
     int ntiles = 0;
     for (int e = 0; e < ne; ++e) ntiles += (host_bounds[e+1] - host_bounds[e] + 63) / 64;
-    if (!ntiles) return;
+    if (!ntiles) return true;
     const bool ds4 = geo.n_embd == 5120 && geo.n_ff == 2304;   // (DeepSeek-V4.1's experts; else GLM's 4096 / 2048)
     // blocks a multiprocessor, measured (hip_prefill_fused_bench): GLM's shape on gfx1151 3 for every pair (Radeon
     // 8060S, 9K-token layer, IQ2_XXS/IQ3_XXS: 184 -> 155 ms; 4 and 5 are slower, 6 between them); elsewhere 3 for
@@ -769,7 +778,10 @@ void run_experts(const uint8_t* wbase, size_t stride, const Geometry& geo, int n
     const unsigned grid_gu = (unsigned) std::min(ntiles * 32, sms * gu_blocks);
     const unsigned grid_dn = (unsigned) std::min(ntiles * 32, sms * dn_blocks);
     const auto s = (cudaStream_t) stream;
-    if (!ds4 && ((geo.n_embd != 0 && geo.n_embd != 4096) || (geo.n_ff != 0 && geo.n_ff != 2048))) std::abort();
+    if (!ds4 && ((geo.n_embd != 0 && geo.n_embd != 4096) || (geo.n_ff != 0 && geo.n_ff != 2048))) {
+        std::fprintf(stderr, "prefill fused experts (native): geometry not covered\n");
+        return false;
+    }
     auto* tiles = (int2*) tile_scratch;
     make_tiles_kernel<<<1, 256, 0, s>>>(bounds, ne, tiles);
 #define GU(T) (ds4 ? native_kernel<T, true, true, NW_LB, 5120, 2304><<<grid_gu, 256, 0, s>>>(wbase, stride, ntiles, tiles, bounds, geo, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr) \
@@ -782,7 +794,9 @@ void run_experts(const uint8_t* wbase, size_t stride, const Geometry& geo, int n
         case T_IQ3_S: GU(T_IQ3_S); break;
         case T_IQ4_XS: GU(T_IQ4_XS); break;
         case T_IQ1_M: GU(T_IQ1_M); break;
-        default: std::abort();
+        default:
+            std::fprintf(stderr, "prefill fused experts (native): unsupported gate/up type\n");
+            return false;
     }
 #undef GU
 #define DN(T) (ds4 ? native_kernel<T, false, true, NW_LB, 5120, 2304><<<grid_dn, 256, 0, s>>>(wbase, stride, ntiles, tiles, bounds, geo, (const uint8_t*) ha, src, nullptr, out) \
@@ -795,32 +809,35 @@ void run_experts(const uint8_t* wbase, size_t stride, const Geometry& geo, int n
     else if (geo.d_type == T_IQ1_M) { DN(T_IQ1_M); }
     else if (geo.d_type == T_IQ2_XXS) { DN(T_IQ2_XXS); }
     else if (geo.d_type == T_IQ2_XS) { DN(T_IQ2_XS); }
-    else std::abort();
+    else {
+        std::fprintf(stderr, "prefill fused experts (native): unsupported down type\n");
+        return false;
+    }
 #undef DN
-    ck(cudaGetLastError(), "experts");
+    return ck(cudaGetLastError(), "experts");
 }
 }  // namespace
 
-void experts(const uint8_t* wbase, size_t stride, const Geometry& geo, int ne,
+bool experts(const uint8_t* wbase, size_t stride, const Geometry& geo, int ne,
              const int* bounds, const int* host_bounds, void* tile_scratch,
              const void* xa, const int* src, void* ha, float* out, void* stream) {
-    run_experts(wbase, stride, geo, ne, bounds, host_bounds, tile_scratch, xa, src, ha, out, stream, true, true);
+    return run_experts(wbase, stride, geo, ne, bounds, host_bounds, tile_scratch, xa, src, ha, out, stream, true, true);
 }
-void experts_gate_up(const uint8_t* wbase, size_t stride, const Geometry& geo, int ne, const int* bounds,
+bool experts_gate_up(const uint8_t* wbase, size_t stride, const Geometry& geo, int ne, const int* bounds,
                      const int* host_bounds, void* tile_scratch, const void* xa, const int* src, void* ha, void* stream) {
-    run_experts(wbase, stride, geo, ne, bounds, host_bounds, tile_scratch, xa, src, ha, nullptr, stream, true, false);
+    return run_experts(wbase, stride, geo, ne, bounds, host_bounds, tile_scratch, xa, src, ha, nullptr, stream, true, false);
 }
-void experts_down(const uint8_t* wbase, size_t stride, const Geometry& geo, int ne, const int* bounds,
+bool experts_down(const uint8_t* wbase, size_t stride, const Geometry& geo, int ne, const int* bounds,
                   const int* host_bounds, void* tile_scratch, const void* ha, float* out, void* stream) {
-    run_experts(wbase, stride, geo, ne, bounds, host_bounds, tile_scratch, nullptr, nullptr, const_cast<void*>(ha), out,
-                stream, false, true);
+    return run_experts(wbase, stride, geo, ne, bounds, host_bounds, tile_scratch, nullptr, nullptr,
+                       const_cast<void*>(ha), out, stream, false, true);
 }
-void quantize_rows(const float* x, int64_t ldx, const int* idx, int64_t rows, int64_t cols, void* xa, void* stream) {
-    if (rows <= 0) return;
+bool quantize_rows(const float* x, int64_t ldx, const int* idx, int64_t rows, int64_t cols, void* xa, void* stream) {
+    if (rows <= 0) return true;
     const int bpr = (int) (cols / 64);
     const int64_t nblk = rows * bpr;
     quant_rows_nat_kernel<<<(unsigned) ((nblk + 7) / 8), 256, 0, (cudaStream_t) stream>>>(x, ldx, idx, bpr, nblk,
                                                                                          (uint8_t*) xa);
-    ck(cudaGetLastError(), "quantize rows");
+    return ck(cudaGetLastError(), "quantize rows");
 }
 } // namespace strata::prefill::rdna4

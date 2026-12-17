@@ -131,6 +131,8 @@ bool NativeEmbed::load(const std::string& path, int64_t n_embd, int64_t n_vocab,
         std::memcpy(host_, gguf.tensor_data(*t), bytes_);
         void* d = nullptr;
         if (cudaHostGetDevicePointer(&d, host_, 0) != cudaSuccess) {
+            cudaFreeHost(host_);   // the pin above succeeded; do not leak it on this error path
+            host_ = nullptr;
             err = "native embedding: no device alias for the mapped table";
             return false;
         }
@@ -140,6 +142,7 @@ bool NativeEmbed::load(const std::string& path, int64_t n_embd, int64_t n_vocab,
         n_vocab_ = n_vocab;
         return true;
     } catch (const std::exception& e) {
+        if (host_) { cudaFreeHost(host_); host_ = nullptr; }   // release a partially built table
         err = std::string("native embedding: ") + e.what();
         return false;
     }

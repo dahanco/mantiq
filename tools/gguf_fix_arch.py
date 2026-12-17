@@ -78,18 +78,25 @@ def read_header(path: Path) -> Header:
             buf = f.read(min(want, size))
         try:
             return _parse(buf)
-        except (struct.error, IndexError, UnicodeDecodeError):
+        except _Fatal:
+            raise   # a wrong magic or an unsupported version will not fix itself by reading more
+        except (struct.error, IndexError, UnicodeDecodeError, RecursionError, ValueError):
+            # a truncated buffer (or a nested array deep enough to exhaust the stack): grow and try again
             if want >= size:
                 raise ValueError(f"{path}: not a complete GGUF header")
             want *= 4
 
 
+class _Fatal(ValueError):
+    """A definitive parse failure (bad magic, unsupported version) - distinct from a truncated buffer, which retries."""
+
+
 def _parse(buf: bytes) -> Header:
     if buf[:4] != MAGIC:
-        raise ValueError("not a GGUF file")
+        raise _Fatal("not a GGUF file")
     version, n_tensors, n_kv = struct.unpack_from("<IQQ", buf, 4)
     if version < 2:
-        raise ValueError(f"GGUF version {version} is not supported")
+        raise _Fatal(f"GGUF version {version} is not supported")
     at, kvs, alignment = 24, [], 32
     for _ in range(n_kv):
         key, at = _string(buf, at)

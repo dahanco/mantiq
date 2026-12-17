@@ -230,7 +230,11 @@ struct TensorInfo {
     uint64_t offset = 0;
     uint64_t elements() const {
         uint64_t n = 1;
-        for (auto d : shape) n *= d;
+        for (auto d : shape) {
+            if (d != 0 && n > UINT64_MAX / d)
+                throw std::runtime_error("GGUF: tensor '" + name + "' has an overflowing element count");
+            n *= d;
+        }
         return n;
     }
     const char* type_name() const { return ggml_type_name(type); }
@@ -242,7 +246,9 @@ class Cursor {
 public:
     Cursor(const uint8_t* base, size_t size) : base_(base), size_(size) {}
     void need(size_t n) const {
-        if (pos_ + n > size_) throw std::runtime_error("GGUF: unexpected end of file in header");
+        // `pos_ + n` would wrap for an n near SIZE_MAX (a hostile length field); compare against the
+        // remaining bytes instead, which cannot wrap because pos_ <= size_ is an invariant.
+        if (n > size_ - pos_) throw std::runtime_error("GGUF: unexpected end of file in header");
     }
     template <class T> T read() {
         need(sizeof(T));
@@ -456,6 +462,9 @@ private:
             MetaType t = (MetaType)c.read<uint32_t>();
             meta_.emplace(std::move(key), read_value(c, t));
         }
+        // each directory record is >= 32 bytes, so a count beyond size_/24 cannot be honest - refuse it
+        // rather than letting reserve() throw bad_alloc on a hostile count.
+        if (n_tensors > size_ / 24 + 1) throw std::runtime_error("GGUF: impossible tensor count");
         tensors_.reserve((size_t)n_tensors);
         // GGUF has no index to arbitrate between two tensors of one name: find() is first-match, so a
         // duplicate would silently win by position.  Refuse the file at open instead, naming both.
@@ -476,12 +485,22 @@ private:
         uint64_t align = 32;
         if (const MetaValue* a = get("general.alignment"))
             if (a->u) align = a->u;
+        // a non-power-of-two or absurd alignment silently mislocates every tensor and can overflow the
+        // round-up below
+        if (align > (uint64_t{1} << 20) || (align & (align - 1)) != 0)
+            throw std::runtime_error("GGUF: implausible general.alignment");
         alignment_ = align;
         data_start_ = (c.pos() + align - 1) / align * align;
         // a metadata-only shard (unsloth's shard 1: the whole tokenizer, zero tensors) can end
         // inside the alignment padding - there is no data section to validate
         if (data_start_ > size_ && !tensors_.empty())
             throw std::runtime_error("GGUF: data section starts past EOF");
+        if (data_start_ <= size_) {   // every tensor must at least BEGIN inside the file
+            const uint64_t avail = size_ - data_start_;
+            for (const auto& t : tensors_)
+                if (t.offset > avail)
+                    throw std::runtime_error("GGUF: tensor '" + t.name + "' starts past EOF");
+        }
     }
 
     std::string path_;

@@ -1138,6 +1138,15 @@ Scratch* scratch(cudaStream_t s) {
         cudaMalloc(&sc.xq, nx) != cudaSuccess || cudaMalloc(&sc.xd, nx / 32 * 4) != cudaSuccess ||
         cudaMalloc(&sc.hq, nh) != cudaSuccess || cudaMalloc(&sc.hd, nh / 32 * 4) != cudaSuccess ||
         cudaMalloc(&sc.mq, nm) != cudaSuccess || cudaMalloc(&sc.md, nm / 32 * 4) != cudaSuccess) {
+        cudaGetLastError();
+        // the short-circuit above may have succeeded on earlier buffers: free them, or every retry leaks
+        if (sc.part) cudaFree(sc.part);
+        if (sc.xq) cudaFree(sc.xq);
+        if (sc.xd) cudaFree(sc.xd);
+        if (sc.hq) cudaFree(sc.hq);
+        if (sc.hd) cudaFree(sc.hd);
+        if (sc.mq) cudaFree(sc.mq);
+        if (sc.md) cudaFree(sc.md);
         fail("scratch: cudaMalloc failed");
         return nullptr;
     }

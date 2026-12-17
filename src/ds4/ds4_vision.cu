@@ -218,7 +218,10 @@ void VisionTower::release() {
 bool VisionTower::load(const VisionGeo& g, int device, const Reader& read, std::string& err) {
     g_ = g;
     const int D = g.dim, I = g.inter, P = g.patch, M = g.merge, hd = g.heads > 0 ? g.dim / g.heads : 0;
-    if (g.layers <= 0 || hd * g.heads != D || hd % 4 != 0 || P <= 0 || M <= 0 || g.max_tokens < 5) {
+    // P and M are patch/merge extents: 3 * P * P and cells * M * M are computed as int below, so bound them
+    // (17.9K / 46.3K would overflow) - real checkpoints use 14 / 16
+    if (g.layers <= 0 || hd * g.heads != D || hd % 4 != 0 || P <= 0 || M <= 0 || g.max_tokens < 5 ||
+        P > 4096 || M > 4096) {
         err = "vision: geometry not covered";
         return false;
     }

@@ -622,7 +622,7 @@ def data_section_offset(f, filelen: int) -> int:
     `filelen - max(offset + expected_bytes)` needs no header parsing and no dependency on the reference loader's
     private accessors.
     """
-    return filelen - max(x.offset + (x.expected_bytes() or 0) for x in f.tensors)
+    return filelen - max((x.offset + (x.expected_bytes() or 0) for x in f.tensors), default=0)
 
 
 def run_full(args) -> int:

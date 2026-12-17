@@ -2100,18 +2100,16 @@ bool fused_gate_up(const SetArgs& a, cudaStream_t s) {
     if (a.xf == nullptr || a.idx == nullptr || a.h == nullptr) return false;
     void* tiles = fused_tiles(mmq_rows, a.n_exp);
     if (tiles == nullptr) return false;
-    strata::prefill::rdna4::quantize_rows(a.xf, a.ldx, a.idx, mmq_rows, a.n_embd, fused_scratch, s);
-    strata::prefill::rdna4::experts_gate_up(a.wbase, a.stride, fused_geo(a, (size_t) a.ldo * 2), a.n_exp, a.bounds,
-                                            mmq_host_bounds, tiles, fused_scratch, nullptr, a.h, s);
-    return true;
+    if (!strata::prefill::rdna4::quantize_rows(a.xf, a.ldx, a.idx, mmq_rows, a.n_embd, fused_scratch, s)) return false;
+    return strata::prefill::rdna4::experts_gate_up(a.wbase, a.stride, fused_geo(a, (size_t) a.ldo * 2), a.n_exp,
+                                                   a.bounds, mmq_host_bounds, tiles, fused_scratch, nullptr, a.h, s);
 }
 bool fused_down(const SetArgs& a, cudaStream_t s) {
     if (a.xh == nullptr || a.y == nullptr || a.ldo != a.n_embd) return false;
     void* tiles = fused_tiles(mmq_rows, a.n_exp);
     if (tiles == nullptr) return false;
-    strata::prefill::rdna4::experts_down(a.wbase, a.stride, fused_geo(a, (size_t) a.ldx * 2), a.n_exp, a.bounds,
-                                         mmq_host_bounds, tiles, a.xh, a.y, s);
-    return true;
+    return strata::prefill::rdna4::experts_down(a.wbase, a.stride, fused_geo(a, (size_t) a.ldx * 2), a.n_exp, a.bounds,
+                                                mmq_host_bounds, tiles, a.xh, a.y, s);
 }
 }  // namespace
 #endif

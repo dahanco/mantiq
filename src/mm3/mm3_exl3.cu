@@ -2031,6 +2031,12 @@ Scratch* scratch(cudaStream_t s) {
         cudaMalloc(&sc.h, kHFloats * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&sc.u, kUFloats * sizeof(float)) != cudaSuccess ||
         cudaMemsetAsync(sc.cnt, 0, kCounters * sizeof(unsigned), s) != cudaSuccess) {
+        cudaGetLastError();
+        // the short-circuit above may have succeeded on earlier buffers: free them, or every retry leaks
+        if (sc.part) cudaFree(sc.part);
+        if (sc.cnt) cudaFree(sc.cnt);
+        if (sc.h) cudaFree(sc.h);
+        if (sc.u) cudaFree(sc.u);
         std::fprintf(stderr, "exl3: scratch did not allocate\n");
         return nullptr;
     }

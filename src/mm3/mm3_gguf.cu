@@ -240,10 +240,32 @@ Scratch* scratch(cudaStream_t s) {
         cudaMalloc(&sc.md, kNm / 32 * 4) != cudaSuccess || cudaMalloc(&sc.ms, kNm / 32 * 4) != cudaSuccess ||
         cudaMalloc(&sc.wb, kBand) != cudaSuccess) {
         cudaGetLastError();
+        // the short-circuit above may have succeeded on earlier buffers: free them, or every retry leaks
+        if (sc.part) cudaFree(sc.part);
+        if (sc.h) cudaFree(sc.h);
+        if (sc.xq) cudaFree(sc.xq);
+        if (sc.xd) cudaFree(sc.xd);
+        if (sc.hq) cudaFree(sc.hq);
+        if (sc.hd) cudaFree(sc.hd);
+        if (sc.mq) cudaFree(sc.mq);
+        if (sc.md) cudaFree(sc.md);
+        if (sc.ms) cudaFree(sc.ms);
+        if (sc.wb) cudaFree(sc.wb);
         fail("scratch: out of device memory");
         return nullptr;
     }
     if (cublasCreate(&sc.blas) != CUBLAS_STATUS_SUCCESS || cublasSetStream(sc.blas, s) != CUBLAS_STATUS_SUCCESS) {
+        if (sc.blas) cublasDestroy(sc.blas);
+        if (sc.part) cudaFree(sc.part);
+        if (sc.h) cudaFree(sc.h);
+        if (sc.xq) cudaFree(sc.xq);
+        if (sc.xd) cudaFree(sc.xd);
+        if (sc.hq) cudaFree(sc.hq);
+        if (sc.hd) cudaFree(sc.hd);
+        if (sc.mq) cudaFree(sc.mq);
+        if (sc.md) cudaFree(sc.md);
+        if (sc.ms) cudaFree(sc.ms);
+        if (sc.wb) cudaFree(sc.wb);
         fail("scratch: cuBLAS");
         return nullptr;
     }

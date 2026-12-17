@@ -198,9 +198,14 @@ class Answer extends Component {
         if (over > 0) sc.scrollBy({top: over, behavior: "smooth"});
         this.away = (e) => { if (!pop.contains(e.target) && !btn.contains(e.target)) this.info(false); };
         this.esc = (e) => { if (e.key === "Escape") { e.stopPropagation(); this.info(false); btn.focus(); } };
-        setTimeout(() => document.addEventListener("pointerdown", this.away, true), 0);
+        // the reveal guard's listener goes on after this same tap ends; without a stored handle a close that beats
+        // that timer would re-add it and leak the listener for the page's life
+        clearTimeout(this.awayTimer);
+        this.awayTimer = setTimeout(() => document.addEventListener("pointerdown", this.away, true), 0);
         document.addEventListener("keydown", this.esc, true);
       } else {
+        clearTimeout(this.awayTimer);
+        this.awayTimer = null;
         document.removeEventListener("pointerdown", this.away, true);
         document.removeEventListener("keydown", this.esc, true);
       }
