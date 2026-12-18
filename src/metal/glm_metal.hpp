@@ -126,6 +126,8 @@ struct GlmOptions {
     int cpu_threads = 0;              // 0: all performance cores
     int max_window = 0;               // >0: forward_window() takes up to this many tokens (speculative decoding)
     bool mtp = false;                 // load the NextN block (the MTP drafter)
+    std::string mtp_file;             // an external NextN (MTP) GGUF: its blk.<n_layers>.* block drafts in place of
+                                      // the model file's own (the model file may carry none)
     std::string dflash;               // a DFlash2 drafter GGUF (GLM-5.3-Flash-DFlash2-*.gguf): load it
     std::string dump_dir;             // non-empty: write every named seam as raw f32 (debug)
 };

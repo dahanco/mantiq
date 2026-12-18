@@ -314,6 +314,11 @@ def ggml_mtp(cfg: dict) -> bool:
     return _gguf_nextn(flag(cfg.get("args") or [], "--gguf"))
 
 
+def ggml_mtp_file(cfg: dict) -> str:
+    """The external NextN (MTP) GGUF this config's ggml engine drafts with (its MNTQ_GLM_MTP_FILE), else ""."""
+    return str(mntq_names.lookup(cfg.get("env") or {}, "MNTQ_GLM_MTP_FILE") or "").strip()
+
+
 def model_gguf_files(cfg: dict) -> list:
     """The model GGUF files a config runs from, in the order its flags name them (the trunk first): what an
     external MTP is validated against, and the shards an in-file MTP can be built from."""
@@ -336,14 +341,29 @@ def model_gguf_files(cfg: dict) -> list:
 
 def mtp_source_info(cfg: dict) -> dict:
     """What drafts for this config today: the MTP source its card shows and (when this engine could take a
-    drafter) lets the user change - "infile" (built from the model file's own NextN block), "external" (the
-    GGUF the user chose: the config's installer.mtp_external, else the pack's mtp-source.json marker), or
-    "none".  ggml engines draft from the file itself and cannot take an external drafter."""
+    drafter) lets the user change - "infile" (the model file's own NextN block), "external" (the GGUF the user
+    chose: the config's MNTQ_GLM_MTP_FILE or installer.mtp_external, else the pack's mtp-source.json marker), or
+    "none".  Both engines take an external drafter; a ggml one reads the chosen GGUF in place of the block its
+    own file carries."""
     info = {"can_change": False, "active": "none", "label": "", "external": None, "infile": False}
     if family(cfg) != "qwen":
         return info
     if ggml(cfg):
-        if ggml_mtp(cfg):
+        pack = pack_of(cfg)
+        external = ggml_mtp_file(cfg) or (cfg.get("installer") or {}).get("mtp_external")
+        try:
+            marker = json.loads((pack / "mtp-source.json").read_text(encoding="utf-8-sig")) if pack else {}
+        except (OSError, ValueError):
+            marker = {}
+        if isinstance(marker, dict) and marker.get("external") and marker.get("gguf"):
+            external = marker["gguf"]
+        infile = ggml_mtp(cfg)
+        files = model_gguf_files(cfg)
+        info.update(infile=bool(infile),
+                    can_change=bool(infile or external or (pack is not None and pack.is_dir() and files)))
+        if external:
+            info.update(active="external", label=Path(str(external)).name, external=str(external))
+        elif infile:
             info.update(active="infile", label="In-file", infile=True)
         return info
     pack = pack_of(cfg)
@@ -387,14 +407,15 @@ def vision_source_info(cfg: dict) -> dict:
     """What reads pictures for this config today, and whether the card lets the user change it.  The GLM and Qwen
     native packs read pictures through mntq-vision and an mmproj file, so their card's Images chip opens a picker
     (the config's "vision", kept as "vision_off" while images are switched off).  DeepSeek (ds4) and MiniMax (mm3)
-    run their tower in the engine - no file to pick, only the on/off switch - and the ggml builds (metal/cpu/vulkan)
-    build no vision encoder at all.  `encoder`: whether this tree already has the mntq-vision binary; false means the
-    picker builds it before applying (mntq.py --build-vision)."""
+    run their tower in the engine - no file to pick, only the on/off switch.  The ggml builds (metal/cpu/vulkan) read
+    pictures through the same mntq-vision (a CPU-only encoder on the CPU lane) and drive the engine with GENI, so
+    their card's Images chip opens the same picker.  `encoder`: whether this tree already has the mntq-vision binary;
+    false means the picker builds it before applying (mntq.py --build-vision)."""
     exe = _vision_exe()
     info = {"can_change": False, "active": "none", "label": "", "external": None,
             "encoder": bool(exe and exe.is_file())}
     fam = family(cfg)
-    if fam not in ("glm", "qwen") or ggml(cfg):
+    if fam not in ("glm", "qwen"):
         return info
     for key in ("vision", "vision_off"):               # (vision_off: an encoder kept while images are switched off)
         v = cfg.get(key)
@@ -425,7 +446,7 @@ def choices(cfg: dict) -> dict:
         return {"draft": ["dspark", "none"] if ds4_has_drafter(cfg) else ["none"],
                 "images": ds4_has_vision(cfg) or "--vision" not in (cfg.get("args") or [])}
     if family(cfg) == "qwen":                          # (images: the setup's mntq-vision entry, on or kept off)
-        can = ggml_mtp(cfg) if ggml(cfg) else qwen_mtp(cfg) is not None
+        can = (ggml_mtp(cfg) or bool(ggml_mtp_file(cfg))) if ggml(cfg) else qwen_mtp(cfg) is not None
         return {"draft": ["mtp", "none"] if can else ["none"],
                 "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
     f = dflash_file(cfg)
@@ -468,7 +489,9 @@ def settings_of(cfg: dict) -> dict:
             #  shows it as on, and a change writes the value that decides.)
             dec = mntq_names.lookup(env, "MNTQ_GLM_MTP_DECODE")
             off = str(mntq_names.lookup(env, "MNTQ_GLM_NO_MTP", "") or "").strip() not in ("", "0")
-            out.update(draft="mtp" if ggml_mtp(cfg) and not off and _int(dec, 1) != 0 else "none",
+            # an external MTP GGUF (MNTQ_GLM_MTP_FILE) drafts even where the model file carries no NextN block
+            has_draft = ggml_mtp(cfg) or bool(ggml_mtp_file(cfg))
+            out.update(draft="mtp" if has_draft and not off and _int(dec, 1) != 0 else "none",
                        mtp_drafts=max(1, min(8, _int(mntq_names.lookup(env, "MNTQ_GLM_MTP_DRAFT"), 1) or 1)),
                        prompt_lookup=_int(flag(args, "--suffix-draft"), 3) != 0)
             return out
@@ -494,8 +517,15 @@ def settings_of(cfg: dict) -> dict:
             out["mmap"] = "auto"
         return out
     ec, pf = flag(args, "--expert-cache", "auto"), flag(args, "--prefill", "auto")
+    draft = "dflash2" if flag(args, "--dflash") else "mtp"
+    if ggml(cfg):
+        # (the ggml builds - metal/cpu/vulkan - draft with the NextN block the model file carries; its keys are the
+        #  environment's, as the Qwen ggml branch above reads them: MNTQ_GLM_MTP_DECODE=0 or MNTQ_GLM_NO_MTP=1 is off)
+        dec = mntq_names.lookup(env, "MNTQ_GLM_MTP_DECODE")
+        off = str(mntq_names.lookup(env, "MNTQ_GLM_NO_MTP", "") or "").strip() not in ("", "0")
+        draft = "none" if (off or _int(dec, 1) == 0) else "mtp"
     out.update(images=bool(cfg.get("vision")), reserve_mib=_int(flag(args, "--vram-reserve-mib")),
-               parallel=_int(flag(args, "--parallel"), 1), draft="dflash2" if flag(args, "--dflash") else "mtp",
+               parallel=_int(flag(args, "--parallel"), 1), draft=draft,
                expert_cache=None if ec == "auto" else _int(ec), prefill=None if pf == "auto" else _int(pf),
                kv_streaming=glm_streams(cfg), kv_resident=_int(flag(args, "--kv-resident")))
     return out
@@ -787,6 +817,15 @@ def apply(cfg: dict, settings: dict) -> dict:
             args = set_flag(args, "--dflash", dflash_file(cfg))
         else:
             args = drop_flag(args, "--dflash")
+        if ggml(cfg) and s["draft"] in ("mtp", "none"):
+            # the ggml builds read their drafting keys from the environment, as the Qwen ggml branch above: the CUDA
+            # engine's --mtp / --mtp-max-t mean nothing to them.  MNTQ_GLM_MTP_DECODE=1 forces the NextN block to draft,
+            # MNTQ_GLM_NO_MTP=1 keeps it out of the model (off, its memory left to the expert pool).
+            env2 = dict(out.get("env") or {})
+            for name in (*mntq_names.both_names("MNTQ_GLM_MTP_DECODE"), *mntq_names.both_names("MNTQ_GLM_NO_MTP")):
+                env2.pop(name, None)
+            env2[mntq_names.shown("MNTQ_GLM_MTP_DECODE" if s["draft"] == "mtp" else "MNTQ_GLM_NO_MTP")] = "1"
+            out["env"] = env2
         if s.get("images") and not out.get("vision"):
             if not out.get("vision_off"):
                 raise ValueError("Images: this model was set up without its image encoder (the setup adds it)")

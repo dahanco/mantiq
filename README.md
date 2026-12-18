@@ -38,12 +38,12 @@ dashboard, and an OpenAI-compatible API &mdash; all in one process, on one machi
 > ## ⚡ Try Mantiq right now &mdash; Windows prebuilt, zero build steps
 > Download, unzip, double-click `START-MNTQ.bat`. The first launch asks which model to fetch &mdash; no compiler, no CUDA toolkit, no Python install, nothing added to `PATH`.
 >
-> | Package | Get it (latest: v2.3.0) | Runs on |
+> | Package | Get it (latest: v2.3.1) | Runs on |
 > | --- | --- | --- |
 > | 🚀 **CUDA** &mdash; full speed | **[Mantiq-Portable-CUDA.zip](https://github.com/dahanco/mantiq/releases/latest/download/Mantiq-Portable-CUDA.zip)** (~580 MB; one engine in `build`, so Qwen4-35B-A3B and qwen35moe are included) | NVIDIA GPU, compute capability 7.5+, CUDA 13-capable driver |
-> | 💻 **CPU** &mdash; any 64-bit PC | **[Mantiq-Portable-CPU.zip](https://github.com/dahanco/mantiq/releases/latest/download/Mantiq-Portable-CPU.zip)** (~120 MB; runs Qwen4-35B-A3B natively) | AVX2 CPU, no GPU needed |
+> | 💻 **CPU** &mdash; any 64-bit PC | **[Mantiq-Portable-CPU.zip](https://github.com/dahanco/mantiq/releases/latest/download/Mantiq-Portable-CPU.zip)** (~120 MB; runs Qwen4-35B-A3B natively, text only &mdash; no image encoder) | AVX2 CPU, no GPU needed |
 >
-> Both ship the engine, Python and the dashboard; **models download on first start**. [All releases](https://github.com/dahanco/mantiq/releases) · [v2.3.0 checksums](https://github.com/dahanco/mantiq/releases/tag/v2.3.0)
+> Both ship the engine, Python and the dashboard; **models download on first start**. Both draft with the model's own MTP (NextN) block; only the CUDA build reads pictures &mdash; it ships the `mntq-vision` image encoder, while the CPU build is text only. [All releases](https://github.com/dahanco/mantiq/releases) · [v2.3.1 checksums](https://github.com/dahanco/mantiq/releases/tag/v2.3.1)
 
 ## Measured speed: decode, same model, same PC
 
@@ -78,7 +78,7 @@ A model this size does not fit in VRAM. Mantiq plans around that instead of pret
   cache and the expert reads are what the engine is built around - not the arithmetic.
 - **It is one runtime end to end.** From the browser to the kernel there is no second server, no HTTP hop in the middle
   and no Python in the decode loop.
-- **It serves you, not just the model.** A chat and a live Monitor in the browser, pictures on every model, thinking
+- **It serves you, not just the model.** A chat and a live Monitor in the browser, pictures on every model (on the CUDA build), thinking
   levels, an OpenAI- and Anthropic-compatible API with streamed tool calls, and several requests answered at once.
 - **It remembers the shared prompt.** The native `--serve` path keeps a chain of conversation checkpoints at turn
   boundaries, generation seams and periodic chunk ends. An agent that re-sends the whole conversation every request

@@ -294,16 +294,19 @@ function fieldsOf(m, d) {
     const ec = AutoOr({label: "Expert cache", k: "expert_cache", d, dflt: 1200, unit: "experts", subLabel: "Experts in the first GPU's pool"});
     const pf = AutoOr({label: "Prompt chunk", k: "prefill", d, dflt: 8192, unit: "tokens", subLabel: "Tokens a prompt is read in at a time"});
     const dflash = m.choices.draft.includes("dflash2");
+    const ggml = ["metal", "cpu", "vulkan"].includes(m.backend);
     return [
       {label: "Model", rows: [context,
         html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
           hint="Up to 8. Each extra conversation keeps its own context in VRAM, which the expert cache gives up.">
           <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`,
         html`<${Row} label="Drafting" flag="--dflash" changed=${ch("draft")}
-          hint=${dflash ? "MTP is built into the model. DFlash2 is a separate drafter, often faster for one answer at a time."
+          hint=${ggml ? "MTP is built into the model; it drafts a few tokens at a time for the model to check. Off keeps the NextN block out of the model (its memory left to the expert pool)."
+            : dflash ? "MTP is built into the model. DFlash2 is a separate drafter, often faster for one answer at a time."
             : "MTP is built into the model. DFlash2 needs its drafter: the setup's --draft dflash2 downloads it (0.7 GB)."}
           warn=${d.draft === "dflash2" && d.parallel > 1 ? `DFlash2 drafts for one answer at a time: with ${d.parallel} at once the engine drafts with MTP.` : null}>
-          <${Seg} label="Drafting" value=${d.draft} options=${[{id: "mtp", label: "MTP"}, ...(dflash ? [{id: "dflash2", label: "DFlash2"}] : [])]}
+          <${Seg} label="Drafting" value=${d.draft}
+            options=${[{id: "mtp", label: "MTP"}, ...(dflash ? [{id: "dflash2", label: "DFlash2"}] : []), ...(ggml ? [{id: "none", label: "Off"}] : [])]}
             onChange=${(v) => setDraft({draft: v})}/><//>`,
         images]},
       {label: "GPUs and memory", rows: [gpus, reserve,

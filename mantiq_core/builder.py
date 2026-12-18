@@ -811,7 +811,8 @@ def refresh_engine(cfg: dict) -> None:
 
 def compile_vision(pc, meta, llama: Path, src: str) -> bool:
     """mntq-vision: llama.cpp's mtmd at the pinned commit with GLM-5.3-Flash's vision tower added
-    (tools/vision/glm5next_patch.py, idempotent), for the same GPUs and toolkit as the engine."""
+    (tools/vision/glm5next_patch.py, idempotent), for the same GPUs and toolkit as the engine.  A CPU (or Vulkan) lane
+    builds it for ggml's CPU kernels alone (no CUDA toolkit: STRATA_VISION_CUDA off)."""
     if not (llama / "tools" / "mtmd").is_dir():
         # A portable download ships llama.cpp's gguf-py alone (never its source), so a shipped encoder is the only
         # one such a tree has: one it no longer matches (an edited tools/vision, say) cannot be compiled here -
@@ -838,6 +839,7 @@ def compile_vision(pc, meta, llama: Path, src: str) -> bool:
     gen_name = gen.group(1).strip() if gen else ("Visual Studio" if WIN and not use_ninja else "")
     multi = gen_name == "Xcode" or gen_name == "Ninja Multi-Config" or gen_name.startswith("Visual Studio")
     metal = pc.get("backend") == "metal"
+    cpu_only = pc.get("backend") in ("cpu", "vulkan")   # (a CPU / Vulkan lane: ggml's CPU kernels, no toolkit)
     archs = meta.get("archs") or pc.get("archs") or []
     conf += ["-S", str(ROOT / "tools" / "vision"), "-B", str(VBUILD), "-DCMAKE_BUILD_TYPE=Release",
              f"-DLLAMA_DIR={llama}"]
@@ -864,6 +866,13 @@ def compile_vision(pc, meta, llama: Path, src: str) -> bool:
             conf.append("-DCMAKE_EXE_LINKER_FLAGS=-no-pie")
         if S.ARM and S.arm_cpu_arch():
             conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
+    elif cpu_only:
+        # A CPU (or Vulkan) lane builds the encoder for ggml's CPU kernels alone: tools/vision/CMakeLists.txt defaults
+        # STRATA_VISION_CUDA to OFF, so no CUDA toolkit is needed (no nvcc), and the engine reads the picture rows the
+        # encoder writes (GENI) exactly as the CUDA lane's does.
+        conf.append("-DSTRATA_VISION_CUDA=OFF")
+        if S.ARM and S.arm_cpu_arch():
+            conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
     elif not metal:                                    # (macOS: ggml builds its Metal backend by default, no CUDA)
         conf += ["-DSTRATA_VISION_CUDA=ON",
                  "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(str(x) for x in archs),
@@ -871,18 +880,20 @@ def compile_vision(pc, meta, llama: Path, src: str) -> bool:
                  *toolkit_root_defs(meta.get('nvcc') or pc['nvcc'])]
         if S.ARM and S.arm_cpu_arch():
             conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
-    if meta.get("host_compiler") and not metal and not hip:
+    if meta.get("host_compiler") and not metal and not hip and not cpu_only:
         conf.append(f"-DCMAKE_CUDA_HOST_COMPILER={shutil.which(meta['host_compiler']) or meta['host_compiler']}")
     jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
     say("  Compiling the vision encoder (llama.cpp's image library with ggml's " +
-        ("Metal backend: a minute or two" if metal else ("HIP" if hip else "CUDA") + " kernels: 10-20 minutes") +
+        ("Metal backend: a minute or two" if metal else
+         "CPU kernels: a few minutes" if cpu_only else
+         ("HIP" if hip else "CUDA") + " kernels: 10-20 minutes") +
         ", once) ...")
     build = [cmake, "--build", str(VBUILD), "--target", "mntq-vision", "--parallel", str(jobs)]
     if multi:                                          # a multi-config generator builds Debug unless told otherwise
         build += ["--config", "Release"]
     if cmake_steps(conf, build,
                    dict(os.environ) if metal else env, "" if metal else "build-mntq-vision.bat", vcvars=vcvars,
-                   nvcc=None if metal or hip else meta.get("nvcc") or pc["nvcc"]):
+                   nvcc=None if metal or hip or cpu_only else meta.get("nvcc") or pc["nvcc"]):
         return False
     if bindir is not None and VEXE.exists():
         copy_hip_dlls(bindir, VEXE.parent)

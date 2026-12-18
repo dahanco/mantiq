@@ -1250,6 +1250,9 @@ bool GlmMetal::load(const std::string& path, int64_t max_ctx, std::string& err) 
     }
     m.n_ctx = max_ctx;
     if (!m.open_files(path, err) || !m.read_geometry(err)) return false;
+    // an external NextN (MTP) drafter GGUF (GlmOptions::mtp_file): after the geometry, so the block's own layer
+    // index (n_layers) is known - the model file may carry none of its own
+    if (!m.o.mtp_file.empty() && !m.open_mtp_file(err)) return false;
     // qwen4exp reads prompts in slices like the other architectures (the PLE conv is per-row since the slice
     // state was made row-generic); its experts must still all be resident (layer_qwen4 refuses the graph cut).
     // The slice is capped at 1024: at T=2000 with PLE on, this ggml-cpu build faults inside the compute (8

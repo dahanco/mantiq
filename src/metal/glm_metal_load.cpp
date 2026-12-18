@@ -152,6 +152,52 @@ bool GlmMetal::Impl::open_files(const std::string& path, std::string& err) {
     return true;
 }
 
+// An external NextN (MTP) drafter GGUF (GlmOptions::mtp_file): register its blk.<n_layers>.* tensors into `loc`,
+// so the dense weights and the expert pool read that block instead of the model's own - the loader and the pool
+// are otherwise unchanged (a name already in loc is what a later registration overrides).  Only the NextN block
+// is taken: the file may also carry a token_embd/output head, whose model copy stands.
+bool GlmMetal::Impl::open_mtp_file(std::string& err) {
+    const std::string pre = "blk." + std::to_string(g.n_layers) + ".";
+    size_t n = 0;
+    for (const std::string& p : shard_paths(o.mtp_file)) {
+        ggml_context* meta = nullptr;
+        gguf_init_params ip{true, &meta};
+        gguf_context* c = gguf_init_from_file(p.c_str(), ip);
+        if (!c) {
+            if (meta) ggml_free(meta);
+            err = "cannot read the MTP file " + p;
+            return false;
+        }
+        const int fd = plat::file_open_ro(p.c_str());
+        if (fd < 0) {
+            gguf_free(c);
+            ggml_free(meta);
+            err = "cannot open the MTP file " + p;
+            return false;
+        }
+        plat::file_nocache(fd);
+        ggufs.push_back(c);
+        metas.push_back(meta);
+        fds.push_back(fd);
+        const size_t base = gguf_get_data_offset(c);
+        const uint64_t fsize = (uint64_t) plat::file_size(fd);
+        for (int64_t i = 0; i < gguf_get_n_tensors(c); ++i) {
+            const char* name = gguf_get_tensor_name(c, i);
+            if (std::strncmp(name, pre.c_str(), pre.size()) != 0) continue;
+            loc[name] = {fd, base + gguf_get_tensor_offset(c, i), ggml_get_tensor(meta, name), fsize};
+            ++n;
+        }
+    }
+    if (n == 0) {
+        err = std::filesystem::path(o.mtp_file).filename().string() + " carries no blk." +
+              std::to_string(g.n_layers) + ".* NextN block for this model";
+        return false;
+    }
+    std::fprintf(stderr, MNTQ_EXE_NAME ": MTP drafter taken from %s (%zu tensors, the blk.%d block)\n",
+                 std::filesystem::path(o.mtp_file).filename().string().c_str(), n, g.n_layers);
+    return true;
+}
+
 // Some published quants (REAP-pruned abliterated builds) ship without the PLE table tensor, which
 // llama.cpp's loader also refuses. The table is architecture furniture, not model-specific: every
 // qwen4exp file we have seen carries identical PLE metadata (head offsets/vocab sizes). When the
@@ -332,7 +378,7 @@ bool GlmMetal::Impl::read_geometry(std::string& err) {
         }
         const bool has_rec = m.has("attention.recurrent_layers");
         // the NextN block is a full-attention qwen4exp layer (QSA + its own MoE), fed by the trunk's hidden state
-        g.mtp = o.mtp && blocks > g.n_layers;
+        g.mtp = o.mtp && (blocks > g.n_layers || !o.mtp_file.empty());
         const int held = g.n_layers + (g.mtp ? 1 : 0);
         g.recurrent.assign((size_t) held, 0);
         g.compress_ratio.assign((size_t) held, 0);
@@ -394,7 +440,7 @@ bool GlmMetal::Impl::read_geometry(std::string& err) {
             return false;
         }
         // the NextN block is a full-attention qwen35moe layer (GQA + MoE), fed by the trunk's hidden state
-        g.mtp = o.mtp && blocks > g.n_layers;
+        g.mtp = o.mtp && (blocks > g.n_layers || !o.mtp_file.empty());
         const int held = g.n_layers + (g.mtp ? 1 : 0);
         g.recurrent.assign((size_t) held, 0);
         g.clamp_exp.assign((size_t) held, 0.0f);
@@ -456,7 +502,7 @@ bool GlmMetal::Impl::read_geometry(std::string& err) {
         err = "inconsistent geometry (token_embd width, block, leading dense or expert counts)";
         return false;
     }
-    g.mtp = o.mtp && blocks > g.n_layers;
+    g.mtp = o.mtp && (blocks > g.n_layers || !o.mtp_file.empty());
     const int held = g.n_layers + (g.mtp ? 1 : 0);
     g.recurrent.assign((size_t) held, 0);
     g.clamp_exp.assign((size_t) held, 0.0f);
@@ -475,6 +521,13 @@ bool GlmMetal::Impl::read_geometry(std::string& err) {
         g.clamp_shexp[(size_t) l] =
             (float) (m.has("swiglu_clamp_shexp") ? m.num("swiglu_clamp_shexp", 0.0, (size_t) l)
                                                  : g.clamp_exp[(size_t) l]);
+    }
+    if (g.mtp && !o.mtp_file.empty() && blocks == g.n_layers) {
+        // the NextN block comes from an external file (the model file carries none): its own layer has no
+        // metadata here, so set it as the architecture's NextN block - a full-attention (DSA) layer, unclamped
+        g.recurrent[(size_t) g.n_layers] = 0;
+        g.clamp_exp[(size_t) g.n_layers] = 0.0f;
+        g.clamp_shexp[(size_t) g.n_layers] = 0.0f;
     }
     const auto ev = loc.find("token_embd.weight");
     if (ev == loc.end()) {

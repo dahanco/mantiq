@@ -47,6 +47,8 @@ void usage() {
                  "  --expert-profile-save F  this machine's learned profile: read instead when it exists, rewritten\n"
                  "                       after each request\n"
                  "  --no-mtp             no MTP drafting (the NextN block is not loaded)\n"
+                 "  --mtp-file F         draft with this external NextN (MTP) GGUF's blk.<n_layers> block instead of\n"
+                 "                       the model file's own (MNTQ_GLM_MTP_FILE sets the same)\n"
                  "  --dflash F           draft with this DFlash2 drafter GGUF instead of the NextN block\n"
                  "  --suffix-draft N     draft from an earlier repeat of the last N+ tokens of context (prompt lookup,\n"
                  "                       default 3; 0: off) - the drafter where the file carries none (no NextN block)\n"
@@ -85,6 +87,7 @@ int main(int argc, char** argv) {
     }()));
     mntq::metal::GlmOptions o;
     o.mtp = std::getenv("MNTQ_GLM_NO_MTP") == nullptr && std::getenv("MNTQ_GLM_NO_SPEC") == nullptr;
+    if (const char* v = std::getenv("MNTQ_GLM_MTP_FILE"); v && *v) o.mtp_file = v;   // (the Models page's Draft chip)
     if (const char* v = std::getenv("MNTQ_METAL_DSA_MM"); v && *v) o.dsa_mm = std::atoi(v) != 0;
     if (const char* v = std::getenv("MNTQ_METAL_DSA_KERNEL"); v && *v) o.dsa_kernel = std::atoi(v) != 0;
     if (const char* v = std::getenv("MNTQ_METAL_KV_F32"); v && *v) o.kv_f32 = std::atoi(v) != 0;
@@ -116,6 +119,7 @@ int main(int argc, char** argv) {
         else if (a == "--kv-f32") o.kv_f32 = true;
         else if (a == "--cpu") o.use_gpu = false;
         else if (a == "--no-mtp") o.mtp = false;
+        else if (a == "--mtp-file") o.mtp_file = next();
         else if (a == "--dflash") o.dflash = next();
         else if (a == "--suffix-draft") {
             // the lookup's window is sized here (o.max_window below) and drafted in serve(): both must read the same
@@ -138,7 +142,10 @@ int main(int argc, char** argv) {
         usage();
         return 2;
     }
-    if (!o.dflash.empty()) o.mtp = false;   // as the CUDA engine: a DFlash2 drafter replaces the NextN block
+    if (!o.dflash.empty()) {                // as the CUDA engine: a DFlash2 drafter replaces the NextN block
+        o.mtp = false;
+        o.mtp_file.clear();                 // (an external NextN file would be a second drafter: DFlash2 wins)
+    }
     if (o.mtp) o.max_window = std::max(o.max_window, mntq::metal::mtp_draft_cap() + 1);
     if (!o.dflash.empty()) o.max_window = std::max(o.max_window, 16);
     // a lookup window (a lookup round's drafts + the token they follow) - widened even when the NextN block was asked

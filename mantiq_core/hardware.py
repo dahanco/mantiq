@@ -523,8 +523,10 @@ def check_metal_pc(a) -> dict:
 
 def check_cpu_pc(a) -> dict:
     """The CPU backend's PC check: a C++ compiler, CMake, RAM and free disk.  No GPU is asked for - mntq-cpu is the
-    same engine as mntq-metal on ggml's CPU backend alone (text only, GLM-5.3-Flash's GGUF quants)."""
-    ok("the CPU engine (mntq-cpu): ggml's CPU backend alone, no GPU - text only, GLM-5.3-Flash's GGUF quants")
+    same engine as mntq-metal on ggml's CPU backend alone (GLM-5.3-Flash's GGUF quants; it drafts with the model's own
+    MTP (NextN) block and reads pictures through mntq-vision, a CPU-only encoder - still no GPU)."""
+    ok("the CPU engine (mntq-cpu): ggml's CPU backend alone, no GPU - GLM-5.3-Flash's GGUF quants, MTP drafting and "
+       "images through the CPU image encoder (mntq-vision)")
     if a.gpus or a.gpu is not None:
         warn("--gpu / --gpus do not apply: the CPU engine uses no GPU")
     problems = []

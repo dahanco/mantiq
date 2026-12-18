@@ -40,7 +40,8 @@ namespace {
 
 constexpr int32_t kEos[] = {154820, 154827, 154829};
 constexpr int32_t kArgValue = 154849, kArgValueEnd = 154850, kUser = 154827;
-constexpr int32_t kImageToken = 154854;   // <|image|>: one per image row mntq-vision encoded
+constexpr int32_t kGlmImageToken = 154854;   // <|image|>: GLM-5.3-Flash's placeholder, one per image row mntq-vision encoded
+constexpr int32_t kQwenImagePad = 248056;    // <|image_pad|>: qwen4exp.ple.image_token_id (Qwen3.5/4's image cells)
 
 int env_int(const char* k, int def) {
     const char* v = std::getenv(k);
@@ -234,11 +235,15 @@ struct Server {
             }
         }
         if (!ok || prompt.empty()) return err("malformed GEN line");
-        // GENI: mntq-vision's rows ("SVE1" records, n_embd floats each) take the <|image|> tokens' places
+        // GENI: mntq-vision's rows ("SVE1" records, n_embd floats each) take the image tokens' places.  Which id
+        // marks them is the architecture's (the server tokenizes by the template): GLM-5.3-Flash's <|image|>, or
+        // qwen4exp's <|image_pad|> - the CUDA path switches on the same split (generate.cpp's kImagePad).
         std::vector<int64_t> img_pos;
         std::vector<float> img_rows;
         if (cmd == "GENI") {
-            const int64_t E = model.geometry().n_embd;
+            const GlmGeometry& geo = model.geometry();
+            const int32_t img_token = geo.arch == GlmGeometry::Arch::Glm ? kGlmImageToken : kQwenImagePad;
+            const int64_t E = geo.n_embd;
             std::FILE* f = std::fopen(emb_path.c_str(), "rb");
             std::string ge = f ? "" : "cannot open " + emb_path;
             while (f && ge.empty()) {
@@ -257,7 +262,7 @@ struct Server {
             }
             if (f) std::fclose(f);
             for (size_t i = 0; ge.empty() && i < prompt.size(); ++i)
-                if (prompt[i] == kImageToken) img_pos.push_back((int64_t) i);
+                if (prompt[i] == img_token) img_pos.push_back((int64_t) i);
             if (ge.empty() && (int64_t) img_pos.size() * E != (int64_t) img_rows.size())
                 ge = std::to_string(img_pos.size()) + " image tokens, " + std::to_string(img_rows.size() / (size_t) E) +
                      " image rows";

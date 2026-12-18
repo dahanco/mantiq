@@ -3483,14 +3483,16 @@ class Service:
     def set_model_mtp(self, name, gguf) -> dict:
         """The Models page's MTP picker: build the pack's drafter from the external GGUF `gguf` (or, with None,
         revert to the model's in-file NextN block).  Validated here (a clear error, nothing built); the build
-        itself runs in _mtp_run - the running model is unloaded first, then loaded again once it succeeds."""
+        itself runs in _mtp_run - the running model is unloaded first, then loaded again once it succeeds.  A
+        ggml (Metal/CPU/Vulkan) model needs no build: _mtp_run points the engine at the chosen GGUF itself
+        (MNTQ_GLM_MTP_FILE)."""
         p = self._model_path(name)
         cfg = models.read(p)
-        if models.family(cfg) != "qwen" or models.ggml(cfg):
-            raise ValueError("an external MTP applies to a Qwen pack model (CUDA/HIP/CPU native packs); this "
-                             "engine drafts from the model file itself")
+        if models.family(cfg) != "qwen":
+            raise ValueError("an external MTP applies to a Qwen model (the native or ggml CPU/Metal/Vulkan builds)")
+        is_ggml = models.ggml(cfg)
         pack = models.pack_of(cfg)
-        if pack is None or not pack.is_dir():
+        if (pack is None or not pack.is_dir()) and not is_ggml:
             raise ValueError(f"{p.name}: its pack is not on this PC")
         files = models.model_gguf_files(cfg)
         if not files:
@@ -3539,6 +3541,52 @@ class Service:
                     time.sleep(2)
                 else:
                     raise ValueError("the model kept answering; try again when it is idle")
+            if models.ggml(models.read(p)):
+                # A ggml engine reads the chosen NextN GGUF itself (MNTQ_GLM_MTP_FILE): no converter, no pack
+                # build - point its environment at the file (or drop it, back to the model file's own block).
+                self._mtp_set(stage="applying", message="Pointing the engine at the chosen MTP file…" if external
+                              else "Reverting to the model file's own NextN block…")
+                cfg = models.read(p)
+                env = dict(cfg.get("env") or {})
+                for name in (*mntq_names.both_names("MNTQ_GLM_MTP_FILE"),
+                             *mntq_names.both_names("MNTQ_GLM_MTP_DECODE"),
+                             *mntq_names.both_names("MNTQ_GLM_NO_MTP")):
+                    env.pop(name, None)
+                env[mntq_names.shown("MNTQ_GLM_MTP_DECODE")] = "1"   # (mounting a drafter drafts with it)
+                if external:
+                    env[mntq_names.shown("MNTQ_GLM_MTP_FILE")] = str(cand)
+                if env:
+                    cfg["env"] = env
+                else:
+                    cfg.pop("env", None)
+                inst = cfg.get("installer") if isinstance(cfg.get("installer"), dict) else {}
+                if external:
+                    inst["mtp_external"] = str(cand)
+                else:
+                    inst.pop("mtp_external", None)
+                cfg["installer"] = inst
+                models.write(p, cfg)
+                if isinstance(self.engine, StrataEngine) and getattr(self.engine, "spawn", None):
+                    # A reload reuses the environment the server captured at startup (StrataEngine.restart ->
+                    # __init__(*self.spawn)), so the config edit alone would not reach the engine until the next
+                    # server start: refresh the spawn env from the config just written, and this reload gets
+                    # MNTQ_GLM_MTP_FILE (or loses it on a revert).
+                    exe0, args0, cwd0, log0, _ = self.engine.spawn
+                    self.engine.spawn = (exe0, args0, cwd0, log0, child_env(cfg))
+                if pack is not None and Path(pack).is_dir():
+                    write_mtp_marker(Path(pack), cand, external)
+                self._mtp_set(stage="done" if not was_loaded else "restarting",
+                              message="Loading the model with the new MTP drafter…" if was_loaded
+                              else "The new MTP drafter applies from its next start")
+                if was_loaded:
+                    with self.fifo:                       # (ensure_engine's caller holds the FIFO)
+                        self.ensure_engine()
+                    self._mtp_set(stage="done", message="The model is running with the new MTP drafter")
+                self._mtp_set(state="success", error=None)
+                print(f"[mntq] {p.name}: MTP now drafts from "
+                      + (f"an external file ({cand.name})" if external else "the model file's own NextN block")
+                      + ("" if was_loaded else " (applies from its next start)"), flush=True)
+                return
             self._mtp_set(stage="building", message=f"Building the MTP drafter from {cand.name}…")
             tmp = pack / f"mtp.build-tmp-{os.getpid()}"
             if tmp.exists():
@@ -3672,15 +3720,15 @@ class Service:
 
     def set_model_vision(self, name, mmproj) -> dict:
         """The Models page's Images picker: point the model's image encoder at the mmproj GGUF `mmproj` (GLM and Qwen
-        native packs read pictures through mntq-vision), or, with None, take the encoder off (text only).  Validated
-        here (a clear error, nothing written); the change itself runs in _vision_run - the running model is unloaded
-        first, then loaded again with the encoder."""
+        packs read pictures through mntq-vision - the ggml builds too, with the CPU encoder), or, with None, take the
+        encoder off (text only).  Validated here (a clear error, nothing written); the change itself runs in _vision_run
+        - the running model is unloaded first, then loaded again with the encoder."""
         p = self._model_path(name)
         cfg = models.read(p)
         fam = models.family(cfg)
-        if fam not in ("glm", "qwen") or models.ggml(cfg):
-            raise ValueError("an image encoder applies to a GLM or Qwen pack model (CUDA/HIP native packs); this "
-                             "engine reads pictures another way, or reads text only")
+        if fam not in ("glm", "qwen"):
+            raise ValueError("an image encoder applies to a GLM or Qwen model; this engine reads pictures another way, "
+                             "or reads text only")
         if mmproj:
             cand = Path(str(mmproj)).expanduser()
             validate_vision_mmproj(cand)                # (a ValueError naming what does not match)
@@ -3734,7 +3782,9 @@ class Service:
             cfg = models.read(p)
             args = [x for x in (cfg.get("args") or []) if x != "--vision"]
             if cand:
-                cfg["vision"] = {"exe": str(VEXE), "mmproj": str(cand), "model": str(vocab), "gpu": True}
+                # `gpu` drives mntq-vision's --gpu: a CPU / Vulkan lane runs the encoder on the CPU (no --gpu)
+                cfg["vision"] = {"exe": str(VEXE), "mmproj": str(cand), "model": str(vocab),
+                                 "gpu": cfg.get("backend") not in ("cpu", "vulkan")}
                 cfg.pop("vision_off", None)
                 args = args + ["--vision"]                 # (the engine's GENI requests, as the setup writes it)
                 self._vision_log(f"vision.exe    = {VEXE}")

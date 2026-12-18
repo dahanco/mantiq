@@ -717,9 +717,6 @@ def vision_step(a, pc, meta, llama: Path, d: Path, quant: str) -> dict | None:
     first start how much that is on this GPU (serve/server.py, vision_footprint).  On a Mac (Metal: one memory, no
     lending) it stays resident beside the model."""
     step(7, "images (the vision encoder)")
-    if pc.get("backend") in ("cpu", "vulkan"):
-        ok(f"skipped: {ggml_engine_label(pc['backend'])} reads text only (no vision encoder is built for it)")
-        return None
     # a GGUF of your own reads pictures with the same files: the vision tower and the tokenizer are the same in
     # every GLM-5.3-Flash quant
     spec = MODELS.get(quant) or MODELS[next(iter(MODELS))]
@@ -755,7 +752,8 @@ def vision_step(a, pc, meta, llama: Path, d: Path, quant: str) -> dict | None:
                  f"{ME} --setup --rebuild tries again")
             return None
     ok(f"vision encoder: {VEXE}")
-    return {"exe": str(VEXE), "mmproj": str(files["mmproj"]), "model": str(files["vocab"]), "gpu": True}
+    return {"exe": str(VEXE), "mmproj": str(files["mmproj"]), "model": str(files["vocab"]),
+            "gpu": pc.get("backend") not in ("cpu", "vulkan")}
 
 
 # ------------------------------------------------------------------------------------------------ DeepSeek-V4.1-Flash
@@ -2129,7 +2127,8 @@ def qwen_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, gguf: Path) 
         return None
     ok(f"pictures: ON - the vision encoder {VEXE} with {files[0].name} ({m['download_gb']:.1f} GB on the SSD); it "
        "starts only when a picture arrives, no VRAM kept for it")
-    return {"exe": str(VEXE), "mmproj": str(files[0]), "model": str(gguf), "gpu": True}
+    return {"exe": str(VEXE), "mmproj": str(files[0]), "model": str(gguf),
+            "gpu": pc.get("backend") not in ("cpu", "vulkan")}
 
 
 # ----------------------- the qwen35moe models: Qwen-3.8-35B-A3B (Distill), the setup's first, and Escha-W2's

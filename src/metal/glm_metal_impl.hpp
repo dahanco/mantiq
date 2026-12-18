@@ -148,6 +148,7 @@ struct GlmMetal::Impl {
 
     ~Impl();
     bool open_files(const std::string& path, std::string& err);
+    bool open_mtp_file(std::string& err);   // an external NextN (MTP) GGUF: its blk.<n_layers>.* into loc
     bool borrow_ple_table();   // no table in the model's own shards: take a validated sibling GGUF's
     bool read_geometry(std::string& err);
     bool init_backends(std::string& err);

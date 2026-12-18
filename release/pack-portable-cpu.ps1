@@ -31,6 +31,20 @@ foreach ($d in @('third_party\beellama.cpp','third_party\exllamav3')) {
 New-Item -ItemType Directory -Path (Join-Path $dst 'build-cpu') -Force | Out-Null
 Copy-Item (Join-Path $src 'build-cpu-portable\Release\mntq-cpu.exe') (Join-Path $dst 'build-cpu\mntq-cpu.exe')
 
+# ---- the image encoder (build-vision/bin/mntq-vision.exe): GLM and Qwen read pictures through it with an mmproj
+# file.  A portable download must neither compile nor fetch it - mntq.py's --build-vision needs llama.cpp's source,
+# which this package deliberately does not carry (only its gguf-py) - so a working encoder ships here.  This one is
+# built for the CPU alone (tools/vision/CMakeLists.txt's STRATA_VISION_CUDA=OFF): no CUDA toolkit, no GPU, ggml's
+# CPU kernels only, and the dashboard runs it without --gpu.
+$vexe = Join-Path $src 'build-vision-cpu\bin\mntq-vision.exe'
+if (Test-Path $vexe) {
+    New-Item -ItemType Directory -Path (Join-Path $dst 'build-vision\bin') -Force | Out-Null
+    Copy-Item $vexe (Join-Path $dst 'build-vision\bin\mntq-vision.exe')
+    Write-Output "vision encoder (mntq-vision) <- $vexe"
+} else {
+    Write-Warning "vision encoder not found at $vexe - the package ships without pictures (mntq.py would try to compile it)"
+}
+
 # ---- the llama-server lane (Qwen4-35B-A3B on CPU: mntq-cpu does not implement qwen4exp).  Static, single exe.
 $llamaBin = 'C:\Users\doko\AppData\Local\Temp\opencode\llama-static\bin'
 $llamaExe = Join-Path $llamaBin 'llama-server.exe'
@@ -57,6 +71,13 @@ meta = {"backend": "cpu", "src": setup.source_hash(setup.ENGINE_SOURCES),
         "version": (root / "VERSION").read_text(encoding="utf-8").strip(),
         "date": time.strftime("%Y-%m-%d %H:%M"), "targets": ["mntq-cpu"]}
 (root / "build-cpu" / "MNTQ-BUILD.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
+# the image encoder's own stamp: vision_encoder_ready accepts a shipped mntq-vision when its tools/vision hash and
+# its GPUs match this, so pictures need no compile on a download (a CPU encoder has no GPU archs to match).
+if (root / "build-vision" / "bin" / "mntq-vision.exe").is_file():
+    vmeta = {"src": setup.source_hash(("tools/vision",)), "archs": [],
+             "llama": str(root / "third_party" / "llama.cpp"), "backend": "cpu",
+             "date": time.strftime("%Y-%m-%d %H:%M")}
+    (root / "build-vision" / "MNTQ-BUILD.json").write_text(json.dumps(vmeta, indent=1), encoding="utf-8")
 print("stamp: src=" + meta["src"] + " version=" + meta["version"])
 '@ | Set-Content -Path $stampPy -Encoding UTF8
 & (Join-Path $py 'python.exe') $stampPy $dst
