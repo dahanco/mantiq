@@ -38,12 +38,12 @@ dashboard, and an OpenAI-compatible API &mdash; all in one process, on one machi
 > ## ⚡ Try Mantiq right now &mdash; Windows prebuilt, zero build steps
 > Download, unzip, double-click `START-MNTQ.bat`. The first launch asks which model to fetch &mdash; no compiler, no CUDA toolkit, no Python install, nothing added to `PATH`.
 >
-> | Package | Get it (latest: v2.2.2) | Runs on |
+> | Package | Get it (latest: v2.3.0) | Runs on |
 > | --- | --- | --- |
 > | 🚀 **CUDA** &mdash; full speed | **[Mantiq-Portable-CUDA.zip](https://github.com/dahanco/mantiq/releases/latest/download/Mantiq-Portable-CUDA.zip)** (~580 MB; one engine in `build`, so Qwen4-35B-A3B and qwen35moe are included) | NVIDIA GPU, compute capability 7.5+, CUDA 13-capable driver |
 > | 💻 **CPU** &mdash; any 64-bit PC | **[Mantiq-Portable-CPU.zip](https://github.com/dahanco/mantiq/releases/latest/download/Mantiq-Portable-CPU.zip)** (~120 MB; runs Qwen4-35B-A3B natively) | AVX2 CPU, no GPU needed |
 >
-> Both ship the engine, Python and the dashboard; **models download on first start**. [All releases](https://github.com/dahanco/mantiq/releases) · [v2.2.2 checksums](https://github.com/dahanco/mantiq/releases/tag/v2.2.2)
+> Both ship the engine, Python and the dashboard; **models download on first start**. [All releases](https://github.com/dahanco/mantiq/releases) · [v2.3.0 checksums](https://github.com/dahanco/mantiq/releases/tag/v2.3.0)
 
 ## Measured speed: decode, same model, same PC
 
@@ -236,6 +236,11 @@ it with `./mntq.sh --add-local-model <file.gguf>` (or the dashboard's **Models**
 | Model | Quant | Download |
 | --- | --- | --- |
 | **Qwen4-35B-A3B** | UD-Q4_K_M | **[⬇️ Download Qwen4 Model](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q4_K_M)** |
+
+**Pictures on Qwen4.** Qwen4-35B-A3B also takes images: pair it with the matching vision projector (`mmproj`) and drop
+a photo into the chat &mdash; the dashboard and the OpenAI and Anthropic APIs all accept image input. Download
+**[Qwen4-35B-A3B-mmproj-Q4_K_S.gguf](https://huggingface.co/ponzles/Qwen4-35B-A3B-mmproj-GGUF/blob/main/Qwen4-35B-A3B-mmproj-Q4_K_S.gguf)**
+and add it alongside the model (the dashboard's **Models** page, or the `vision` block of the model's config).
 
 Qwen4-35B-A3B is a 35B-parameter mixture-of-experts model with roughly 3B active parameters per token &mdash; the same
 **A3B** shape Mantiq was built to run fast, so it lands on the tiering, the calibrated prefill and the drafting paths

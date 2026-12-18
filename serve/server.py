@@ -76,6 +76,8 @@ import mntq_quants  # noqa: E402  (tools/) the quants' names users see (the mode
 from mantiq_core.connect import (CheckResult, SUPPORTED_HARNESSES, audit_config, config_path_for,  # noqa: E402
                                  probe_server, probe_tool_call, provider_config, resolve_target,
                                  write_connect_config)
+from mantiq_core.constants import VEXE  # noqa: E402  (the image encoder build-vision/bin/mntq-vision)
+from mantiq_core.utils import gguf_has_mtp, validate_external_mtp, validate_vision_mmproj, write_mtp_marker  # noqa: E402
 
 try:                        # Mantiq's release (the dashboard's About; the engine's INFO carries none)
     MNTQ_VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip() or None
@@ -2953,6 +2955,10 @@ class Service:
         self.keep_alive_s = None                          # a request's keep_alive (None: idle_unload_s; -1: never)
         self.puller = None                               # serve/model_pull.py: the one model download (the Models page, /api/pull)
         self.adder = None                                # serve/model_add.py: the one model being added (the Models page, /api/models/add-local)
+        self.mtp_job = None                              # an external MTP being built for a model (the Models page, /api/models/mtp)
+        self._mtp_lock = threading.Lock()
+        self.vision_job = None                           # an image encoder being set for a model (the Models page, /api/models/vision)
+        self._vision_lock = threading.Lock()
         self.unloaded = False                            # the engine was ended by the idle unload (not by a crash)
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
         self.updater = Updater(MNTQ_VERSION)             # About > Updates: a newer release, and updating to it
@@ -3409,6 +3415,7 @@ class Service:
                    loaded=not hasattr(self.engine, "alive") or bool(self.engine.alive()),
                    can_unload=all(hasattr(self.engine, x) for x in ("close", "restart", "alive")),
                    pull=self.pull_slot().snapshot(),                # (the download running now, or the last one)
+                   mtp_job=self.mtp_snapshot(),                    # (the external MTP being built now, or the last one)
                    leftovers=models.leftovers(self.models_root()))
         return out
 
@@ -3451,6 +3458,314 @@ class Service:
         print(f"[mntq] {p.name}: engine settings saved" + (": Mantiq starts again with them" if restarts else
               " - they apply from its next start" if out["changed"] else " (nothing changed)"), flush=True)
         return {**out, "running": running, "restarts": restarts}
+
+    # ------------------------------------------------ external MTP (the Models page's Draft chip)
+    def mtp_snapshot(self) -> dict | None:
+        """The external-MTP build running now (or the last one), as the page polls it.  Its last output lines
+        are included (like an add's), so the page can show the converter working, not just a spinner."""
+        with self._mtp_lock:
+            if not self.mtp_job:
+                return None
+            out = dict(self.mtp_job)
+            out["log"] = list(out.get("log") or [])[-12:]
+            return out
+
+    def _mtp_set(self, **kw):
+        with self._mtp_lock:
+            if self.mtp_job is not None:
+                self.mtp_job.update(kw)
+
+    def _mtp_log(self, text: str):
+        with self._mtp_lock:
+            if self.mtp_job is not None:
+                self.mtp_job["log"] = (self.mtp_job.get("log") or [])[-59:] + [text]
+
+    def set_model_mtp(self, name, gguf) -> dict:
+        """The Models page's MTP picker: build the pack's drafter from the external GGUF `gguf` (or, with None,
+        revert to the model's in-file NextN block).  Validated here (a clear error, nothing built); the build
+        itself runs in _mtp_run - the running model is unloaded first, then loaded again once it succeeds."""
+        p = self._model_path(name)
+        cfg = models.read(p)
+        if models.family(cfg) != "qwen" or models.ggml(cfg):
+            raise ValueError("an external MTP applies to a Qwen pack model (CUDA/HIP/CPU native packs); this "
+                             "engine drafts from the model file itself")
+        pack = models.pack_of(cfg)
+        if pack is None or not pack.is_dir():
+            raise ValueError(f"{p.name}: its pack is not on this PC")
+        files = models.model_gguf_files(cfg)
+        if not files:
+            raise ValueError(f"{p.name}: its config names no model file to check an MTP file against")
+        if gguf:
+            cand = Path(str(gguf)).expanduser()
+            validate_external_mtp(files[0], cand)     # (a ValueError naming what does not match)
+            external = True
+        else:
+            cand = next((f for f in files if gguf_has_mtp(f)), None)
+            if cand is None:
+                raise ValueError(f"{files[0].name}: no in-file NextN block to revert to")
+            external = False
+        self._restart_busy()
+        with self._mtp_lock:
+            if self.mtp_job and self.mtp_job.get("state") in ("starting", "working"):
+                if (self.mtp_job.get("file") == p.name and self.mtp_job.get("path") == str(cand)
+                        and self.mtp_job.get("external") == external):
+                    return dict(self.mtp_job)   # (a duplicate submit - double click, retry: that build is the answer)
+                raise ValueError(f"an MTP drafter is being built for {self.mtp_job.get('file')}; wait for it")
+            self.mtp_job = {"file": p.name, "path": str(cand), "name": cand.name, "external": external,
+                            "revert": not external, "state": "starting", "stage": "starting", "error": None,
+                            "done": 0, "total": 0, "started": time.time(), "message": "", "log": []}
+        threading.Thread(target=self._mtp_run, args=(p, pack, cand, external), daemon=True).start()
+        return self.mtp_snapshot()
+
+    def _mtp_run(self, p: Path, pack: Path, cand: Path, external: bool):
+        """set_model_mtp's build, in its own thread: unload the running model cleanly (between requests),
+        back the current <pack>/mtp up, build the new drafter beside it, swap it in, record the choice in
+        the config (installer.mtp_external) and the pack marker, then load the model again if it was loaded."""
+        was_loaded = False
+        try:
+            if self._is_running(p):
+                self._mtp_set(state="working", stage="stopping",
+                              message="Stopping the model so its drafter files are free…")
+                for _ in range(30):                   # (unload waits for no request in flight or queued)
+                    r = self.unload()
+                    if r == "unloaded":
+                        was_loaded = True
+                        break
+                    if r == "not loaded":
+                        break
+                    if r == "unsupported":
+                        raise ValueError("this engine cannot be stopped cleanly to rebuild its drafter")
+                    self._mtp_set(message="The model is answering; it stops between requests…")
+                    time.sleep(2)
+                else:
+                    raise ValueError("the model kept answering; try again when it is idle")
+            self._mtp_set(stage="building", message=f"Building the MTP drafter from {cand.name}…")
+            tmp = pack / f"mtp.build-tmp-{os.getpid()}"
+            if tmp.exists():
+                shutil.rmtree(tmp, ignore_errors=True)
+            proc = subprocess.Popen([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(cand),
+                                     "--out", str(tmp)], cwd=str(ROOT), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                    env={**os.environ, "PYTHONUNBUFFERED": "1"})
+            last = ""
+            for line in (proc.stdout or []):
+                text = line.strip()
+                if text:
+                    last = text
+                    self._mtp_log(text)
+                m = model_add._EXPERTS.search(line)
+                if m:
+                    self._mtp_set(done=int(m.group(1)), total=int(m.group(2)))
+            rc = proc.wait()
+            if rc != 0 or not (tmp / "dense.txt").is_file():
+                raise RuntimeError(last or f"mtp_from_gguf.py stopped (code {rc})")
+            self._mtp_set(stage="applying", message="Putting the new drafter in place…")
+            mtp_dir, backup, replaced = pack / "mtp", pack / "mtp-infile-backup", pack / "mtp-replaced"
+            if mtp_dir.exists():                      # (the current drafter, kept to revert / restore from)
+                if not backup.exists():
+                    os.rename(mtp_dir, backup)
+                else:
+                    if replaced.exists():
+                        shutil.rmtree(replaced, ignore_errors=True)
+                    os.rename(mtp_dir, replaced)
+            try:
+                os.rename(tmp, mtp_dir)
+            except OSError:
+                for gone in (backup, replaced):       # (put the previous drafter back)
+                    if gone.exists() and not mtp_dir.exists():
+                        os.rename(gone, mtp_dir)
+                        break
+                raise
+            if replaced.exists():
+                shutil.rmtree(replaced, ignore_errors=True)
+            cfg = models.read(p)
+            args = models.set_flag(list(cfg.get("args") or []), "--mtp", str(mtp_dir))
+            args = models.set_flag(args, "--mtp-max-t", "2")
+            if not models.flag(args, "--spec"):
+                args = models.set_flag(args, "--spec", "3")
+            cfg["args"] = args
+            inst = cfg.get("installer") if isinstance(cfg.get("installer"), dict) else {}
+            if external:
+                inst["mtp_external"] = str(cand)
+            else:
+                inst.pop("mtp_external", None)
+            cfg["installer"] = inst
+            models.write(p, cfg)
+            write_mtp_marker(pack, cand, external)
+            self._mtp_set(stage="done" if not was_loaded else "restarting",
+                          message="Loading the model with the new MTP drafter…" if was_loaded
+                          else "The new MTP drafter applies from its next start")
+            if was_loaded:
+                with self.fifo:                       # (ensure_engine's caller holds the FIFO)
+                    self.ensure_engine()
+                self._mtp_set(stage="done", message="The model is running with the new MTP drafter")
+            self._mtp_set(state="success", error=None)
+            print(f"[mntq] {p.name}: MTP drafter now built from {cand.name}"
+                  + ("" if was_loaded else " (applies from its next start)"), flush=True)
+        except Exception as e:   # noqa: BLE001 - the page is told, and a stopped model is brought back below
+            msg = str(e) or type(e).__name__
+            print(f"[mntq] {p.name}: the MTP drafter was not changed: {msg}", flush=True)
+            self._mtp_set(state="error", stage="error", error=msg, message=msg)
+            if was_loaded:
+                try:
+                    with self.fifo:
+                        self.ensure_engine()
+                except Exception:   # noqa: BLE001 - the next request loads it again (ensure_engine)
+                    pass
+
+    def vision_snapshot(self) -> dict | None:
+        """The image-encoder change running now (or the last one), as the page polls it."""
+        with self._vision_lock:
+            if not self.vision_job:
+                return None
+            out = dict(self.vision_job)
+            out["log"] = list(out.get("log") or [])[-12:]
+            return out
+
+    def _vision_set(self, **kw):
+        with self._vision_lock:
+            if self.vision_job is not None:
+                self.vision_job.update(kw)
+
+    def _vision_log(self, text: str):
+        with self._vision_lock:
+            if self.vision_job is not None:
+                self.vision_job["log"] = (self.vision_job.get("log") or [])[-59:] + [text]
+
+    def _vision_vocab(self, cfg: dict, fam: str, cand: Path) -> str:
+        """The GGUF `mntq-vision` reads beside the mmproj (`--model`): the config's own vision entry's, else - Qwen -
+        the model's own GGUF, else a *vocab*.gguf beside the mmproj (GLM's encoder reads its vocabulary from one)."""
+        for key in ("vision", "vision_off"):
+            v = cfg.get(key)
+            if isinstance(v, dict) and v.get("model") and Path(str(v["model"])).is_file():
+                return str(v["model"])
+        files = models.model_gguf_files(cfg)
+        if fam == "qwen" and files:
+            return str(files[0])
+        near = [f for f in sorted(cand.parent.glob("*vocab*.gguf")) + sorted(cand.parent.glob("*.gguf"))
+                if f != cand]
+        if near:
+            return str(near[0])
+        if files:
+            return str(files[0])
+        raise ValueError(f"{cand.name}: no vocabulary GGUF beside it (mntq-vision needs one: pass the model's own "
+                         "GGUF, or a *vocab*.gguf in the same folder)")
+
+    def _vision_build(self):
+        """Compile the image encoder on a copy that was never built for one (build-vision/bin/mntq-vision), with the
+        setup's own `mntq.py --build-vision --yes --no-start` entry point: its lines are streamed into this change's
+        log as they arrive.  Raises RuntimeError carrying the last line when it does not end in a built encoder (a
+        missing toolkit, cmake, or a failed compile)."""
+        self._vision_log(f"building the image encoder: {VEXE}")
+        proc = subprocess.Popen([sys.executable, str(ROOT / "mntq.py"), "--build-vision", "--yes", "--no-start"],
+                                cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, env={**os.environ, "PYTHONUNBUFFERED": "1"})
+        last = ""
+        for line in (proc.stdout or []):
+            text = line.rstrip()
+            if text.strip():
+                last = text.strip()
+                self._vision_log(text)
+        rc = proc.wait()
+        if rc != 0 or not VEXE.is_file():
+            raise RuntimeError(last or f"the image encoder did not build (mntq.py exited with code {rc})")
+
+    def set_model_vision(self, name, mmproj) -> dict:
+        """The Models page's Images picker: point the model's image encoder at the mmproj GGUF `mmproj` (GLM and Qwen
+        native packs read pictures through mntq-vision), or, with None, take the encoder off (text only).  Validated
+        here (a clear error, nothing written); the change itself runs in _vision_run - the running model is unloaded
+        first, then loaded again with the encoder."""
+        p = self._model_path(name)
+        cfg = models.read(p)
+        fam = models.family(cfg)
+        if fam not in ("glm", "qwen") or models.ggml(cfg):
+            raise ValueError("an image encoder applies to a GLM or Qwen pack model (CUDA/HIP native packs); this "
+                             "engine reads pictures another way, or reads text only")
+        if mmproj:
+            cand = Path(str(mmproj)).expanduser()
+            validate_vision_mmproj(cand)                # (a ValueError naming what does not match)
+            vocab = self._vision_vocab(cfg, fam, cand)  # (the encoder is compiled in _vision_run when it is missing)
+        else:
+            cand, vocab = None, None
+        self._restart_busy()
+        with self._vision_lock:
+            if self.vision_job and self.vision_job.get("state") in ("starting", "working"):
+                if self.vision_job.get("file") == p.name and \
+                        self.vision_job.get("path") == (str(cand) if cand else None):
+                    return dict(self.vision_job)        # (a duplicate submit - that change is the answer)
+                raise ValueError(f"an image encoder is being set for {self.vision_job.get('file')}; wait for it")
+            self.vision_job = {"file": p.name, "path": str(cand) if cand else None,
+                               "name": cand.name if cand else None, "off": cand is None,
+                               "state": "starting", "stage": "starting", "error": None,
+                               "started": time.time(), "message": "", "log": []}
+        threading.Thread(target=self._vision_run, args=(p, cand, vocab), daemon=True).start()
+        return self.vision_snapshot()
+
+    def _vision_run(self, p: Path, cand: Path | None, vocab: str | None):
+        """set_model_vision's change, in its own thread: compile the image encoder first when this copy has none (the
+        model keeps answering while it builds), then unload the running model cleanly (between requests), write the
+        config's "vision" entry (or move it to "vision_off", kept so Images can be switched on again), and load the
+        model again if it was loaded."""
+        was_loaded = False
+        try:
+            if cand and not VEXE.is_file():
+                self._vision_set(state="working", stage="building",
+                                 message="Building the image encoder (llama.cpp's mtmd: several minutes, once)…")
+                self._vision_build()
+            if self._is_running(p):
+                self._vision_set(state="working", stage="stopping",
+                                 message="Stopping the model so its image encoder can change…")
+                for _ in range(30):                       # (unload waits for no request in flight or queued)
+                    r = self.unload()
+                    if r == "unloaded":
+                        was_loaded = True
+                        break
+                    if r == "not loaded":
+                        break
+                    if r == "unsupported":
+                        raise ValueError("this engine cannot be stopped cleanly to change its image encoder")
+                    self._vision_set(message="The model is answering; it stops between requests…")
+                    time.sleep(2)
+                else:
+                    raise ValueError("the model kept answering; try again when it is idle")
+            self._vision_set(stage="applying",
+                             message=f"Setting the image encoder to {cand.name}…" if cand
+                             else "Taking the image encoder off…")
+            cfg = models.read(p)
+            args = [x for x in (cfg.get("args") or []) if x != "--vision"]
+            if cand:
+                cfg["vision"] = {"exe": str(VEXE), "mmproj": str(cand), "model": str(vocab), "gpu": True}
+                cfg.pop("vision_off", None)
+                args = args + ["--vision"]                 # (the engine's GENI requests, as the setup writes it)
+                self._vision_log(f"vision.exe    = {VEXE}")
+                self._vision_log(f"vision.mmproj = {cand}")
+                self._vision_log(f"vision.model  = {vocab}")
+            else:
+                off = cfg.pop("vision", None)
+                if isinstance(off, dict):
+                    cfg["vision_off"] = off                # (kept, so Images can be switched on again)
+            cfg["args"] = args
+            models.write(p, cfg)
+            self._vision_set(stage="done" if not was_loaded else "restarting",
+                             message="Loading the model with the image encoder…" if was_loaded
+                             else "The image encoder applies from the model's next start")
+            if was_loaded:
+                with self.fifo:                           # (ensure_engine's caller holds the FIFO)
+                    self.ensure_engine()
+                self._vision_set(stage="done", message="The model is running with the new image encoder")
+            self._vision_set(state="success", error=None)
+            print(f"[mntq] {p.name}: image encoder " + (f"set to {cand.name}" if cand else "taken off")
+                  + ("" if was_loaded else " (applies from its next start)"), flush=True)
+        except Exception as e:   # noqa: BLE001 - the page is told, and a stopped model is brought back below
+            msg = str(e) or type(e).__name__
+            print(f"[mntq] {p.name}: the image encoder was not changed: {msg}", flush=True)
+            self._vision_set(state="error", stage="error", error=msg, message=msg)
+            if was_loaded:
+                try:
+                    with self.fifo:
+                        self.ensure_engine()
+                except Exception:   # noqa: BLE001 - the next request loads it again (ensure_engine)
+                    pass
 
     def turbo_info(self) -> dict:
         """The Turbo button: whether it is on, what switching it on changes in the engine's settings, and whether this
@@ -6828,6 +7143,14 @@ def make_handler(svc: Service):
                 # the Models page's "Add Local Model": the add running now, or the last one
                 if self._authorized():
                     self._json(200, {"add": svc.add_slot().snapshot()})
+            elif path == "/api/models/mtp/status":
+                # the Models page's MTP picker: the external-MTP build running now, or the last one
+                if self._authorized():
+                    self._json(200, {"mtp": svc.mtp_snapshot()})
+            elif path == "/api/models/vision/status":
+                # the Models page's Images picker: the image-encoder change running now, or the last one
+                if self._authorized():
+                    self._json(200, {"vision": svc.vision_snapshot()})
             elif path == "/api/connect/status":
                 # the Connect page: each harness's saved config, its audit, and the snippet to copy
                 if self._authorized():
@@ -6984,6 +7307,12 @@ def make_handler(svc: Service):
                     return
                 if path == "/api/models/add-local":
                     self._models_add()
+                    return
+                if path == "/api/models/mtp":
+                    self._models_mtp()
+                    return
+                if path == "/api/models/vision":
+                    self._models_vision()
                     return
                 if path in ("/api/connect/apply", "/api/connect/check"):
                     self._connect(path.rsplit("/", 1)[1])
@@ -7280,6 +7609,65 @@ def make_handler(svc: Service):
                 self._json(409 if slot.busy() else 400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
             self._json(202, {"add": add.snapshot()})
+
+        def _models_mtp(self):
+            # The Models page's MTP picker (a card's Draft chip): without a path, this PC's file dialog picks
+            # the external MTP GGUF (the page then confirms and posts it); with `revert`, the model's in-file
+            # block is built again.  Applying stops the running model, builds the drafter, and loads it again
+            # (Service.set_model_mtp) - the page follows it by /api/models/mtp/status.  Only the app's own page.
+            body = self._body()
+            if not self._own_page("the MTP drafter can be changed"):
+                return
+            try:
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict):
+                    raise ValueError("the request body must be a JSON object")
+            except (TypeError, ValueError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            if not req.get("path") and not req.get("revert"):
+                try:
+                    self._json(200, {"path": model_add.pick_gguf(title="Choose an external MTP drafter (GGUF)")})
+                except (ValueError, OSError) as e:
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            try:
+                out = svc.set_model_mtp(req.get("file"), None if req.get("revert") else req.get("path"))
+            except (TypeError, ValueError, OSError) as e:
+                self._json(409 if "being built" in str(e) else 400,
+                           {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(202, {"mtp": out})
+
+        def _models_vision(self):
+            # The Models page's Images picker (a card's Images chip): without a path, this PC's file dialog picks
+            # the image encoder (mmproj) GGUF (the page then confirms and posts it); with `off`, the encoder is
+            # taken off (text only).  Applying stops the running model, writes the config's "vision", and loads it
+            # again (Service.set_model_vision) - the page follows it by /api/models/vision/status.  Only the app's
+            # own page.
+            body = self._body()
+            if not self._own_page("the image encoder can be changed"):
+                return
+            try:
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict):
+                    raise ValueError("the request body must be a JSON object")
+            except (TypeError, ValueError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            if not req.get("path") and not req.get("off"):
+                try:
+                    self._json(200, {"path": model_add.pick_gguf(title="Choose an image encoder (mmproj GGUF)")})
+                except (ValueError, OSError) as e:
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            try:
+                out = svc.set_model_vision(req.get("file"), None if req.get("off") else req.get("path"))
+            except (TypeError, ValueError, OSError) as e:
+                self._json(409 if "being set" in str(e) else 400,
+                           {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(202, {"vision": out})
 
         def _turbo(self):
             # It changes the engine's settings (and restarts it) for every client: only the app's own page

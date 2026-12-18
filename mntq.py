@@ -561,9 +561,11 @@ from mantiq_core.utils import (  # noqa: F401
     mntq_version,
     model_file_stem,
     model_files_missing,
+    mtp_override,
     mtp_shard,
     mtp_sidecar,
     mtp_source,
+    write_mtp_marker,
     old_names,
     opens_browser,
     opens_dashboard,
@@ -704,8 +706,9 @@ __all__ = [
     'mm3_memory_gb', 'mm3_min_cc', 'mm3_model_step', 'mm3_models',
     'mm3_own_dir', 'mm3_own_step', 'mm3_pack_has_vision', 'mm3_pack_step',
     'mm3_recommended_context', 'mntq_version', 'model_file_stem', 'model_files_missing',
-    'model_option', 'model_step', 'mtp_shard', 'mtp_sidecar',
-    'mtp_source', 'needs_prefill_calibration', 'needs_speed_calibration', 'normalize_model_names',
+    'model_option', 'model_step', 'mtp_override', 'mtp_shard', 'mtp_sidecar',
+    'mtp_source', 'write_mtp_marker', 'needs_prefill_calibration', 'needs_speed_calibration',
+    'normalize_model_names',
     'nvcc_candidates', 'nvcc_range', 'offer_download', 'ok',
     'old_names', 'oomd_active', 'open_start_terminal', 'opens_browser',
     'opens_dashboard', 'os', 'own_sampling', 'own_template',
@@ -1328,7 +1331,10 @@ def add_model_setup(a) -> Path:
     done.  Returns llama.cpp's folder."""
     llama = (Path(a.llama_dir).expanduser().resolve() if getattr(a, "llama_dir", None)
              else ROOT / "third_party" / "llama.cpp")
-    if not (llama / "gguf-py" / "gguf").is_dir():
+    # (the same test tools_step and setup.get_llama_cpp use: a portable download may ship llama.cpp with only
+    #  gguf-py/ - enough for the pack builder, but the engine build and the image encoder need its ggml/ and
+    #  tools/mtmd/ sources too, so a checkout with no ggml/CMakeLists.txt is downloaded in full here)
+    if not ((llama / "ggml" / "CMakeLists.txt").exists() and (llama / "gguf-py").is_dir()):
         llama = tools_step(a)                        # 3: the Python packages and llama.cpp's source
     if not getattr(a, "backend", None):              # (--add-local-model: main has not picked this PC's backend yet)
         # the engine this tree already has first (a portable download ships one): without it a PC with a card built
@@ -1341,6 +1347,18 @@ def add_model_setup(a) -> Path:
         pc = check_pc(a, "qwen")                     # 1: this PC
         build_step(a, pc, llama)                     # 4: the engine (10-30 minutes, once)
     return llama
+
+
+def build_vision_only(a) -> bool:
+    """The Models page's Images picker, on a copy whose image encoder was never built: compile it alone
+    (build-vision/bin/mntq-vision) and exit.  The setup's own step 7 is what this runs - this PC (step 1), llama.cpp's
+    source and a built engine (steps 3 and 4, both kept: an engine already compiled here is not recompiled), the
+    engine's stamp, then the encoder for the same GPUs.  serve/server.py runs it as `mntq.py --build-vision --yes
+    --no-start` and streams its lines into the Images picker's log (no terminal window is opened: --yes)."""
+    llama = add_model_setup(a)
+    pc = check_pc(a, "qwen")
+    meta = build_step(a, pc, llama)
+    return vision_encoder_ready(a, pc, meta, llama)
 
 
 def add_glm_model_flow(a, src: Path) -> Path | None:
@@ -1674,8 +1692,10 @@ def add_model_flow(a) -> Path | None:
             # Qwen4's MTP block (blk.40, nextn.hc_*): built into <pack>/mtp automatically, exactly like every
             # other model's NextN block (tools/mtp_from_gguf.py reads this file's own q4_lite geometry); a file
             # whose block does not convert falls back to prompt lookup alone, and is told so.  A `--no-nextn`
-            # file's block lives in the standalone mtp-*.gguf beside it (mtp_source finds it).
-            mtp_src = mtp_source(src, files)
+            # file's block lives in the standalone mtp-*.gguf beside it (mtp_source finds it); the external
+            # MTP the user chose for this pack (its mtp-source.json marker) outranks both, so a re-add keeps it.
+            override = mtp_override(pack, src)
+            mtp_src = override or mtp_source(src, files)
             mtp = gguf_has_mtp(mtp_src)
             if mtp:
                 say(f"  The MTP drafter from {mtp_src.name}'s NextN block (requantized for the drafts; about a minute) ...")
@@ -1684,6 +1704,8 @@ def add_model_flow(a) -> Path | None:
                 if r.returncode != 0 or not (pack / "mtp" / "dense.txt").exists():
                     warn("no MTP drafter could be built from this model file: drafting falls back to prompt lookup alone")
                     mtp = False
+                else:
+                    write_mtp_marker(pack, mtp_src, override is not None)
             args = ["--pack", str(pack), "--native", str(trunk),
                     "--native-dense-gguf", str(trunk),
                     # ram: warm the n-gram table into RAM after the expert arena loads. Its 16 random rows a token
@@ -1697,7 +1719,8 @@ def add_model_flow(a) -> Path | None:
                     "--prompt-cache-ram", "2048",
                     "--expert-cache", "auto", "--prefill", "auto", "--stop-eos", "--adapt-every", "16"]
         else:
-            mtp_src = mtp_source(src, files)
+            override = mtp_override(pack, src)      # (the user's chosen external MTP: see the q4lite branch above)
+            mtp_src = override or mtp_source(src, files)
             mtp = gguf_has_mtp(mtp_src)
             if mtp:
                 say(f"  The MTP drafter from {mtp_src.name}'s NextN block (a few minutes) ...")
@@ -1706,6 +1729,8 @@ def add_model_flow(a) -> Path | None:
                 if r.returncode != 0 or not (pack / "mtp" / "dense.txt").exists():
                     warn("no MTP drafter could be built from this model file: drafting falls back to prompt lookup alone")
                     mtp = False
+                else:
+                    write_mtp_marker(pack, mtp_src, override is not None)
             # (PLE is qwen4exp's alone: the engine opens a --ple-gguf table whenever it is given one, and a qwen35moe / qwen35
             # file has no per_layer_token_embd.weight to open, so passing it there fails the start)
             args = ["--pack", str(pack), "--native", str(src)]
@@ -2006,6 +2031,9 @@ def main() -> int:
                          "and one AMD Ryzen AI Max APU)")
     ap.add_argument("--no-vision", action="store_true", help="text only: no image encoder (saves its build and "
                                                              "its 1.1 GB of files)")
+    ap.add_argument("--build-vision", action="store_true",
+                    help="build the image encoder (build-vision/bin/mntq-vision) alone and exit: the Models page's "
+                         "Images picker runs this, with --yes --no-start, when the encoder is not built yet")
     ap.add_argument("--gguf-dir", help="use GLM-5.3-Flash GGUF files you already have: the folder with all of them, "
                                        "or the .gguf file (the first one of a split model) when the folder holds "
                                        "several models; it must be writable - the pack is written inside it "
@@ -2103,6 +2131,8 @@ def main() -> int:
     version = mntq_version()
     if a.refresh_profiles:
         return 0 if refresh_qwen_profiles() else 1
+    if a.build_vision:                                 # (the Models page's Images picker, when the encoder is missing)
+        return 0 if build_vision_only(a) else 1
     if a.report:
         return report(version, a.backend, a.config)
     if a.import_model:

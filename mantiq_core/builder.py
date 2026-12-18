@@ -820,8 +820,15 @@ def compile_vision(pc, meta, llama: Path, src: str) -> bool:
         if (VBUILD / "CMakeCache.txt").exists() else None
     ninja = venv_tool("ninja") or shutil.which("ninja")
     conf = [cmake]
-    if ninja and (gen is None or gen.group(1).strip() == "Ninja"):
+    use_ninja = bool(ninja) and (gen is None or gen.group(1).strip() == "Ninja")
+    if use_ninja:
         conf += ["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}"]
+    # Ninja is single-config and puts a Release build straight in bin/. Without it (a portable whose pip install of
+    # ninja left no binary, say) cmake picks a multi-config generator - Visual Studio on Windows, Xcode on macOS -
+    # which ignores -DCMAKE_BUILD_TYPE and appends the configuration's name to the output directory: the build below
+    # asks for Release explicitly, and tools/vision/CMakeLists.txt keeps the exe in bin/ for those generators too.
+    gen_name = gen.group(1).strip() if gen else ("Visual Studio" if WIN and not use_ninja else "")
+    multi = gen_name == "Xcode" or gen_name == "Ninja Multi-Config" or gen_name.startswith("Visual Studio")
     metal = pc.get("backend") == "metal"
     archs = meta.get("archs") or pc.get("archs") or []
     conf += ["-S", str(ROOT / "tools" / "vision"), "-B", str(VBUILD), "-DCMAKE_BUILD_TYPE=Release",
@@ -857,7 +864,10 @@ def compile_vision(pc, meta, llama: Path, src: str) -> bool:
     say("  Compiling the vision encoder (llama.cpp's image library with ggml's " +
         ("Metal backend: a minute or two" if metal else ("HIP" if hip else "CUDA") + " kernels: 10-20 minutes") +
         ", once) ...")
-    if cmake_steps(conf, [cmake, "--build", str(VBUILD), "--target", "mntq-vision", "--parallel", str(jobs)],
+    build = [cmake, "--build", str(VBUILD), "--target", "mntq-vision", "--parallel", str(jobs)]
+    if multi:                                          # a multi-config generator builds Debug unless told otherwise
+        build += ["--config", "Release"]
+    if cmake_steps(conf, build,
                    dict(os.environ) if metal else env, "" if metal else "build-mntq-vision.bat", vcvars=vcvars,
                    nvcc=None if metal or hip else meta.get("nvcc") or pc["nvcc"]):
         return False

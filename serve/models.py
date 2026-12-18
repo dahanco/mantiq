@@ -292,11 +292,11 @@ def ggml(cfg: dict) -> bool:
 _ggml_mtp: dict = {}
 
 
-def ggml_mtp(cfg: dict) -> bool:
-    """Whether the GGUF this config's ggml engine reads carries a NextN draft block (`nextn_predict_layers` > 0, the
-    same header check mntq.py's gguf_has_mtp makes before it builds a drafter): the MTP its settings can turn on.
-    False when the file is not there, or its header cannot be read; kept once read (a header read is not free)."""
-    gguf = flag(cfg.get("args") or [], "--gguf")
+def _gguf_nextn(gguf) -> bool:
+    """Whether a GGUF file carries a NextN block (`nextn_predict_layers` > 0 - the header check mntq.py's
+    gguf_has_mtp makes).  False when the file is not there or its header cannot be read; kept once read (a
+    header read is not free)."""
+    gguf = str(gguf or "")
     if not gguf or not Path(gguf).is_file():
         return False
     if gguf not in _ggml_mtp:
@@ -307,6 +307,102 @@ def ggml_mtp(cfg: dict) -> bool:
         except Exception:   # noqa: BLE001 - a header it can't read: no MTP offered (not kept: it may still be arriving)
             return False
     return _ggml_mtp[gguf]
+
+
+def ggml_mtp(cfg: dict) -> bool:
+    """Whether the GGUF this config's ggml engine reads carries a NextN draft block: the MTP its settings can turn on."""
+    return _gguf_nextn(flag(cfg.get("args") or [], "--gguf"))
+
+
+def model_gguf_files(cfg: dict) -> list:
+    """The model GGUF files a config runs from, in the order its flags name them (the trunk first): what an
+    external MTP is validated against, and the shards an in-file MTP can be built from."""
+    args = cfg.get("args") or []
+    out: list = []
+    for name in ("--native", "--gguf", "--native-dense-gguf"):
+        v = flag(args, name)
+        if v and Path(v).is_file() and Path(v) not in out:
+            out.append(Path(v))
+    inst = cfg.get("installer") or {}
+    for key in ("gguf", "trunk"):
+        v = inst.get(key)
+        if v and Path(str(v)).is_file() and Path(str(v)) not in out:
+            out.append(Path(str(v)))
+    lm = llama_model_of(cfg)
+    if lm is not None and lm.is_file() and lm not in out:
+        out.append(lm)
+    return out
+
+
+def mtp_source_info(cfg: dict) -> dict:
+    """What drafts for this config today: the MTP source its card shows and (when this engine could take a
+    drafter) lets the user change - "infile" (built from the model file's own NextN block), "external" (the
+    GGUF the user chose: the config's installer.mtp_external, else the pack's mtp-source.json marker), or
+    "none".  ggml engines draft from the file itself and cannot take an external drafter."""
+    info = {"can_change": False, "active": "none", "label": "", "external": None, "infile": False}
+    if family(cfg) != "qwen":
+        return info
+    if ggml(cfg):
+        if ggml_mtp(cfg):
+            info.update(active="infile", label="In-file", infile=True)
+        return info
+    pack = pack_of(cfg)
+    if pack is None:
+        return info
+    inst = cfg.get("installer") or {}
+    external = inst.get("mtp_external")
+    try:
+        marker = json.loads((pack / "mtp-source.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        marker = {}
+    if isinstance(marker, dict) and marker.get("external") and marker.get("gguf"):
+        external = marker["gguf"]
+    files = model_gguf_files(cfg)
+    infile = any(_gguf_nextn(p) for p in files)
+    built = qwen_mtp(cfg) is not None
+    # The picker is offered whenever this engine could take a drafter - set_model_mtp's own terms: a pack on
+    # this PC and a model file to check the drafter against.  So a model whose file carries no NextN block and
+    # none built yet can still be given an external one (the picker's "Choose external MTP file…").
+    info.update(infile=infile, can_change=bool(built or infile or external or (pack.is_dir() and files)))
+    if external:
+        info.update(active="external" if built else "none", label=Path(str(external)).name,
+                    external=str(external))
+    elif built:
+        info.update(active="infile", label="In-file")
+    return info
+
+
+def _vision_exe():
+    """The image encoder the setup builds (build-vision/bin/mntq-vision), or None when this tree's constants are
+    not importable (a bare test run): the Models page reports whether it is built with it (the Images picker compiles
+    it through mntq.py's own --build-vision when it is missing)."""
+    try:
+        from mantiq_core.constants import VEXE
+        return Path(VEXE)
+    except Exception:   # noqa: BLE001 - no constants on the path: the picker simply reports no encoder
+        return None
+
+
+def vision_source_info(cfg: dict) -> dict:
+    """What reads pictures for this config today, and whether the card lets the user change it.  The GLM and Qwen
+    native packs read pictures through mntq-vision and an mmproj file, so their card's Images chip opens a picker
+    (the config's "vision", kept as "vision_off" while images are switched off).  DeepSeek (ds4) and MiniMax (mm3)
+    run their tower in the engine - no file to pick, only the on/off switch - and the ggml builds (metal/cpu/vulkan)
+    build no vision encoder at all.  `encoder`: whether this tree already has the mntq-vision binary; false means the
+    picker builds it before applying (mntq.py --build-vision)."""
+    exe = _vision_exe()
+    info = {"can_change": False, "active": "none", "label": "", "external": None,
+            "encoder": bool(exe and exe.is_file())}
+    fam = family(cfg)
+    if fam not in ("glm", "qwen") or ggml(cfg):
+        return info
+    for key in ("vision", "vision_off"):               # (vision_off: an encoder kept while images are switched off)
+        v = cfg.get(key)
+        if isinstance(v, dict) and v.get("mmproj"):
+            info.update(active="encoder", label=Path(str(v["mmproj"])).name, external=str(v["mmproj"]))
+            break
+    info["can_change"] = True
+    return info
 
 
 def mm3_pack_has(cfg: dict, key: str) -> bool:
@@ -832,6 +928,8 @@ def describe(path: Path, running: str | None) -> dict:
                      else folder_size(pack, shard_dir_of(cfg))),
             "ok": why is None, "missing": why,
             "settings": cur, "setup": setup, "choices": choices(cfg), "command": command(cfg),
+            "mtp_source": mtp_source_info(cfg),
+            "vision_source": vision_source_info(cfg),
             "contexts": {"deepseek": DS4_CONTEXTS, "minimax": MM3_CONTEXTS, "qwen": QWEN_CONTEXTS}.get(family(cfg),
                                                                                                        CONTEXTS),
             # (the Engine settings' Context size slider: the same range as Settings > Model's for this model)

@@ -6,6 +6,10 @@ preprocessing; its own graph (glm5next/glm5next.cpp) and a SwiGLU clamp in build
 Every edit is anchored on the pinned source and idempotent: a second run changes nothing, and an anchor that is
 missing (another llama.cpp) stops with the file it was looking in.
 
+It also maps the "qwen4" pre-tokenizer (src/llama-vocab.cpp) to the QWEN35 scheme with ignore_merges, the way
+tools/strata_tokenizer.py reads it for the engine: mntq-vision opens the text model vocab-only, and the pinned
+llama.cpp does not know "qwen4", so the encoder would refuse the model's GGUF without this.
+
     python glm5next_patch.py <llama.cpp dir>
 """
 from __future__ import annotations
@@ -162,6 +166,24 @@ def main():
          "            case PROJECTOR_TYPE_GLM5NEXT:\n"
          "                {\n"
          "                    // <|begin_of_image|> ... (image embeddings) ... <|end_of_image|>\n"),
+    ])
+    edit(root / "src" / "llama-vocab.cpp", [
+        ("                    tokenizer_pre == \"qwen35\") {\n"
+         "                pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;\n"
+         "                clean_spaces = false;\n"
+         "            } else if (\n"
+         "                tokenizer_pre == \"stablelm2\") {\n",
+         "                    tokenizer_pre == \"qwen35\") {\n"
+         "                pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;\n"
+         "                clean_spaces = false;\n"
+         "            } else if (\n"
+         "                    tokenizer_pre == \"qwen4\") {\n"
+         "                // Qwen4 (qwen4exp): the QWEN35 split regex with ignore_merges (llama.cpp master's mapping)\n"
+         "                pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;\n"
+         "                ignore_merges = true;\n"
+         "                clean_spaces = false;\n"
+         "            } else if (\n"
+         "                tokenizer_pre == \"stablelm2\") {\n"),
     ])
     print(f"llama.cpp at {root}: {MARK} vision added")
     # the encoder's float32 sums on NVIDIA and AMD GPUs (compiled only into mntq-vision: the engines' ggml is the

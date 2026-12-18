@@ -119,8 +119,8 @@ __all__ = [
     'mm3_kv_vram_gb', 'mm3_memory_gb', 'mm3_min_cc', 'mm3_model_step',
     'mm3_models', 'mm3_own_dir', 'mm3_own_step', 'mm3_pack_has_vision',
     'mm3_pack_step', 'mm3_recommended_context', 'mntq_version', 'model_file_stem',
-    'model_files_missing', 'model_step', 'mtp_shard', 'mtp_sidecar',
-    'mtp_source', 'nvcc_candidates', 'nvcc_range', 'offer_download',
+    'model_files_missing', 'model_step', 'mtp_override', 'mtp_shard', 'mtp_sidecar',
+    'mtp_source', 'write_mtp_marker', 'nvcc_candidates', 'nvcc_range', 'offer_download',
     'ok', 'old_names', 'oomd_active', 'opens_browser',
     'opens_dashboard', 'os', 'own_sampling', 'own_template',
     'p2p_pairs', 'pack_expert_count', 'pack_index_files', 'pack_source',
@@ -2059,11 +2059,15 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp: bool = True) -> Pa
     if missing:
         fail(f"the pack builder did not write {pack / missing[0]}", "the reason is in the messages above")
     if mtp:
+        override = mtp_override(pack, files[0])       # (the user's chosen external MTP, kept across a re-add)
+        mtp_src = override or mtp_source(files[0], files)
         say("  The MTP drafter from the model's NextN block (requantized for the drafts; a few minutes) ...")
-        r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_source(files[0], files)),
+        r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_src),
                  "--out", str(pack / "mtp")], env=env, check=False)
         if r.returncode != 0 or not (pack / "mtp" / "dense.txt").exists():
             warn("no MTP drafter could be built from this model file: drafting falls back to prompt lookup alone")
+        else:
+            write_mtp_marker(pack, mtp_src, override is not None)
     qwen_expert_profile(pack)                          # (the ranking of the experts that start in VRAM: built for
     stamp_pack(pack, files)                            #  this model's own geometry, inside the pack - no copy to make)
     rec = read_json(pack / PACK_SOURCES)
@@ -2186,7 +2190,9 @@ def qwen_moe_pack_step(a, d: Path, files: list, llama: Path) -> Path:
     512-expert profile does not fit this file's 256 (qwen_expert_profile supplies the family's 40x256 one instead)."""
     step(6, "the pack (the engine's index of the model file) and the MTP drafter")
     pack = d / "pack"
-    mtp = gguf_has_mtp(mtp_source(files[0], files))
+    override = mtp_override(pack, files[0])           # (the user's chosen external MTP, kept across a re-add)
+    mtp_src = override or mtp_source(files[0], files)
+    mtp = gguf_has_mtp(mtp_src)
     tools = S.source_hash(QWEN_PACK_TOOLS)
     need = list(PACK_FILES) + (["mtp/dense.txt", "mtp/experts.bin"] if mtp else [])
     if not a.repack and read_json(pack / PACK_SOURCES).get("tools") == tools and \
@@ -2206,10 +2212,12 @@ def qwen_moe_pack_step(a, d: Path, files: list, llama: Path) -> Path:
         fail(f"the pack builder did not write {pack / missing[0]}", "the reason is in the messages above")
     if mtp:
         say("  The MTP drafter from the model's NextN block (requantized for the drafts; a few minutes) ...")
-        r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_source(files[0], files)),
+        r = run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_src),
                  "--out", str(pack / "mtp")], env=env, check=False)
         if r.returncode != 0 or not (pack / "mtp" / "dense.txt").exists():
             warn("no MTP drafter could be built from this model file: drafting falls back to prompt lookup alone")
+        else:
+            write_mtp_marker(pack, mtp_src, override is not None)
     else:
         ok("no NextN block in this model file: no MTP drafter to build, drafting is prompt lookup alone (--suffix-draft)")
     stamp_pack(pack, files)

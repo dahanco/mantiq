@@ -105,3 +105,11 @@ add_executable(mntq-vision strata_vision.cpp)
 target_link_libraries(mntq-vision PRIVATE mtmd llama)
 target_compile_features(mntq-vision PRIVATE cxx_std_17)
 set_target_properties(mntq-vision PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+# Multi-config generators (Visual Studio, Xcode - used when Ninja is not installed) append the configuration's name
+# to RUNTIME_OUTPUT_DIRECTORY; these per-configuration properties put the exe back in bin/, where mntq.py looks for
+# it (mntq_core's VEXE) for every generator.
+set_target_properties(mntq-vision PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}/bin
+  RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO ${CMAKE_BINARY_DIR}/bin
+  RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL ${CMAKE_BINARY_DIR}/bin
+  RUNTIME_OUTPUT_DIRECTORY_DEBUG ${CMAKE_BINARY_DIR}/bin)

@@ -89,8 +89,9 @@ __all__ = [
     'json', 'keep_args', 'keep_profile', 'llama_server_exe',
     'local_first', 'local_shards', 'math', 'mem_gb',
     'migrate_glm_pack', 'migrate_glm_profile', 'missing_packages', 'mntq_version',
-    'model_file_stem', 'model_files_missing', 'mtp_shard', 'mtp_sidecar',
-    'mtp_source', 'ok', 'old_names', 'opens_browser',
+    'model_file_stem', 'model_files_missing', 'MTP_MARKER', 'mtp_override', 'mtp_shard',
+    'mtp_sidecar', 'mtp_source', 'ok', 'old_names', 'opens_browser', 'read_mtp_marker',
+    'validate_external_mtp', 'write_mtp_marker',
     'opens_dashboard', 'os', 'own_sampling', 'own_template',
     'pack_expert_count', 'pack_index_files', 'pack_source', 'pack_stale',
     'parallel_of', 'parse_env', 'pick_cmake', 'platform',
@@ -497,8 +498,15 @@ def tool_version(exe: str) -> tuple:
 
 
 def venv_tool(name: str):
-    p = Path(sys.executable).parent / (name + (".exe" if WIN else ""))
-    return str(p) if p.exists() else None
+    """A pip-installed tool (cmake, ninja) as the interpreter sees it: beside python.exe in a real .venv, or in
+    the interpreter's Scripts\\ (Windows) / bin (POSIX) - where pip puts console scripts when python.exe is a
+    plain install rather than a venv, as in the portable build."""
+    base = Path(sys.executable).parent
+    exe = name + (".exe" if WIN else "")
+    for cand in (base / exe, base / "Scripts" / exe, base / "bin" / name):
+        if cand.exists():
+            return str(cand)
+    return None
 
 
 def pick_cmake():
@@ -1473,30 +1481,119 @@ def qwen4_ple_gguf(src: Path, files: list, types: tuple | None = PLE_TABLE_TYPES
     return None
 
 
+MTP_MARKER = "mtp-source.json"          # a pack's record of what its mtp/ was built from (see mtp_override)
+
+
+def _mtp_trunk_blocks(meta: dict, arch: str) -> int:
+    """A GGUF's own trunk block count: block_count minus the NextN block(s) it carries at its end - the blk
+    index of the NextN block itself is this number (tools/mtp_from_gguf.py's `b = blocks - nextn`)."""
+    return int(meta.get(f"{arch}.block_count") or 0) - int(meta.get(f"{arch}.nextn_predict_layers") or 0)
+
+
+def validate_external_mtp(src: Path, cand: Path) -> None:
+    """Raise ValueError unless `cand` is a standalone NextN (MTP) GGUF that can draft for the model `src`:
+    the model's architecture, embedding length and expert count, a NextN block at blk.<trunk> (the model's
+    trunk = its block_count minus its own nextn_predict_layers - 41-1=40 for a model that already carries
+    the block, not blk.41), and no trunk of its own (a full model file is not a drafter)."""
+    cand = Path(cand)
+    if not cand.is_file():
+        raise ValueError(f"{cand}: no such file")
+    if cand.suffix.lower() != ".gguf":
+        raise ValueError(f"{cand.name}: not a .gguf file")
+    meta, dm = gguf_metadata(Path(src)), gguf_metadata(cand)
+    arch = str(meta.get("general.architecture") or "")
+    if not arch or not int(meta.get(f"{arch}.block_count") or 0):
+        raise ValueError(f"{Path(src).name}: cannot read its architecture/block count to check an MTP file against")
+    trunk = _mtp_trunk_blocks(meta, arch)
+    if trunk <= 0:
+        raise ValueError(f"{Path(src).name}: its block count does not leave a trunk to draft for")
+    darch = str(dm.get("general.architecture") or "")
+    if darch != arch:
+        raise ValueError(f"{cand.name}: architecture {darch or '?'} does not match this model's {arch}")
+    if not int(dm.get(f"{arch}.nextn_predict_layers") or 0):
+        raise ValueError(f"{cand.name}: carries no NextN (MTP) block (nextn_predict_layers is 0 or absent)")
+    if int(dm.get(f"{arch}.embedding_length") or 0) != int(meta.get(f"{arch}.embedding_length") or 0):
+        raise ValueError(f"{cand.name}: embedding length {dm.get(f'{arch}.embedding_length')} does not match "
+                         f"this model's {meta.get(f'{arch}.embedding_length')}")
+    if int(dm.get(f"{arch}.expert_count") or 0) != int(meta.get(f"{arch}.expert_count") or 0):
+        raise ValueError(f"{cand.name}: expert count {dm.get(f'{arch}.expert_count')} does not match "
+                         f"this model's {meta.get(f'{arch}.expert_count')}")
+    if gguf_has_tensor(cand, "blk.0.ffn_gate_exps.weight"):
+        raise ValueError(f"{cand.name}: is a full model file, not a standalone MTP drafter")
+    cand_trunk = _mtp_trunk_blocks(dm, arch)
+    if cand_trunk != trunk:
+        raise ValueError(f"{cand.name}: its NextN block is blk.{cand_trunk}, but this model's trunk is "
+                         f"{trunk} blocks (blk.{trunk} expected)")
+    if not gguf_has_tensor(cand, f"blk.{trunk}.nextn.eh_proj.weight"):
+        raise ValueError(f"{cand.name}: no blk.{trunk}.nextn.eh_proj.weight - not the draft block for this model")
+
+
+def validate_vision_mmproj(cand) -> None:
+    """Raise ValueError unless `cand` is an image encoder (mmproj) GGUF that `mntq-vision` can read: llama.cpp's
+    mtmd projector, whose header carries the clip.* keys (clip.has_vision_encoder and the tower's geometry).  The
+    Models page's Images picker calls this before it writes the config's "vision" entry, so a stray or truncated
+    file is refused with a clear reason rather than at the model's next start."""
+    cand = Path(cand)
+    if not cand.is_file():
+        raise ValueError(f"{cand}: no such file")
+    if cand.suffix.lower() != ".gguf":
+        raise ValueError(f"{cand.name}: not a .gguf file")
+    meta = gguf_metadata(cand)
+    if not meta:
+        raise ValueError(f"{cand.name}: its GGUF header cannot be read (still downloading, or damaged)")
+    if not any(str(k).startswith("clip.") for k in meta):
+        raise ValueError(f"{cand.name}: carries no vision tower (not an mmproj file)")
+    if "clip.has_vision_encoder" in meta and not int(meta.get("clip.has_vision_encoder") or 0):
+        raise ValueError(f"{cand.name}: its header names no vision encoder (clip.has_vision_encoder is 0)")
+
+
+def read_mtp_marker(pack: Path) -> dict | None:
+    """A pack's mtp-source.json (what its mtp/ was built from), or None."""
+    try:
+        rec = json.loads((Path(pack) / MTP_MARKER).read_text(encoding="utf-8-sig"))
+        return rec if isinstance(rec, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_mtp_marker(pack: Path, gguf, external: bool) -> None:
+    """Record what <pack>/mtp was built from, so a re-add rebuilds the user's chosen drafter (mtp_override)
+    instead of silently returning to the model's in-file NextN block."""
+    atomic_write_json(Path(pack) / MTP_MARKER,
+                      {"gguf": str(gguf) if gguf else None, "external": bool(external),
+                       "file": Path(gguf).name if gguf else None, "time": time.strftime("%Y-%m-%d %H:%M")})
+
+
+def mtp_override(pack: Path, src: Path) -> Path | None:
+    """The external MTP GGUF the user chose for this pack (its mtp-source.json marker), when that file is
+    still there and still validates against `src`; else None (the model's own NextN block drafts)."""
+    rec = read_mtp_marker(pack)
+    if not rec or not rec.get("external") or not rec.get("gguf"):
+        return None
+    cand = Path(str(rec["gguf"]))
+    try:
+        validate_external_mtp(src, cand)
+    except (ValueError, OSError):
+        return None
+    return cand
+
+
 def mtp_sidecar(src: Path, files: list) -> Path | None:
     """A standalone NextN-block GGUF beside a model that ships without one (`mtp-Qwen4-35B-A3B-Q8_0.gguf` beside
-    the `--no-nextn` mixed-precision releases): a `mtp-*.gguf` holding only the draft block (blk.<block_count>),
+    the `--no-nextn` mixed-precision releases): a `mtp-*.gguf` holding only the draft block (blk.<trunk>),
     the model's own architecture and geometry, nextn_predict_layers > 0.  A full model file that merely has
     MTP in its name is not a sidecar - it carries blk.0 tensors.  None when no such file sits beside `src`."""
     meta = gguf_metadata(src)
     arch = str(meta.get("general.architecture") or "")
-    blocks = int(meta.get(f"{arch}.block_count") or 0)
-    if not arch or not blocks:
+    if not arch or not int(meta.get(f"{arch}.block_count") or 0):
         return None
     scored = []
     for cand in sorted(src.parent.glob("mtp-*.gguf")) + sorted(src.parent.glob("*-mtp-*.gguf")):
         if cand in files or cand == src:
             continue
-        dm = gguf_metadata(cand)
-        if str(dm.get("general.architecture") or "") != arch or not int(dm.get(f"{arch}.nextn_predict_layers") or 0):
-            continue
-        if int(dm.get(f"{arch}.embedding_length") or 0) != int(meta.get(f"{arch}.embedding_length") or 0):
-            continue
-        if int(dm.get(f"{arch}.expert_count") or 0) != int(meta.get(f"{arch}.expert_count") or 0):
-            continue
-        if not gguf_has_tensor(cand, f"blk.{blocks}.nextn.eh_proj.weight"):
-            continue
-        if gguf_has_tensor(cand, "blk.0.ffn_gate_exps.weight"):   # a whole model, not the draft block alone
+        try:
+            validate_external_mtp(src, cand)
+        except (ValueError, OSError):
             continue
         stem = src.stem.lower()
         scored.append((len(os.path.commonprefix([stem, cand.stem.lower()])), cand))

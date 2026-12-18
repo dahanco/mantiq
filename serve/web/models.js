@@ -14,7 +14,10 @@ import {CtxSlider, Icon, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 // the page's own state (beside S: nothing else reads it but the model menu's count)
 export const MS = {data: null, err: null, details: {}, edit: null, draft: null, tab: 0, preview: null,
                    check: "", saving: false, restart: null, del: null, gone: null, loadBusy: null,
-                   addLocal: null, picking: false, addHidden: false};
+                   addLocal: null, picking: false, addHidden: false,
+                   mtpFor: null, mtpJob: null, mtpPicking: false, mtpPath: null, mtpErr: null, mtpApplying: false,
+                   visionFor: null, visionJob: null, visionPicking: false, visionPath: null, visionErr: null,
+                   visionApplying: false};
 
 export async function loadModels() {
   try {
@@ -832,13 +835,301 @@ function AddSetup() {
     </div></div>`;
 }
 
+// ------------------------------------------------------------ the external MTP picker (a card's Draft chip)
+// The server shows this PC's file dialog for the .gguf, the page confirms, then POST /api/models/mtp builds
+// the drafter in the background (the running model stops first and loads again after; watched by
+// /api/models/mtp/status, like an add).  MS.mtpFor: the card whose picker is open; MS.mtpJob: the build.
+function openMtp(m) {
+  MS.mtpFor = m.file;
+  MS.mtpPath = null;
+  MS.mtpErr = null;
+  emit();
+  if (adding(MS.mtpJob)) watchMtp();
+}
+function closeMtp() {
+  MS.mtpFor = null;
+  emit();
+}
+async function pickMtp(m) {
+  MS.mtpPicking = true;
+  MS.mtpErr = null;
+  emit();
+  try {
+    MS.mtpPath = (await api("api/models/mtp", {method: "POST", body: {file: m.file}})).path || null;
+  } catch (e) {
+    MS.mtpErr = `The file dialog did not open: ${e.message}`;
+  }
+  MS.mtpPicking = false;
+  emit();
+}
+async function applyMtp(m, revert) {
+  if (MS.mtpApplying || adding(MS.mtpJob)) return;
+  MS.mtpApplying = true;
+  MS.mtpErr = null;
+  emit();
+  try {
+    MS.mtpJob = (await api("api/models/mtp", {method: "POST",
+      body: revert ? {file: m.file, revert: true} : {file: m.file, path: MS.mtpPath}})).mtp;
+  } catch (e) {
+    if (e.status === 409) {   // (a build is already running - a double click, another window: follow it, don't fail)
+      try { MS.mtpJob = (await api("api/models/mtp/status")).mtp; } catch (ignored) { /* the next poll got it */ }
+      if (!adding(MS.mtpJob)) MS.mtpErr = e.message;
+    } else {
+      MS.mtpErr = e.message;
+    }
+  }
+  MS.mtpApplying = false;
+  emit();
+  watchMtp();
+}
+let mtpTimer = null;
+function watchMtp() {
+  if (mtpTimer || !adding(MS.mtpJob)) return;
+  mtpTimer = setTimeout(async () => {
+    mtpTimer = null;
+    try {
+      const was = MS.mtpJob, out = await api("api/models/mtp/status");
+      MS.mtpJob = out.mtp;
+      if (was && out.mtp && was.state !== out.mtp.state && out.mtp.state === "success") {
+        toast("success", "MTP drafter ready",
+          out.mtp.revert ? `${out.mtp.name} (the model's own NextN block) drafts again.`
+                         : `${out.mtp.name} is now the active MTP drafter for this model.`, 8000);
+        MS.mtpFor = null;
+        MS.mtpPath = null;
+        await loadModels();          // (the model's card's Draft chip shows the new drafter without a reload)
+        emit();
+        return;
+      }
+      if (out.mtp && out.mtp.state === "error") {
+        MS.mtpErr = out.mtp.error || "The MTP drafter was not built";
+        toast("error", "The MTP drafter was not changed", MS.mtpErr, 12000);
+      }
+    } catch (e) { /* the server is busy or restarting: asked again */ }
+    emit();
+    watchMtp();
+  }, 1000);
+}
+function resumeMtp() {
+  api("api/models/mtp/status").then((out) => {
+    if (adding(out.mtp)) {
+      MS.mtpJob = out.mtp;
+      emit();
+      watchMtp();
+    }
+  }).catch(() => { /* the server is busy or restarting */ });
+}
+// A small turning mark for a build in progress (the refresh arrow, spun by CSS): the button and the dialog both
+// use it, so a click reads as "working" the moment it happens - before the server's first status answer.
+const Spin = () => html`<span class="mdl-mtp__spin" aria-hidden="true"><${Icon} name="refresh" sm/></span>`;
+
+// The build's stage in the user's words (the server's job.stage: starting, stopping, building, applying,
+// restarting, done).  The converter's own lines are shown under it as they arrive.
+function mtpStageText(job) {
+  switch (job && job.stage) {
+    case "stopping": return "Stopping model…";
+    case "building": return "Building MTP drafter (~25s)…";
+    case "applying": return "Putting the drafter in place…";
+    case "restarting": return "Restarting model…";
+    case "done": return "Done.";
+    default: return "Starting…";
+  }
+}
+function MtpDialog() {
+  const box = useRef(null);
+  const m = (MS.data && MS.data.models || []).find((x) => x.file === MS.mtpFor);
+  if (!m) return null;
+  const mtps = m.mtp_source || {}, job = MS.mtpJob;
+  const activeJob = adding(job) && job.file === m.file ? job : null;   // (a finished job of another model is not shown)
+  const busy = MS.mtpApplying || !!activeJob;
+  const keys = (e) => {
+    if (e.key === "Tab") trapTab(e, box.current);
+    else if (e.key === "Escape") { e.stopPropagation(); closeMtp(); }
+  };
+  const active = mtps.active === "external" ? `External: ${mtps.label}`
+    : mtps.active === "infile" ? "In-file (the model file's own NextN block)" : "None built";
+  const lines = (activeJob && activeJob.log || []).slice(-10);
+  return html`<div class="dialog-scrim" onPointerDown=${(e) => { if (e.target === e.currentTarget) closeMtp(); }}>
+    <div ref=${box} class="dialog mdl-mtp" role="dialog" aria-modal="true" aria-labelledby="mdl-mtp-title" onKeyDown=${keys}>
+      <div class="dialog__head"><h2 id="mdl-mtp-title">MTP drafter</h2>
+        <button type="button" class="icon-btn dialog__close" aria-label=${busy ? "Hide" : "Close"}
+          onClick=${closeMtp}><${Icon} name="close"/></button></div>
+      <div class="dialog__body">
+        <p><b>${titleOf(m)}</b> drafts with MTP.</p>
+        <p class="mdl-dl__txt" role="status">Active now: <b>${active}</b></p>
+        ${busy ? html`<div class="mdl-mtp__status" role="status" aria-live="polite"><${Spin}/><span>${mtpStageText(activeJob)}</span></div>
+          ${activeJob ? AddBar(activeJob, "MTP drafter") : null}
+          ${lines.length ? html`<pre class="mdl-setup__log mdl-mtp__log">${lines.join("\n")}</pre>` : null}` : null}
+        ${MS.mtpPath ? html`<p class="mdl-dl__txt">Chosen: <code>${esc(MS.mtpPath)}</code></p>` : null}
+        <p class="mdl-dl__txt">An external file must be a standalone NextN (MTP) GGUF for this model: same
+          architecture, embedding length and expert count, drafting terms checked before anything is built.
+          Applying stops the model if it is running, builds the drafter (about a minute), and loads it again;
+          the choice is kept when the model is added again.</p>
+        ${MS.mtpErr ? html`<div class="mdl-warn mdl-warn--err" role="alert">${esc(MS.mtpErr)}</div>` : null}
+      </div>
+      <div class="dialog__actions">
+        <button type="button" class="btn btn--secondary" disabled=${busy || MS.mtpPicking || MS.mtpApplying} onClick=${closeMtp}>${busy ? "Hide" : "Close"}</button>
+        ${mtps.active === "external" && mtps.infile ? html`<button type="button" class="btn btn--secondary" disabled=${busy || MS.mtpPicking || MS.mtpApplying}
+          onClick=${() => applyMtp(m, true)}>${busy ? html`<${Spin}/>Building…` : "Revert to in-file"}</button>` : null}
+        <button type="button" class="btn btn--secondary" disabled=${busy || MS.mtpPicking || MS.mtpApplying}
+          onClick=${() => pickMtp(m)}>${MS.mtpPicking ? "Choosing…" : "Choose external MTP file…"}</button>
+        ${MS.mtpPath ? html`<button type="button" class="btn btn--primary" disabled=${busy || MS.mtpPicking || MS.mtpApplying}
+          onClick=${() => applyMtp(m, false)}>${busy ? html`<${Spin}/>Building…` : "Apply"}</button>` : null}
+      </div>
+    </div></div>`;
+}
+
+// ------------------------------------------------------------ the image-encoder picker (a card's Images chip)
+// GLM and Qwen native packs read pictures through mntq-vision and an mmproj file: the server shows this PC's file
+// dialog for the .gguf, the page confirms, then POST /api/models/vision points the model at it (the running model
+// stops first and loads again after; watched by /api/models/vision/status, like an add).  MS.visionFor: the card
+// whose picker is open; MS.visionJob: the change.
+function openVision(m) {
+  MS.visionFor = m.file;
+  MS.visionPath = null;
+  MS.visionErr = null;
+  emit();
+  if (adding(MS.visionJob)) watchVision();
+}
+function closeVision() {
+  MS.visionFor = null;
+  emit();
+}
+async function pickVision(m) {
+  MS.visionPicking = true;
+  MS.visionErr = null;
+  emit();
+  try {
+    MS.visionPath = (await api("api/models/vision", {method: "POST", body: {file: m.file}})).path || null;
+  } catch (e) {
+    MS.visionErr = `The file dialog did not open: ${e.message}`;
+  }
+  MS.visionPicking = false;
+  emit();
+}
+async function applyVision(m, off) {
+  if (MS.visionApplying || adding(MS.visionJob)) return;
+  MS.visionApplying = true;
+  MS.visionErr = null;
+  emit();
+  try {
+    MS.visionJob = (await api("api/models/vision", {method: "POST",
+      body: off ? {file: m.file, off: true} : {file: m.file, path: MS.visionPath}})).vision;
+  } catch (e) {
+    if (e.status === 409) {   // (a change is already running - a double click, another window: follow it, don't fail)
+      try { MS.visionJob = (await api("api/models/vision/status")).vision; } catch (ignored) { /* the next poll got it */ }
+      if (!adding(MS.visionJob)) MS.visionErr = e.message;
+    } else {
+      MS.visionErr = e.message;
+    }
+  }
+  MS.visionApplying = false;
+  emit();
+  watchVision();
+}
+let visionTimer = null;
+function watchVision() {
+  if (visionTimer || !adding(MS.visionJob)) return;
+  visionTimer = setTimeout(async () => {
+    visionTimer = null;
+    try {
+      const was = MS.visionJob, out = await api("api/models/vision/status");
+      MS.visionJob = out.vision;
+      if (was && out.vision && was.state !== out.vision.state && out.vision.state === "success") {
+        toast("success", "Image encoder ready",
+          out.vision.off ? "Pictures are off: the model reads text only."
+                         : `${out.vision.name} is now the image encoder for this model.`, 8000);
+        MS.visionFor = null;
+        MS.visionPath = null;
+        await loadModels();          // (the model's card's Images chip shows the change without a reload)
+        emit();
+        return;
+      }
+      if (out.vision && out.vision.state === "error") {
+        MS.visionErr = out.vision.error || "The image encoder was not changed";
+        toast("error", "The image encoder was not changed", MS.visionErr, 12000);
+      }
+    } catch (e) { /* the server is busy or restarting: asked again */ }
+    emit();
+    watchVision();
+  }, 1000);
+}
+function resumeVision() {
+  api("api/models/vision/status").then((out) => {
+    if (adding(out.vision)) {
+      MS.visionJob = out.vision;
+      emit();
+      watchVision();
+    }
+  }).catch(() => { /* the server is busy or restarting */ });
+}
+
+// The change's stage in the user's words (the server's job.stage: starting, stopping, applying, restarting, done).
+function visionStageText(job) {
+  switch (job && job.stage) {
+    case "building": return "Building the image encoder (several minutes, once)…";
+    case "stopping": return "Stopping model…";
+    case "applying": return job.off ? "Taking the image encoder off…" : "Pointing the model at the encoder…";
+    case "restarting": return "Restarting model…";
+    case "done": return "Done.";
+    default: return "Starting…";
+  }
+}
+function VisionDialog() {
+  const box = useRef(null);
+  const m = (MS.data && MS.data.models || []).find((x) => x.file === MS.visionFor);
+  if (!m) return null;
+  const vs = m.vision_source || {}, job = MS.visionJob;
+  const activeJob = adding(job) && job.file === m.file ? job : null;   // (a finished job of another model is not shown)
+  const busy = MS.visionApplying || !!activeJob;
+  const keys = (e) => {
+    if (e.key === "Tab") trapTab(e, box.current);
+    else if (e.key === "Escape") { e.stopPropagation(); closeVision(); }
+  };
+  const active = vs.active === "encoder" ? `mmproj: ${vs.label}` : "None (text only)";
+  const lines = (activeJob && activeJob.log || []).slice(-10);
+  return html`<div class="dialog-scrim" onPointerDown=${(e) => { if (e.target === e.currentTarget) closeVision(); }}>
+    <div ref=${box} class="dialog mdl-vision" role="dialog" aria-modal="true" aria-labelledby="mdl-vision-title" onKeyDown=${keys}>
+      <div class="dialog__head"><h2 id="mdl-vision-title">Images</h2>
+        <button type="button" class="icon-btn dialog__close" aria-label=${busy ? "Hide" : "Close"}
+          onClick=${closeVision}><${Icon} name="close"/></button></div>
+      <div class="dialog__body">
+        <p><b>${titleOf(m)}</b> reads pictures through its image encoder.</p>
+        <p class="mdl-dl__txt" role="status">Active now: <b>${active}</b></p>
+        ${busy ? html`<div class="mdl-mtp__status" role="status" aria-live="polite"><${Spin}/><span>${visionStageText(activeJob)}</span></div>
+          ${activeJob ? AddBar(activeJob, "image encoder") : null}
+          ${lines.length ? html`<pre class="mdl-setup__log mdl-mtp__log">${lines.join("\n")}</pre>` : null}` : null}
+        ${MS.visionPath ? html`<p class="mdl-dl__txt">Chosen: <code>${esc(MS.visionPath)}</code></p>` : null}
+        ${!vs.encoder ? html`<div class="mdl-warn">This copy has no image encoder built yet. Choosing the model's
+          mmproj file and applying will build it first (<code>build-vision</code>: llama.cpp's mtmd, several minutes,
+          once; the model keeps answering while it builds).</div>` : null}
+        <p class="mdl-dl__txt">The file must be the model's mmproj - llama.cpp's vision projector (its header carries the
+          clip.* keys). Applying stops the model if it is running, points it at the encoder, and loads it again.</p>
+        ${MS.visionErr ? html`<div class="mdl-warn mdl-warn--err" role="alert">${esc(MS.visionErr)}</div>` : null}
+      </div>
+      <div class="dialog__actions">
+        <button type="button" class="btn btn--secondary" disabled=${busy || MS.visionPicking || MS.visionApplying} onClick=${closeVision}>${busy ? "Hide" : "Close"}</button>
+        ${vs.active === "encoder" ? html`<button type="button" class="btn btn--secondary" disabled=${busy || MS.visionPicking || MS.visionApplying}
+          onClick=${() => applyVision(m, true)}>${busy ? html`<${Spin}/>Working…` : "Take the encoder off"}</button>` : null}
+        <button type="button" class="btn btn--secondary" disabled=${busy || MS.visionPicking || MS.visionApplying}
+          onClick=${() => pickVision(m)}>${MS.visionPicking ? "Choosing…" : "Choose mmproj file…"}</button>
+        ${MS.visionPath ? html`<button type="button" class="btn btn--primary" disabled=${busy || MS.visionPicking || MS.visionApplying}
+          onClick=${() => applyVision(m, false)}>${busy ? html`<${Spin}/>Working…` : "Apply"}</button>` : null}
+      </div>
+    </div></div>`;
+}
+
 // ------------------------------------------------------------------ a model's card
 function Card({m}) {
   const s = m.settings, open = !!MS.details[m.file], editing = MS.edit === m.file, r = MS.restart;
   const stopping = m.running && r && r.why === "switch", restarting = m.running && r && r.why === "settings";
   const loading = r && r.why === "switch" && r.file === m.file;
-  const chips = [["Context", ctxfmt(s.context)], ["Draft", DRAFTS[s.draft] || s.draft], ["GPUs", s.gpus.join(", ") || "–"],
-                 ["Images", s.images ? "on" : "off"], ...(s.parallel > 1 ? [["At once", String(s.parallel)]] : [])];
+  const mtps = m.mtp_source || {};
+  const vs = m.vision_source || {};
+  const draftValue = s.draft === "mtp" ? (mtps.active === "external" ? `MTP · ${mtps.label}`
+    : mtps.active === "infile" ? "MTP · In-file" : "MTP") : DRAFTS[s.draft] || s.draft;
+  const imagesValue = s.images ? (vs.active === "encoder" ? `on · ${vs.label}` : "on") : "off";
+  const chips = [["Context", ctxfmt(s.context)], ["Draft", draftValue], ["GPUs", s.gpus.join(", ") || "–"],
+                 ["Images", imagesValue], ...(s.parallel > 1 ? [["At once", String(s.parallel)]] : [])];
   const about = [m.backend === "hip" ? "HIP" : "CUDA", size(m.size), setUpOn(m.written)].filter(Boolean).join(" · ");
   const facts = [["Config", m.path, true], ["Start script", m.script ? `./${m.script}` : "–", !!m.script], ["Model folder", m.folder || "–", true],
                  ["Port", m.port ? String(m.port) : "7711"], ["API model name", m.model, true]];
@@ -854,7 +1145,13 @@ function Card({m}) {
         : !m.ok ? html`<span class="pill pill--warn" title=${m.missing || ""}>${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span>`
         : html`<button type="button" class="btn btn--secondary btn--sm" disabled=${!!r} onClick=${() => switchTo(m)}><${Icon} name="swap" sm/>Switch to this</button>`}
     </div>
-    <div class="mdl-chips">${chips.map(([k, v]) => html`<span class="mdl-chip"><span>${k}</span><b>${v}</b></span>`)}</div>
+    <div class="mdl-chips">${chips.map(([k, v]) => k === "Draft" && mtps.can_change
+      ? html`<button type="button" class="mdl-chip mdl-chip--btn" title="Choose an external MTP drafter"
+          aria-haspopup="dialog" onClick=${() => openMtp(m)}><span>${k}</span><b>${v}</b></button>`
+      : k === "Images" && vs.can_change
+      ? html`<button type="button" class="mdl-chip mdl-chip--btn" title="Choose an image encoder (mmproj)"
+          aria-haspopup="dialog" onClick=${() => openVision(m)}><span>${k}</span><b>${v}</b></button>`
+      : html`<span class="mdl-chip"><span>${k}</span><b>${v}</b></span>`)}</div>
     ${m.missing && !m.running ? html`<div class="mdl-warn">It can't start: ${m.missing}. Run the setup again to repair it (<code>./mntq.sh --setup</code>).</div>` : null}
     <div class="mdl-card__foot">
       <span class="mdl-card__file"><code>${m.file}</code><span>·</span><span>${m.running ? "running now" : m.used ? `last used ${relTime(m.used * 1000)}` : ""}</span></span>
@@ -877,7 +1174,7 @@ function Card({m}) {
 
 // ------------------------------------------------------------------ the page
 export function ModelsPage() {
-  useEffect(() => { loadModels(); resumeAdd(); }, []);
+  useEffect(() => { loadModels(); resumeAdd(); resumeMtp(); resumeVision(); }, []);
   const phone = isPhone(), D = MS.data, r = MS.restart;
   return html`<main class="mon mdl">
     ${phone ? html`<header class="chat-head chat-head--float">
@@ -911,6 +1208,8 @@ export function ModelsPage() {
         : "This server was not started by mntq.sh or START-MNTQ.bat, so it cannot start again by itself: a switch or new settings apply from Mantiq's next start."}</span></p>` : null}
     </div></div>
     ${MS.del ? html`<${DeleteDialog} key=${MS.del.m.file}/>` : null}
+    ${MS.mtpFor ? html`<${MtpDialog} key=${MS.mtpFor}/>` : null}
+    ${MS.visionFor ? html`<${VisionDialog} key=${MS.visionFor}/>` : null}
     <${AddSetup}/>
   </main>`;
 }

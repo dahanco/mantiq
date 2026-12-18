@@ -22,6 +22,16 @@
                   font-size: var(--st-fs-xs); line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
 .mdl-setup__note { font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
 
+/* the MTP picker (a card's Draft chip) and the image-encoder picker (a card's Images chip): while a drafter is
+   built or an encoder is set, a spinner, the stage in words and the tool's own lines, live */
+.mdl-mtp .dialog__body, .mdl-vision .dialog__body { display: flex; flex-direction: column; gap: 10px; }
+.mdl-mtp .dialog__body > p, .mdl-vision .dialog__body > p { margin: 0; }
+.mdl-mtp__status { display: flex; align-items: center; gap: 9px; font-size: var(--st-fs-sm); color: var(--st-ink-soft); }
+.mdl-mtp__spin { display: inline-flex; flex: none; color: var(--st-accent); animation: mdlspin 1s linear infinite; }
+.btn .mdl-mtp__spin { color: inherit; margin-right: 7px; }
+.mdl-mtp__log { max-height: 150px; }
+@keyframes mdlspin { to { transform: rotate(360deg); } }
+
 /* a model's card */
 .mdl-card { gap: 14px; padding: 18px 20px; }
 .mdl-card.is-running { border-color: color-mix(in srgb, var(--st-accent) 45%, var(--st-line)); }
@@ -39,6 +49,9 @@
 .mdl-chip { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: var(--st-r-sm); background: var(--st-surface-2);
             font-size: var(--st-fs-sm); color: var(--st-ink-muted); white-space: nowrap; }
 .mdl-chip b { font-weight: 600; color: var(--st-ink); }
+button.mdl-chip { font: inherit; cursor: pointer; border: 0; }
+button.mdl-chip:hover { background: var(--st-surface-3, var(--st-surface-2)); }
+button.mdl-chip:focus-visible { outline: 2px solid var(--st-accent, currentColor); outline-offset: 1px; }
 .mdl-card__foot { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; padding-top: 12px;
                   border-top: 1px solid var(--st-line); font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
 .mdl-card__file { display: flex; align-items: center; gap: 8px; min-width: 0; }

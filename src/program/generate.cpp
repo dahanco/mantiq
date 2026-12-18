@@ -10119,6 +10119,23 @@ int main(int argc, char** argv) {
             uint64_t check_clock = 0;
             std::vector<uint64_t> req_keep;   // keep=<hash>,... of the current request (see the other serve loop)
             int64_t req_minreuse = 0;         // minreuse=N (see the other serve loop)
+            // IMAGE REQUESTS (GENI): `row_ptr` is a row per prompt position (null: the token's own embedding) and
+            // `img_rows` its backing store, for the chunked prompt path to embed a picture's <|image_pad|> cells in
+            // place.  `req_imgs`/`live_imgs` are the pictures among the current request's and the resident state's
+            // tokens: token ids alone do NOT tell two prompts apart, because a picture is a RUN of identical
+            // <|image_pad|> tokens whichever picture it holds (see ImgKey), so a checkpoint is only reused when its
+            // pictures match too.  `mrope_identity` tracks whether the device tables still hold the identity.
+            constexpr int64_t kImagePad = 248056;   // qwen4exp.ple.image_token_id (the PLE hash reads it for image cells)
+            bool geni_req = false;                  // the current request carried a picture
+            bool mrope_identity = true;             // the device tables hold the identity (no picture is resident)
+            std::vector<float> img_rows;            // the current request's embeddings, in prompt order
+            std::vector<const float*> row_ptr;      // ... and a row per prompt position (null: the token's embedding)
+            std::vector<ImgKey> live_imgs, req_imgs;
+            const auto imgs_below = [](const std::vector<ImgKey>& all, int64_t L) {
+                std::vector<ImgKey> v;
+                for (const ImgKey& k : all) if (k.start < L) v.push_back(k);
+                return v;
+            };
             // FULL CONVERSATION SNAPSHOTS.  The chain above only follows one branch of history: another
             // conversation overwrites the positional K/V, so its checkpoints cannot come back.  A snapshot keeps a
             // conversation's running state and the K/V cells it actually used, so it starts at ~64 MiB (the GDN
@@ -10203,6 +10220,7 @@ int main(int argc, char** argv) {
                 q4pf.reset();
                 q4pf_borrowed = false;
                 hist.clear();
+                live_imgs.clear();
                 // The checkpoint chain survives: a checkpoint is only ever restored when its token
                 // prefix matches the request exactly (the search below verifies every id), and the
                 // K/V cells below its cut then hold exactly those tokens' KV whoever wrote them - so
@@ -10227,8 +10245,12 @@ int main(int argc, char** argv) {
                 if (o.prompt_cache <= 0 || !native_serve || !stages.empty() || at_pos < 1)
                     return;
                 const uint64_t hh = strata::program::conv_cache::token_hash(ids_all);
+                const std::vector<ImgKey> cimgs = imgs_below(req_imgs, at_pos);
                 for (auto& c : checks)
-                    if ((int64_t) c.ids.size() == at_pos && c.hash == hh) { c.used = ++check_clock; return; }
+                    if ((int64_t) c.ids.size() == at_pos && c.hash == hh && c.imgs == cimgs) {
+                        c.used = ++check_clock;
+                        return;
+                    }
                 ConvCheckpoint c;
                 if (cudaDeviceSynchronize() != cudaSuccess || !checkpoint_save(c, ss, g)) {
                     std::fprintf(stderr, "mntq repl: checkpoint at %lld NOT saved\n", (long long) at_pos);
@@ -10236,6 +10258,7 @@ int main(int argc, char** argv) {
                 }
                 c.ids.assign(ids_all.begin(), ids_all.end());
                 c.hash = strata::program::conv_cache::token_hash(c.ids);
+                c.imgs = cimgs;
                 c.used = ++check_clock;
                 const auto at = std::upper_bound(checks.begin(), checks.end(), at_pos,
                     [](int64_t v, const ConvCheckpoint& q) { return v < (int64_t) q.ids.size(); });
@@ -10305,7 +10328,8 @@ int main(int argc, char** argv) {
             auto save_snap = [&](const char* why) {
                 if (!snap_on || p < 1 || (size_t) p != hist.size()) return;
                 for (auto& s : snaps)
-                    if ((int64_t) s.ids.size() == p && std::equal(s.ids.begin(), s.ids.end(), hist.begin())) {
+                    if ((int64_t) s.ids.size() == p && std::equal(s.ids.begin(), s.ids.end(), hist.begin()) &&
+                        s.base.imgs == imgs_below(req_imgs, p)) {
                         s.used = ++snap_clock;
                         return;
                     }
@@ -10359,6 +10383,7 @@ int main(int argc, char** argv) {
                 }
                 s.ids.resize(hist.size());
                 for (size_t i = 0; i < hist.size(); ++i) s.ids[i] = (int32_t) hist[i];
+                s.base.imgs = imgs_below(req_imgs, L);
                 if (std::getenv("MNTQ_SNAP_DEBUG") != nullptr) std::fprintf(stderr, "mntq snapdbg: base saved\n");
                 s.kv.resize((size_t) kv_bytes);
                 if (std::getenv("MNTQ_SNAP_DEBUG") != nullptr) std::fprintf(stderr, "mntq snapdbg: kv resized\n");
@@ -10626,8 +10651,12 @@ int main(int argc, char** argv) {
                 int64_t window_from = 0;   // tokens the chunk path already read (tail mode)
                 if (q4pf != nullptr && !read_fresh) { q4pf.reset(); q4pf_borrowed = false; }
                 const bool q4_fits = q4pf == nullptr || (int64_t) t.size() - 1 >= q4pf->chunk();
+                // An image request always takes the chunked read, even below the 256-token floor the text path
+                // uses: only this path embeds a picture's <|image_pad|> cells from `embd_rows` (the verify windows
+                // below embed one token per row and would answer about a blank picture), and a picture prompt can
+                // be shorter than 256 tokens (a small image) - the module reads it as one remainder chunk.
                 if (!qm_prompt && q4_prefill_on && chunk_ok && q4_fits && o.prefill_chunk > 0 &&
-                    (int64_t) t.size() - 1 >= 256) {
+                    ((int64_t) t.size() - 1 >= 256 || geni_req)) {
                     int64_t chunk = std::max<int64_t>(
                         256, std::min<int64_t>(o.prefill_auto ? 1024 : o.prefill_chunk, (int64_t) t.size() - 1));
                     int64_t qk = 0;
@@ -10720,6 +10749,9 @@ int main(int argc, char** argv) {
                     const bool q4_run = q4pf && (qk > 0 || !q4pf_borrowed);
                     if (q4_run) {
                         const int64_t base0 = p;
+                        // an image request's <|image_pad|> cells embed the picture (host rows by absolute position);
+                        // every other position, and every text request, embeds its token (null rows)
+                        q4pf->embd_rows = geni_req && !row_ptr.empty() ? row_ptr.data() : nullptr;
                         q4pf->on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& ee) -> bool {
                             strata::core::progress_beat();
                             // Prime the MTP drafter from the chunk, as the windows below and the command line's
@@ -10792,6 +10824,14 @@ int main(int argc, char** argv) {
                         // window_from.  !tail_ok: too little left for the module, windows read it all.
                     }
                     refill_q4();
+                }
+                if (geni_req) {
+                    // an image prompt is only correct through the chunk path's embedding rows: the verify windows
+                    // below embed a token per row and a picture's <|image_pad|> cells have no token embedding that
+                    // means anything, so a read that fell back to them must fail rather than answer about a blank
+                    // picture.  (An image prompt is never short: its pads alone are hundreds of tokens.)
+                    e = "the image prompt could not be read through the chunk path (MNTQ_SERVE_PREFILL=0?)";
+                    return false;
                 }
                 // The prompt read's window: `--prompt-window` when set, the decode window (`o.spec`) otherwise.
                 // The verifier was `init`ed with `max(o.spec, o.prompt_window)`, so a `--prompt-window`-sized
@@ -11302,16 +11342,19 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                     continue;
                 }
-                if (line.rfind("GEN ", 0) != 0) {
-                    turn_failed("expected `GEN <max_new> <id,id,...>`, RESET or QUIT");
+                const bool geni = line.rfind("GENI ", 0) == 0;
+                if (!geni && line.rfind("GEN ", 0) != 0) {
+                    turn_failed("expected `GEN <max_new> [keys] <id,id,...>`, "
+                                "`GENI <max_new> [keys] <embeddings> <id,id,...>`, RESET or QUIT");
                     continue;
                 }
                 BusyScope busy;
                 // `GEN <max_new> [key=value ...] <id,id,...>`, the line serve/server.py writes.  The sampling keys
                 // land between max_new and the ids; a key this engine does not implement (penalties, the thinking
                 // budget, the tuning keys) is skipped, and a `--repl` client that sends none keeps the CLI's own.
+                // `GENI` is the same line with the prompt's pictures' embeddings file between the keys and the ids.
                 char* endp = nullptr;
-                const long long cap = std::strtoll(line.c_str() + 4, &endp, 10);
+                const long long cap = std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);
                 float req_temperature = 0.0f, req_top_p = 1.0f, req_min_p = 0.0f;
                 int req_top_k = 20;
                 unsigned long long req_seed = 0;
@@ -11355,11 +11398,123 @@ int main(int argc, char** argv) {
                     // a key this engine does not implement (penalties, the tuning keys) is
                     // skipped, exactly as the artifact's serve does
                 }
+                std::string emb_path;
+                if (geni && endp != nullptr) {
+                    // the first token without an `=`: the embeddings file.  The ids follow it.
+                    while (*endp == ' ') ++endp;
+                    char* gap = std::strchr(endp, ' ');
+                    if (gap != nullptr) { emb_path.assign(endp, (size_t) (gap - endp)); endp = gap; }
+                }
                 std::vector<int64_t> ids;
                 std::string perr;
-                if (cap < 1 || endp == nullptr || !parse_i64_list(endp, ids, perr)) {
+                if (cap < 1 || endp == nullptr || (geni && emb_path.empty()) || !parse_i64_list(endp, ids, perr)) {
                     turn_failed("bad token list: " + (perr.empty() ? std::string("max_new") : perr));
                     continue;
+                }
+                // ---- the request's pictures: read `GENI`'s embeddings file (mntq-vision records), build the per-cell
+                // M-rope table and the row per position the chunked prompt path embeds in place of the token (see the
+                // other serve loop).  A text request - or one after an image - restores the identity table.
+                req_imgs.clear();
+                geni_req = geni;
+                row_ptr.clear();
+                if (geni && !o.vision) {
+                    turn_failed("this engine was started without --vision");
+                    continue;
+                }
+                if (geni || !mrope_identity) {
+                    std::string ve;
+                    row_ptr.assign(ids.size(), nullptr);
+                    const int64_t cells = (int64_t) mrope_host.size() / 3;
+                    auto put = [&](int64_t c, int64_t t, int64_t h, int64_t w) {
+                        mrope_host[(size_t) c * 3] = (int32_t) t;
+                        mrope_host[(size_t) c * 3 + 1] = (int32_t) h;
+                        mrope_host[(size_t) c * 3 + 2] = (int32_t) w;
+                    };
+                    if (!geni) {
+                        for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
+                    } else {
+                        struct Img { int64_t n, nx, ny; size_t off; };
+                        std::vector<Img> imgs;
+                        img_rows.clear();
+                        std::FILE* f = std::fopen(emb_path.c_str(), "rb");
+                        if (!f) ve = "cannot open " + emb_path;
+                        while (f && ve.empty()) {
+                            int32_t hdr[5];
+                            const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
+                            if (got == 0) break;
+                            if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
+                                (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != (int32_t) g.n_embd) {
+                                ve = "bad embeddings file (expected mntq-vision records of width " +
+                                     std::to_string((long long) g.n_embd) + ")";
+                                break;
+                            }
+                            const size_t off = img_rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
+                            img_rows.resize(off + cnt);
+                            if (std::fread(img_rows.data() + off, sizeof(float), cnt, f) != cnt) {
+                                ve = "short embeddings file";
+                                break;
+                            }
+                            imgs.push_back({hdr[1], hdr[2], hdr[3], off});
+                        }
+                        if (f) std::fclose(f);
+                        const int64_t n = (int64_t) ids.size();
+                        int64_t pc = 0, i = 0;
+                        size_t k = 0;
+                        while (ve.empty() && i < n) {
+                            if (ids[(size_t) i] != kImagePad) { put(i, pc, pc, pc); ++pc; ++i; continue; }
+                            if (k >= imgs.size()) { ve = "the prompt has more images than the embeddings file"; break; }
+                            const Img& im = imgs[k++];
+                            {   // what the conversation cache compares: a picture is its grid and its embeddings
+                                const int64_t grid[3] = {im.n, im.nx, im.ny};
+                                uint64_t h = fnv1a(grid, sizeof grid);
+                                h = fnv1a(img_rows.data() + im.off, (size_t) im.n * (size_t) g.n_embd * sizeof(float), h);
+                                req_imgs.push_back({i, h});
+                            }
+                            for (int64_t j = 0; j < im.n && ve.empty(); ++j)
+                                if (i + j >= n || ids[(size_t) (i + j)] != kImagePad)
+                                    ve = "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
+                                         " rows but fewer <|image_pad|> tokens";
+                            for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
+                                const int64_t y = j / im.nx, x = j % im.nx;
+                                put(i + j, pc, pc + y, pc + x);
+                                row_ptr[(size_t) (i + j)] = img_rows.data() + im.off + (size_t) j * (size_t) g.n_embd;
+                            }
+                            i += im.n;
+                            pc += std::max(im.nx, im.ny);
+                        }
+                        if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more images than the prompt";
+                        if (ve.empty() && n > 0 && ids[(size_t) (n - 1)] == kImagePad)
+                            ve = "the prompt cannot end in an image";
+                        for (int64_t c = n; ve.empty() && c < cells; ++c)
+                            put(c, pc + (c - n), pc + (c - n), pc + (c - n));
+                    }
+                    auto upload_mrope = [&]() -> bool {
+                        if (d_mrope == nullptr) return false;
+                        bool ok = cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
+                                             cudaMemcpyHostToDevice) == cudaSuccess;
+                        for (auto& st : stages) {
+                            const strata::core::OnDevice on(st->dev);
+                            cudaDeviceSynchronize();
+                            ok = ok && cudaMemcpy(st->mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
+                                                  cudaMemcpyHostToDevice) == cudaSuccess;
+                        }
+                        return ok;
+                    };
+                    if (ve.empty()) {
+                        cudaDeviceSynchronize();
+                        if (!upload_mrope()) ve = "the image position upload failed";
+                    }
+                    if (!ve.empty()) {
+                        // leave the table as the identity so the next request is untouched
+                        for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
+                        upload_mrope();
+                        mrope_identity = true;
+                        geni_req = false;
+                        req_imgs.clear();
+                        turn_failed(ve);
+                        continue;
+                    }
+                    mrope_identity = !geni;
                 }
                 const bool req_greedy = have_keys && req_temperature <= 0.0f;
                 if (have_keys) {   // this request's own sampler; the verifier applies it OUTSIDE the captured graph
@@ -11389,7 +11544,10 @@ int main(int argc, char** argv) {
                     // then costs only the tokens after that turn, not the whole conversation.
                     size_t L = 0;
                     while (L < hist.size() && L < ids.size() && hist[L] == ids[L]) ++L;
-                    const bool cont = (L == hist.size() && L < ids.size() && ids[L] == (int64_t) x);
+                    // the live state also continues only if the PICTURES below the split are the same ones: two
+                    // prompts with the same <|image_pad|> run are the same tokens but not the same pictures
+                    const bool cont = (L == hist.size() && L < ids.size() && ids[L] == (int64_t) x &&
+                                       imgs_below(req_imgs, (int64_t) hist.size()) == live_imgs);
                     int64_t best = -1;
                     size_t best_i = 0;
                     bool from_live = false;
@@ -11397,8 +11555,8 @@ int main(int argc, char** argv) {
                     for (size_t i = 0; i < checks.size(); ++i) {
                         const int64_t cl = (int64_t) checks[i].ids.size();
                         if (cl <= best || cl >= (int64_t) ids.size()) continue;
-                        bool match = true;
-                        for (int64_t j = 0; j < cl; ++j)
+                        bool match = checks[i].imgs == imgs_below(req_imgs, cl);
+                        for (int64_t j = 0; match && j < cl; ++j)
                             if (checks[i].ids[(size_t) j] != ids[(size_t) j]) { match = false; break; }
                         if (match) { best = cl; best_i = i; from_live = false; }
                     }
@@ -11407,8 +11565,8 @@ int main(int argc, char** argv) {
                     for (size_t i = 0; i < snaps.size(); ++i) {
                         const int64_t s_len = (int64_t) snaps[i].ids.size();
                         if (s_len <= best || s_len >= (int64_t) ids.size()) continue;
-                        bool match = true;
-                        for (int64_t j = 0; j < s_len; ++j)
+                        bool match = snaps[i].base.imgs == imgs_below(req_imgs, s_len);
+                        for (int64_t j = 0; match && j < s_len; ++j)
                             if (snaps[i].ids[(size_t) j] != ids[(size_t) j]) { match = false; break; }
                         if (match) { best = s_len; best_snap_i = i; from_snap = true; }
                     }
@@ -11551,7 +11709,7 @@ int main(int argc, char** argv) {
                     return v == nullptr || std::atoi(v) != 0;   // on unless MNTQ_SERVE_PREFILL=0 (see read_turn)
                 }();
                 if (!qm_prompt && q4_whole_prompt && chunk_ok && o.prefill_chunk > 0 &&
-                    (int64_t) turn.size() - 1 >= 256)
+                    ((int64_t) turn.size() - 1 >= 256 || geni_req))
                     cut_at.clear();
                 if (cut_at.empty()) {
                     if (!turn.empty() && !read_turn(turn, e)) read_ok = false;
@@ -11765,7 +11923,12 @@ int main(int argc, char** argv) {
                         return 0;
                     }
                 }
-                if (native_serve) save_snap("turn");
+                if (native_serve) {
+                    save_snap("turn");
+                    // the pictures the resident state's tokens now hold: the next request may continue from
+                    // here only if its own pictures below the split are the same (see the reuse search)
+                    live_imgs = imgs_below(req_imgs, (int64_t) hist.size());
+                }
                 const double turn_ms = std::chrono::duration<double, std::milli>(Clock::now() - turn_t0).count();
                 std::fprintf(stderr,
                              "mntq repl: turn answered %lld tokens in %.1f ms (%.1f tok/s), prompt %.1f ms, "

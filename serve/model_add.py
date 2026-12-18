@@ -32,7 +32,7 @@ try:
     except Exception:  # noqa: BLE001 - not every window manager knows it
         pass
     sys.stdout.write(filedialog.askopenfilename(
-        title="Choose a model file (GGUF)",
+        title=sys.argv[1] if len(sys.argv) > 1 else "Choose a model file (GGUF)",
         filetypes=[("GGUF model", "*.gguf"), ("All files", "*.*")]) or "")
     root.update()
     root.destroy()
@@ -42,14 +42,14 @@ except BaseException as e:  # noqa: BLE001 - no tkinter, or no desktop: the page
 '''
 
 
-def pick_gguf(timeout: float = 900.0) -> str | None:
+def pick_gguf(timeout: float = 900.0, title: str = "Choose a model file (GGUF)") -> str | None:
     """The server's own file dialog to choose one .gguf file; the full path is returned, or None when it is cancelled.
     Tk is created, used and closed in one thread (the one that makes it is the one that closes it); on macOS that
     thread has to be the process's main one, so there the dialog runs in a child process of its own; a machine with no
     desktop to show it on raises ValueError, which the page reports."""
     if sys.platform == "darwin":
         try:
-            r = subprocess.run([sys.executable, "-c", _TK_PICK], capture_output=True, text=True, timeout=timeout)
+            r = subprocess.run([sys.executable, "-c", _TK_PICK, title], capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             raise ValueError("the file dialog was left open too long")
         if r.returncode != 0:
@@ -68,7 +68,7 @@ def pick_gguf(timeout: float = 900.0) -> str | None:
             except Exception:  # noqa: BLE001 - not every window manager knows it
                 pass
             out["path"] = filedialog.askopenfilename(
-                title="Choose a model file (GGUF)",
+                title=title,
                 filetypes=[("GGUF model", "*.gguf"), ("All files", "*.*")]) or None
             root.update()
             root.destroy()
