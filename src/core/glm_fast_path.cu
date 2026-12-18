@@ -1383,7 +1383,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                                  dev_, (double) room / 1073741824.0, (double) reserve / 1073741824.0,
                                  (double) floor_b / 1073741824.0);
             } else {
-                const size_t reserve = (size_t) (given ? std::max(0LL, std::atoll(r)) : 700) << 20;
+                const size_t reserve = (size_t) (given ? std::max(0LL, std::atoll(r)) : 500) << 20;
                 size_t f = 0, t = 0;
                 cudaMemGetInfo(&f, &t);
                 tiny_pool = f < reserve + floor_b;
@@ -1417,7 +1417,7 @@ bool Glm5Model::fast_setup(std::string& err) {
         size_t avail = pool_b_.avail;
         if (pool_b_.adapted)
             std::fprintf(stderr, "glm fast: CUDA%d the default %d MiB VRAM reserve leaves the expert pool too few slots "
-                                 "on this card: a %zu MiB reserve instead\n", dev_, 700, reserve >> 20);
+                                 "on this card: a %zu MiB reserve instead\n", dev_, 500, reserve >> 20);
         if (pool_b_.fixed > 0)
             std::fprintf(stderr, "glm fast: CUDA%d --expert-cache %lld: at most %.2f GB for the expert pool\n", dev_,
                          (long long) pool_b_.fixed, (double) pool_b_.fixed * (double) stride_max / 1073741824.0);
@@ -6736,7 +6736,7 @@ Glm5Model::PoolBudget Glm5Model::pool_budget(size_t free_b, size_t total_b, int 
     const char* later = part > 0 ? getenv("STRATA_GLM_RESERVE_LATER_MB") : nullptr;
     const char* r = later != nullptr && later[0] ? later : getenv("STRATA_GLM_RESERVE_MB");
     b.reserve_given = r != nullptr && r[0];
-    b.reserve = (size_t) (b.reserve_given ? std::max(0LL, std::atoll(r)) : unified ? 1024 : 700) << 20;
+    b.reserve = (size_t) (b.reserve_given ? std::max(0LL, std::atoll(r)) : unified ? 1024 : 500) << 20;
     if (const char* ec = getenv("STRATA_GLM_EXPERT_CACHE"); ec != nullptr && part == 0)
         b.fixed = std::max(0LL, std::atoll(ec));   // ("auto": 0)
     if (!unified)

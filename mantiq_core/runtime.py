@@ -190,7 +190,7 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
     step(8, "the configuration and the start script")
     port = a.port or 7711
     metal = is_ggml_engine(pc.get("backend"))   # a ggml engine: ggml reads the GGUF files itself
-    # --expert-cache auto: the expert pool takes the VRAM left free less the reserve (--vram-reserve-mib, 700 MiB) and
+    # --expert-cache auto: the expert pool takes the VRAM left free less the reserve (--vram-reserve-mib, 500 MiB) and
     # is checked again once written; a number set by hand caps it at that many experts (a setup again keeps it)
     # --expert-cache-per-layer is NOT passed here: it makes `slots_ / n_layers` leave a remainder, so the pool is
     # never 100% full and the startup residency snapshot (`d.host_res`) desyncs from the live cache - the CPU pool
@@ -505,12 +505,11 @@ def first_start_hardware_calibration(cfg_path: Path, cfg: dict, a=None) -> bool:
         set_arg(args, flag, value)
         applied[key] = str(value)
 
-    # Conservative hardware-fit defaults.  Keep 700 MiB free beside the expert pool (the engine's own default);
-    # a card under 6 GB keeps 2 GB free, where the Windows desktop and the driver need more room.
+    # Hardware-fit default: keep 500 MiB free beside the expert pool in all cases (the engine's own default
+    # and the launcher's Windows floor) - a larger reserve starved the auto expert cache to 0 slots on
+    # heavy quants / 8 GB cards and refused --spec.
     if not has("--vram-reserve-mib"):
-        reserve_mib = 2048 if vram_gb and vram_gb < 6 else 700
-        if WIN:      # Windows: keep at least 1536 MiB for WDDM/the desktop - never fill the card to the brim
-            reserve_mib = max(reserve_mib, 1536)
+        reserve_mib = 500
         add_if_missing("--vram-reserve-mib", reserve_mib, "vram_reserve_mib")
     if not has("--expert-cache"):
         add_if_missing("--expert-cache", "auto", "expert_cache")

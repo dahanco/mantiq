@@ -284,7 +284,7 @@ function fieldsOf(m, d) {
   const reserve = html`<${Row} label="VRAM kept free" flag=${glm ? "--vram-reserve-mib" : "--reserve-mib"} changed=${ch("reserve_mib")}
     hint=${glm ? "For the driver, the desktop and other programs. Empty: 700 MiB." : "Per GPU, for the driver, the desktop and other programs. Empty: the engine's own."}
     warn=${whole(d.reserve_mib) ? null : "A whole number of MiB, or empty for the default."}>
-    <${Num} label="VRAM kept free" value=${d.reserve_mib} ph=${glm ? "700" : "default"} unit="MiB / GPU" on=${(v) => setDraft({reserve_mib: v})}/><//>`;
+    <${Num} label="VRAM kept free" value=${d.reserve_mib} ph=${glm ? "500" : "default"} unit="MiB / GPU" on=${(v) => setDraft({reserve_mib: v})}/><//>`;
   if (m.family === "minimax") return mm3Fields(m, d, s, ch, images, gpus);
   if (m.family === "qwen") return qwenFields(m, d, s, ch, gpus);
   if (glm) {
@@ -455,7 +455,7 @@ function qwenFields(m, d, s, ch, gpus) {
       html`<${Row} label="VRAM kept free" flag="--vram-reserve-mib" changed=${ch("reserve_mib")}
         hint="For the driver, the desktop and other programs. Empty: 700 MiB."
         warn=${whole(d.reserve_mib) ? null : "A whole number of MiB, or empty for the default."}>
-        <${Num} label="VRAM kept free" value=${d.reserve_mib} ph="700" unit="MiB" on=${(v) => setDraft({reserve_mib: v})}/><//>`,
+        <${Num} label="VRAM kept free" value=${d.reserve_mib} ph="500" unit="MiB" on=${(v) => setDraft({reserve_mib: v})}/><//>`,
       html`<${Row} label="Expert cache" flag="--expert-cache" changed=${ch("expert_cache")}
         hint="Auto takes the VRAM left free, less the reserve. A number caps the GPU's pool at that many experts."
         below=${ec.below} warn=${whole(d.expert_cache) ? null : "A whole number, or Auto."}>${ec.ctl}<//>`,

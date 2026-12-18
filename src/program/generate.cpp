@@ -269,7 +269,7 @@ struct Options {
     bool no_fast_select = false;       ///< plan v0.3 P7 A/B: FP64 row scores + bit-serial cell top-k
     /// Plan v0.3 P4: `--expert-cache auto` sizes the VRAM tier from what is free after the weights, the session
     /// and the KV state, minus this reserve for the graphs, the hit scratch and the head.
-    int vram_reserve_mib = 700;
+    int vram_reserve_mib = 500;
     bool vram_reserve_given = false;   ///< --vram-reserve-mib on the command line (--glm-pack: a small card's default gives way)
     /// `--vram-reserve-later-mib N` (--glm-pack): the reserve on a layer split's later GPUs (-1: --vram-reserve-mib's)
     int vram_reserve_later_mib = -1;
@@ -448,7 +448,7 @@ void usage() {
                  "  --expert-cache auto|N  (--glm-pack) the expert pool in VRAM: auto (the default) takes the free\n"
                  "                       VRAM less the reserve and checks it again once written; N caps the first\n"
                  "                       GPU's at N of its largest experts.  Env: MNTQ_GLM_EXPERT_CACHE\n"
-                 "  --vram-reserve-mib N (--glm-pack) VRAM kept free beside the expert pool (default 700; a small\n"
+                 "  --vram-reserve-mib N (--glm-pack) VRAM kept free beside the expert pool (default 500; a small\n"
                  "                       card's gives way to the pool's floor).  Env: MNTQ_GLM_RESERVE_MB\n"
                  "  --vram-reserve-later-mib N  (--glm-pack) the same on a split's later GPUs (default: the above).\n"
                  "                       Env: MNTQ_GLM_RESERVE_LATER_MB\n"
@@ -6188,11 +6188,13 @@ int main(int argc, char** argv) {
     const bool auto_cache = o.expert_cache < 0;
     // A serve that runs the verify window and its captured graphs needs real free VRAM once the expert cache is
     // written, not only the OS reserve: with --vram-reserve-mib 700 the window capture failed "out of memory" and
-    // left the thread's capture state broken ("the context reset failed").  Keep the historical 1.5 GiB free for
-    // that on a native-pack serve; the user's reserve still bounds the sizing above it (STRATA_SERVE_FREE_FLOOR_MIB
-    // overrides).
+    // left the thread's capture state broken ("the context reset failed").  Keep 500 MiB free for that on a
+    // native-pack serve (lowered from the historical 1.5 GiB: heavy quants - e.g. Q8_K_XL's 3.4 GiB dense pack
+    // on an 8 GB card - sized the auto expert cache to 0 slots under 1.5 GiB and refused --spec; the borrow
+    // clamp below still reserves the prompt arena and its post-cache allocations against this floor); the
+    // user's reserve still bounds the sizing above it (STRATA_SERVE_FREE_FLOOR_MIB overrides).
     const int64_t serve_floor_mib = std::getenv("STRATA_SERVE_FREE_FLOOR_MIB")
-                                        ? std::atoll(std::getenv("STRATA_SERVE_FREE_FLOOR_MIB")) : 1500;
+                                        ? std::atoll(std::getenv("STRATA_SERVE_FREE_FLOOR_MIB")) : 500;
     const int64_t reserve_eff_mib = std::max<int64_t>(o.vram_reserve_mib, (o.serve && native_pack) ? serve_floor_mib : 0);
     if (o.expert_cache < 0) {
         size_t free_b = 0, total_b = 0;
@@ -6255,6 +6257,27 @@ int main(int argc, char** argv) {
         int64_t reserve = ((int64_t) reserve_eff_mib + prefill_mib) << 20;
         int64_t slots = ((int64_t) free_b - reserve) / (int64_t) strata::kernels::cpu::expert_layout().max_blob;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
+        // Heavy quants (Q8_K_XL's dense pack on an 8 GB card) can leave this at 0 slots once the qwen4 arena
+        // is reserved - and a 0-slot cache refuses --spec below ("needs the device residency table") even
+        // though a handful of resident experts (the CPU pool computes the rest) is enough to build that
+        // table. Shrink the reserved arena first, and keep o.prefill_chunk at the shrunk size so the repl
+        // actually allocates that arena instead of the original chunk on top of the cache.
+        const int64_t blob_b = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
+        const int64_t pf_chunk0 = pf_chunk;
+        while (q4_own && slots < 8 && pf_chunk > 128) {
+            pf_chunk = std::max<int64_t>(128, pf_chunk / 2);
+            prefill_mib = (int64_t) (strata::prefill::Prefill::bytes_needed(g, ss, pf_chunk) >> 20) + 64;
+            reserve = ((int64_t) reserve_eff_mib + prefill_mib) << 20;
+            slots = ((int64_t) free_b - reserve) / blob_b;
+            if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
+            std::fprintf(stderr, "mntq generate: expert cache auto: prompt chunk -> %lld tokens so the cache "
+                                 "keeps %lld slots (%.2f GiB free)\n",
+                         (long long) pf_chunk, (long long) slots, (double) free_b / 1073741824.0);
+        }
+        if (q4_own && pf_chunk != pf_chunk0) {
+            o.prefill_chunk = pf_chunk;
+            o.prefill_auto = false;   // the arena the reserve assumed is now the concrete chunk
+        }
         // An explicit --prefill on the qwen4 (non-qm native) path: clamp it to what fits, as the qwen35moe
         // fit above does for its own path.  Unclamped, an 8192 chunk's arena reserve sized the cache to 0
         // slots and --spec then refused to start ("needs the device residency table", 2026-12-13).  Clamping
@@ -6309,13 +6332,22 @@ int main(int argc, char** argv) {
                 if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
             }
         }
+        // Last resort for --expert-cache auto: if the arena reserve still leaves < 8 slots but the card holds
+        // a few experts beside the reserve alone, grant those. The borrow clamp below may shrink this again
+        // (it keeps >= 8 whenever slots > 0), and the prompt path's allocation halving-retries at init, so a
+        // small cache here still builds the residency table --spec needs instead of aborting the start.
+        if (slots < 8) {
+            int64_t phys = ((int64_t) free_b - ((int64_t) reserve_eff_mib << 20)) / blob_b;
+            if (!profile.empty()) phys = std::min<int64_t>(phys, (int64_t) profile.size());
+            if (phys > slots) slots = std::min<int64_t>(8, phys);
+        }
         // A serve on a small card (8 GB): with borrowing the cache is meant to lend the prompt path its buffers, but
         // a cache of few slots cannot (lend_slots + 128 slots), and the prompt path then allocates them on top - after
         // the cache took everything above the reserve.  Together with the verify window, that left ~100 MiB free, and
         // what a first request creates later (cuBLAS state, window graphs: ~100 MiB measured) ran the card out of
         // memory - "verify arena does not fit", cuBLAS status 14, "round capture".  So when the buffers will be the
         // prompt path's own, they come out of the cache's share, down to the floor the load line asks (STRATA_
-        // SERVE_FREE_FLOOR_MIB, default 256 MiB free once everything is loaded).  A card that can lend (or has the
+        // SERVE_FREE_FLOOR_MIB, default 500 MiB free once everything is loaded).  A card that can lend (or has the
         // room) is untouched: the floor only binds when the cache would eat into it.
         if (borrow && o.serve && !multi_gpu && o.prefill_chunk > 0 && slots > 0) {
             const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
@@ -6399,6 +6431,13 @@ int main(int argc, char** argv) {
     if (o.expert_cache > 0) {
         // keep the first `keep_bytes` of the cache (the profile's hottest experts first); false when nothing is left
         auto shrink_to = [&](int64_t keep_bytes) -> bool {
+            // An auto cache keeps at least one slot: shrinking all the way to 0 here (the reserve recheck
+            // below can ask for more back than a small cache holds) would abort --spec at the residency
+            // check, while one slot (a few MiB past the reserve) builds the table and the CPU pool does
+            // the rest. An explicit --expert-cache N keeps the old shrink-to-nothing behaviour.
+            if (auto_cache && o.expert_cache > 0)
+                keep_bytes = std::max<int64_t>(keep_bytes,
+                                               (int64_t) strata::kernels::cpu::expert_layout().max_blob + 256);
             if (keep_bytes <= 0) { o.expert_cache = 0; sized_slots.clear(); return false; }
             if (!sized_slots.empty()) {
                 int64_t used = 0;
@@ -9547,8 +9586,15 @@ int main(int argc, char** argv) {
             }
         }
         if (thits.d_res == nullptr) {
+            // No VRAM expert tier: --expert-cache auto now guarantees >= 1 slot whenever the card holds any
+            // expert beside the reserve (see the sizing above), so this is reached only when it truly does
+            // not, or a flag disabled the token graph. The verify windows plan residency on the device, so
+            // there is no CPU-pool fallback to take here; say what would fix it instead of just refusing.
             std::fprintf(stderr, "mntq generate: --spec needs the device residency table (--expert-profile, "
                                  "--expert-cache and the token graph)\n");
+            std::fprintf(stderr, "mntq generate: the expert cache sized to 0 slots - lower --vram-reserve-mib / "
+                                 "STRATA_SERVE_FREE_FLOOR_MIB or --max-context so a few experts fit beside the "
+                                 "weights\n");
             return 2;
         }
         mem_mark("the head and the prompt path");

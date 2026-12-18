@@ -2474,7 +2474,9 @@ def clamp_engine_threads(args) -> list[str]:
     return out
 
 
-VRAM_RESERVE_FLOOR_MB = 1536       # Windows: VRAM kept free of the expert pool for WDDM/the desktop
+VRAM_RESERVE_FLOOR_MB = 500        # Windows: VRAM kept free of the expert pool for WDDM/the desktop (lowered from
+                                   # 1536: heavy quants on 8GB cards sized the auto expert cache to 0 slots and
+                                   # refused --spec; the engine's own post-cache accounting still guards the rest)
 
 
 def _raise_vram_reserve(args) -> list[str]:
