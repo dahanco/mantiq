@@ -1322,20 +1322,15 @@ def set_up_qwen_moe(a: argparse.Namespace, prev: dict, model: str) -> Path | Non
 
 
 def add_model_setup(a) -> Path:
-    """What adding a model needs of the setup besides the file itself: llama.cpp's source and the engine.
+    """What adding a model needs of the setup besides the file itself: llama.cpp's gguf-py and the engine.
 
-    The pack builder rounds the router and the GDN gates with llama.cpp's gguf-py (tools/iq_pack.py --compat-bf16
-    through tools/_paths.py), and the model can only be started once the engine is compiled - and a PC that was never
-    set up has neither, because this flow is what a fresh download's dashboard runs (serve_no_model: "Add one there:
-    Models > Add Local Model").  So the setup's own steps 1, 3 and 4 run here first, each skipped when it is already
-    done.  Returns llama.cpp's folder."""
+    The pack builder rounds the router and the GDN gates with llama.cpp's gguf-py alone (tools/iq_pack.py
+    --compat-bf16 through tools/_paths.py), and the model can only be started once the engine is compiled.  A
+    portable download ships both (its third_party/llama.cpp carries gguf-py/, its build/ the engine), so adding a
+    model there needs no download and no compile - this stays fully offline.  Only a tree that must actually
+    compile the engine fetches llama.cpp's source (step 3, below).  Returns llama.cpp's folder."""
     llama = (Path(a.llama_dir).expanduser().resolve() if getattr(a, "llama_dir", None)
              else ROOT / "third_party" / "llama.cpp")
-    # (the same test tools_step and setup.get_llama_cpp use: a portable download may ship llama.cpp with only
-    #  gguf-py/ - enough for the pack builder, but the engine build and the image encoder need its ggml/ and
-    #  tools/mtmd/ sources too, so a checkout with no ggml/CMakeLists.txt is downloaded in full here)
-    if not ((llama / "ggml" / "CMakeLists.txt").exists() and (llama / "gguf-py").is_dir()):
-        llama = tools_step(a)                        # 3: the Python packages and llama.cpp's source
     if not getattr(a, "backend", None):              # (--add-local-model: main has not picked this PC's backend yet)
         # the engine this tree already has first (a portable download ships one): without it a PC with a card built
         # a CUDA engine here - and a CPU download's tree has no llama.cpp source for that build to use
@@ -1343,6 +1338,12 @@ def add_model_setup(a) -> Path:
                                         "hip" if not S.gpus() and any(g["arch"] in HIP_ARCHS for g in S.amd_gpus())
                                         else "cuda")
     select_build_backend(a.backend)                  # (exe_for_target must look in this backend's build folder)
+    # Step 3 (the Python packages and llama.cpp's source) runs only when this tree must compile an engine here (none
+    # is present), or when the pack builder's own gguf-py is missing: neither the pack builder (gguf-py alone) nor a
+    # shipped engine needs llama.cpp's source.  Requiring ggml/CMakeLists.txt merely because it is absent made every
+    # portable download pull the source on its first model - exactly the download this avoids.
+    if not (llama / "gguf-py").is_dir() or not exe_for_target("mntq").exists():
+        llama = tools_step(a)                        # 3: the Python packages and llama.cpp's source
     if not exe_for_target("mntq").exists():
         pc = check_pc(a, "qwen")                     # 1: this PC
         build_step(a, pc, llama)                     # 4: the engine (10-30 minutes, once)

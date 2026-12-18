@@ -812,6 +812,14 @@ def refresh_engine(cfg: dict) -> None:
 def compile_vision(pc, meta, llama: Path, src: str) -> bool:
     """mntq-vision: llama.cpp's mtmd at the pinned commit with GLM-5.3-Flash's vision tower added
     (tools/vision/glm5next_patch.py, idempotent), for the same GPUs and toolkit as the engine."""
+    if not (llama / "tools" / "mtmd").is_dir():
+        # A portable download ships llama.cpp's gguf-py alone (never its source), so a shipped encoder is the only
+        # one such a tree has: one it no longer matches (an edited tools/vision, say) cannot be compiled here -
+        # say so and read text only, rather than fail the whole add on a missing anchor.
+        warn(f"llama.cpp's source is not in this tree ({llama} has no tools/mtmd): the image encoder cannot be "
+             f"compiled here - the model reads text only (a package that ships {VEXE.name} under build-vision/ "
+             "needs no compile)")
+        return False
     cmake = pick_cmake()
     if cmake is None:
         return False
@@ -833,6 +841,11 @@ def compile_vision(pc, meta, llama: Path, src: str) -> bool:
     archs = meta.get("archs") or pc.get("archs") or []
     conf += ["-S", str(ROOT / "tools" / "vision"), "-B", str(VBUILD), "-DCMAKE_BUILD_TYPE=Release",
              f"-DLLAMA_DIR={llama}"]
+    if os.environ.get("STRATA_PORTABLE"):
+        # The pack ships this encoder to other PCs, where nothing is installed: /MT (no VC++ redist) and ggml's CPU
+        # kernels without OpenMP (no vcomp140.dll), exactly as the portable engine (build-q4lite-portable.bat).  A
+        # user's own build leaves it off - their machine has the runtime, and the flag only slows the build.
+        conf.append("-DSTRATA_PORTABLE=ON")
     hip = pc.get("backend") == "hip"
     env = vcvars = bindir = None
     if hip:

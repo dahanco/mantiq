@@ -759,11 +759,16 @@ ENGINE_SOURCES = ("CMakeLists.txt", "cmake", "src", "include", "third_party/ggml
 
 def source_hash(parts) -> str:
     """A fingerprint of the files a compiled engine is built from, kept in engine/BUILD.json: when a `git pull`
-    changes them, the engine is compiled again (issue #31)."""
+    changes them, the engine is compiled again (issue #31).  Byte-code caches are skipped: a __pycache__/*.pyc that
+    appears beside the sources - or that the portable pack drops - must not read as a change (a shipped vision
+    encoder would look stale and try to recompile with no llama.cpp source to do it from)."""
     h = hashlib.sha256(LLAMA_CPP_COMMIT.encode())
     for part in parts:
         base = ROOT / part
-        for f in [base] if base.is_file() else sorted(x for x in base.rglob("*") if x.is_file()):
+        files = [base] if base.is_file() else sorted(
+            x for x in base.rglob("*")
+            if x.is_file() and "__pycache__" not in x.parts and x.suffix not in (".pyc", ".pyo"))
+        for f in files:
             h.update(f.relative_to(ROOT).as_posix().encode() + b"\0" + f.read_bytes().replace(b"\r\n", b"\n"))
     return h.hexdigest()[:16]
 

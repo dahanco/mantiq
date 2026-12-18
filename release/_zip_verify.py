@@ -31,9 +31,15 @@ for name in ("Mantiq-Portable-CPU", "Mantiq-Portable-CUDA"):
     print(f"   VERSION={version!r}")
     for key in ("mntq.py", "setup.py", "serve/server.py", "START-MNTQ.bat",
                 "build-cpu/mntq-cpu.exe", "build-cpu/MNTQ-BUILD.json",
-                "build/mntq.exe", "build/MNTQ-BUILD.json"):
+                "build/mntq.exe", "build/MNTQ-BUILD.json",
+                "build-vision/bin/mntq-vision.exe", "build-vision/MNTQ-BUILD.json"):
         p = name + "/" + key
-        print(f"   {key:<28} {'yes' if p in entries else '-'}")
+        print(f"   {key:<34} {'yes' if p in entries else '-'}")
+    # the CUDA package ships a prebuilt vision encoder so pictures need no compile on a source-less download
+    if name.endswith("CUDA"):
+        for key in ("build-vision/bin/mntq-vision.exe", "build-vision/MNTQ-BUILD.json"):
+            if name + "/" + key not in entries:
+                print(f"   ERROR: CUDA package must ship {key} (pictures must not compile/fetch on a download)")
     # embedded engine version must match the package's VERSION
     for exe in ("build-cpu/mntq-cpu.exe", "build/mntq.exe"):
         p = name + "/" + exe

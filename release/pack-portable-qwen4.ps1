@@ -35,6 +35,19 @@ foreach ($dll in @('cublas64_13.dll','cublasLt64_13.dll')) {
     Copy-Item (Join-Path $cudaBin $dll) (Join-Path $folder $dll)
 }
 
+# ---- the image encoder (build-vision/bin/mntq-vision.exe): Qwen4 reads pictures through it with an mmproj file.
+# A portable download must neither compile nor fetch it - mntq.py's --build-vision needs llama.cpp's source, which
+# this package deliberately does not carry (only its gguf-py) - so a working encoder ships here.  It shares the
+# cuBLAS copies above through the config's lib_dirs (build/ is on the encoder's PATH), so no DLL is duplicated.
+$vexe = Join-Path $src 'build-vision\bin\mntq-vision.exe'
+if (Test-Path $vexe) {
+    New-Item -ItemType Directory -Path (Join-Path $dst 'build-vision\bin') -Force | Out-Null
+    Copy-Item $vexe (Join-Path $dst 'build-vision\bin\mntq-vision.exe')
+    Write-Output "vision encoder (mntq-vision) <- $vexe"
+} else {
+    Write-Warning "vision encoder not found at $vexe - the package ships without pictures (mntq.py would try to compile it)"
+}
+
 # ---- the bundled llama-server (b13171, trimmed) beside the engine: mntq.py's llama lane resolves build/llama-server.exe
 # first among its fallbacks, sharing the cuBLAS copies above. Without it the MoE-lane gains (moe-cache + draft-mtp)
 # need a separately installed llama.cpp. Skipped with a warning when the source tree is not on this machine.
@@ -71,6 +84,13 @@ for folder, geom in (("build", "q4_lite"),):
     if geom:
         meta["geometry"] = geom
     (root / folder / "MNTQ-BUILD.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
+# the image encoder's own stamp: vision_encoder_ready accepts a shipped mntq-vision when its tools/vision hash and
+# its GPUs match this, so Qwen4's pictures need no compile on a download (its archs cover the engine's).
+if (root / "build-vision" / "bin" / "mntq-vision.exe").is_file():
+    vmeta = {"src": setup.source_hash(("tools/vision",)), "archs": [75, 86, 90, 100],
+             "llama": str(root / "third_party" / "llama.cpp"), "backend": "cuda",
+             "date": time.strftime("%Y-%m-%d %H:%M")}
+    (root / "build-vision" / "MNTQ-BUILD.json").write_text(json.dumps(vmeta, indent=1), encoding="utf-8")
 print("stamp: src=" + src + " version=" + version)
 '@ | Set-Content -Path $stampPy -Encoding UTF8
 & (Join-Path $py 'python.exe') $stampPy $dst
