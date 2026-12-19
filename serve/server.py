@@ -3303,6 +3303,8 @@ class Service:
             with self.status_lock:
                 self.reload.update(state="failed" if err else "done", error=err, ended=time.time(),
                                    context=self.engine.max_context)
+            if err is None:                             # a harness already connected: its context limit follows this engine
+                sync_harness_context(self)
 
     def _save_context(self, n: int):
         """--max-context in the run config (its other keys as they are), so the next start keeps the new size."""
@@ -8717,6 +8719,38 @@ def open_dashboard(url: str) -> None:
     webbrowser.open_new(url)
 
 
+def sync_harness_context(svc: Service) -> None:
+    """Keep an already-connected harness's context limit in step with the engine running now.
+
+    A harness config written for a 131072-token engine that is now talking to a 98304-token one asks for more
+    output than the context holds (the server clamps that, see the max_tokens note in prepare) and lets its
+    prompt grow past the engine, where the request is refused with a 400 - the compaction loop the clamp exists
+    to avoid.  Only a harness that is already connected *to this server* is rewritten: a machine that never ran
+    --connect keeps no config, and one pointed somewhere else is left alone.  Writes only when the context
+    differs, and never raises (a read-only or missing config directory must not stop the server)."""
+    listen = getattr(svc, "listen", None) or (None, None)
+    context = int(getattr(getattr(svc, "engine", None), "max_context", 0) or 0)
+    model = getattr(svc, "model", "") or ""
+    if not (context and model):
+        return
+    cfg = {"model_name": model, "host": listen[0], "port": listen[1],
+           "args": ["--max-context", str(context)], "api_key": getattr(svc, "api_key", "") or None}
+    target = resolve_target(None, [cfg])
+    for harness in SUPPORTED_HARNESSES:
+        try:
+            path = config_path_for(harness)
+            _audit, saved = audit_config(harness, path, target.model)
+            if saved is None or saved.base_url != target.base_url or saved.context == target.context:
+                continue                                 # not connected here, or already in step
+            result = write_connect_config(harness, target)
+        except (OSError, ValueError) as e:
+            print(f"[mntq] could not update the {harness} context limit: {e}", flush=True)
+            continue
+        if result.action != "unchanged":
+            print(f"[mntq] {harness}: context limit is {context} tokens now, updated {result.path}"
+                  + (f" (backup: {result.backup})" if result.backup else ""), flush=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", choices=["mock", "mntq", "strata", "llama"], default="mock")   # (strata: the old name, kept for older scripts; llama: the bundled llama-server behind this server)
@@ -9033,6 +9067,7 @@ def main() -> int:
     print(f"ready: http://{here}:{a.port}/v1  (OpenAI: /v1/chat/completions, /v1/responses, Anthropic: /v1/messages, "
           f"context {engine.max_context} tokens{', images on' if vision else ''}"
           f"{', API key required' if svc.api_key else ''})", flush=True)
+    sync_harness_context(svc)                           # a harness already connected: its context limit follows this engine
     print(f"       open http://{here}:{a.port}/ in a browser to chat; close this window to stop the model", flush=True)
     if a.host not in ("127.0.0.1", "localhost", "::1"):
         # issue #26: reachable from other devices - say at which address, and what can still block it

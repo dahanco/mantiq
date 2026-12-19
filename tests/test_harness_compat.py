@@ -3,9 +3,13 @@ llama.cpp-shaped streaming/usage. No GPU needed.
 
     python -m unittest tests.test_harness_compat -v     (from the repo root)
 """
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -25,6 +29,7 @@ from serve.server import (
     harness_think_cap,
     loop_guard_api_setting,
     sampling_defaults_from_config,
+    sync_harness_context,
     think_budget_plan,
     tool_continuation,
 )
@@ -691,6 +696,60 @@ class HarnessThinkCapTest(unittest.TestCase):
         svc.render_ids = lambda messages, tools, kwargs, suffix="": [1] * 32500
         with self.assertRaises(ContextOverflow):
             svc.prepare([{"role": "user", "content": "fix it"}], None, {}, 16384, api="openai")
+
+
+class HarnessContextSyncTest(unittest.TestCase):
+    """An engine that comes up with a different context rewrites the limit of a harness already connected to it
+    (a config written for a 131072-token engine, now talking to a 98304-token one, made OpenCode ask for more
+    output than the context held: 2026-12-20)."""
+
+    def _svc(self, context: int, host="127.0.0.1", port=7711):
+        return SimpleNamespace(model="qwen4exp", api_key="", listen=(host, port),
+                               engine=SimpleNamespace(max_context=context))
+
+    def _config(self, home: Path, context: int, base: str = "http://127.0.0.1:7711/v1") -> Path:
+        p = home / ".config" / "opencode" / "opencode.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"provider": {"mantiq": {
+            "npm": "@ai-sdk/openai-compatible", "name": "Mantiq (local)",
+            "options": {"baseURL": base, "apiKey": "mantiq-local"},
+            "models": {"qwen4exp": {"name": "qwen4exp (Mantiq)",
+                                    "limit": {"context": context, "input": context - 4096,
+                                              "output": context - 2048}}}}}}, indent=2), encoding="utf-8")
+        return p
+
+    def _limit(self, path: Path) -> dict:
+        return json.loads(path.read_text(encoding="utf-8"))["provider"]["mantiq"]["models"]["qwen4exp"]["limit"]
+
+    def _sync(self, svc, path: Path):
+        import mantiq_core.connect as connect_mod
+        import serve.server as srv
+        stub = lambda h, **k: path                       # noqa: E731 - the temp home stands in for ~/.config
+        with mock.patch.object(connect_mod, "config_path_for", stub), mock.patch.object(srv, "config_path_for", stub):
+            srv.sync_harness_context(svc)
+
+    def test_a_restart_rewrites_a_stale_context_limit(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = self._config(Path(td), 131072)
+            self.assertEqual(self._limit(path), {"context": 131072, "input": 126976, "output": 129024})
+            self._sync(self._svc(98304), path)
+            self.assertEqual(self._limit(path), {"context": 98304, "input": 94208, "output": 96256})
+            # a second start with the same context writes nothing (one backup, from the change above)
+            self._sync(self._svc(98304), path)
+            self.assertEqual(len(list(path.parent.glob("*.bak.*"))), 1)
+            self.assertEqual(self._limit(path), {"context": 98304, "input": 94208, "output": 96256})
+
+    def test_a_config_pointed_somewhere_else_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = self._config(Path(td), 131072, base="http://127.0.0.1:9999/v1")
+            self._sync(self._svc(98304), path)
+            self.assertEqual(self._limit(path)["context"], 131072)
+
+    def test_a_machine_that_never_connected_gets_no_config(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / ".config" / "opencode" / "opencode.json"
+            self._sync(self._svc(98304), path)
+            self.assertFalse(path.exists())
 
 
 if __name__ == "__main__":
