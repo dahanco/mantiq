@@ -551,6 +551,26 @@ def harness_step_think(env=None) -> int | None:
     return min(n, cap) if cap is not None else n
 
 
+# The head-stabiliser (Service.prepare).  A harness turns thinking off on some of its requests (a title, a
+# quick question, an auxiliary call) and the template writes that flag's word into the FIRST line of the system
+# prompt - "Reasoning effort is set to <effort>." - so one flip rewrote the cacheable prefix.  The engine's
+# checkpoint restore then stayed pinned at the system prompt (the root checkpoint) and the whole growing
+# conversation was read again, every turn.  On a harness request the "no thinking" is carried by the engine's
+# decode-time thinking budget instead (this many tokens, then the reasoning closes), which is not part of the
+# prompt: the head never changes and the running prefix stays reusable.  Small on purpose - the point is only
+# to close the reasoning promptly, not to reason.
+HARNESS_OFF_THINK = 256
+
+
+def harness_stable_head(env=None) -> bool:
+    """Whether a harness request that asks for no thinking expresses it through the engine's decode-time budget
+    rather than the template, keeping the prompt's first line (the effort directive) the same every turn.  On by
+    default; MNTQ_HARNESS_STABLE_HEAD=0 (STRATA_ likewise) restores the plain behaviour (the flag reaches the
+    template)."""
+    env = os.environ if env is None else env
+    return str(env.get("STRATA_HARNESS_STABLE_HEAD", env.get("MNTQ_HARNESS_STABLE_HEAD", "1"))).strip() not in ("", "0")
+
+
 # The harness anti-loop guard: a weak quant in a coding harness often spends turn after turn on read/execute
 # probes (re-deriving a rotation table, re-running near-identical scripts) and never touches edit/write - seen
 # live for hours on qwen35moe/IQ1_S, across both Pi and OpenCode, surviving compactions.  Service.prepare counts
@@ -4467,6 +4487,9 @@ class Service:
                 noted = messages + [{"role": "user", "content": loop_guard.blocked_note(blocked)}]
             messages = self._scrub_degenerate(self._collapse(messages) + noted[len(messages):])
         given, force = kwargs, kwargs.get("_force_tool")
+        # the client's own thinking flag, before any policy below decides for itself (the head-stabiliser only
+        # rewrites a flip the CLIENT asked for - an operator's MNTQ_HARNESS_STEP_THINK=0 keeps its plain off)
+        client_off_think = kwargs.get("enable_thinking") is False
         req_budget = given.pop("_think_budget_req", None)
         if isinstance(req_budget, int) and not isinstance(req_budget, bool) and req_budget > 0:
             given["_think_req"] = req_budget           # (a client's numeric thinking budget: a cap on the reasoning)
@@ -4502,6 +4525,18 @@ class Service:
                     messages = messages + [{"role": "user", "content": plan[1]}]
                     print(f"[harness-guard] {plan[2]} consecutive probe calls without an edit -> injecting "
                           "edit steering nudge", flush=True)
+        if client_off_think and force is None and harness_request(tools, {"_api": api}) and harness_stable_head():
+            # the head-stabiliser (HARNESS_OFF_THINK above): the client asked for no thinking, but the template
+            # writes that flag into the FIRST line of the system prompt, so a harness that flips it between its
+            # requests rewrote the cacheable prefix every turn and the engine re-read the whole conversation.
+            # Drop the flag from what is rendered (the head keeps the session's normal effort) and close the
+            # reasoning promptly through the engine's decode-time budget instead - the same brief-not-off policy
+            # the step budget uses.  A forced prefill (force set) keeps thinking off: its call opening closes the
+            # reasoning in the prompt itself.  A compaction turn keeps it too - it rewrites the history anyway.
+            kwargs = {k: v for k, v in kwargs.items() if k != "enable_thinking"}
+            prev = given.get("_think_req")
+            given["_think_req"] = HARNESS_OFF_THINK if not isinstance(prev, int) or isinstance(prev, bool) \
+                or prev <= 0 else min(prev, HARNESS_OFF_THINK)
         if force is not None and tools:
             kwargs["enable_thinking"] = False
         if self._looks_like_compaction(messages) and "enable_thinking" not in kwargs and \

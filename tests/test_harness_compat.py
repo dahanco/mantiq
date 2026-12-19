@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import OutputParser, anthropic_to_messages, openai_to_messages
 from serve.responses import normalize_request
 from serve.server import (
+    HARNESS_OFF_THINK,
     HARNESS_STEP_DEFAULT,
     HARNESS_THINK_MAX,
     ContextOverflow,
@@ -19,6 +20,7 @@ from serve.server import (
     Service,
     force_tool_choice_setting,
     harness_request,
+    harness_stable_head,
     harness_step_think,
     harness_think_cap,
     loop_guard_api_setting,
@@ -486,6 +488,39 @@ class HarnessThinkCapTest(unittest.TestCase):
         self.assertEqual(harness_step_think({"MNTQ_HARNESS_THINK_CAP": "3000",
                                              "MNTQ_HARNESS_STEP_THINK": "4000"}), 3000)
         self.assertIsNone(harness_step_think({"MNTQ_HARNESS_THINK_CAP": "0"}))            # whole policy off
+
+    def test_stable_head_setting(self):
+        self.assertTrue(harness_stable_head({}))                       # on by default
+        self.assertTrue(harness_stable_head({"MNTQ_HARNESS_STABLE_HEAD": "1"}))
+        self.assertFalse(harness_stable_head({"MNTQ_HARNESS_STABLE_HEAD": "0"}))          # plain behaviour
+        self.assertFalse(harness_stable_head({"STRATA_HARNESS_STABLE_HEAD": "0"}))
+
+    def test_client_thinking_off_keeps_the_head_stable(self):
+        # a harness that flips enable_thinking between its requests rewrote the system prompt's first line (the
+        # effort directive): every turn re-read the whole conversation (the engine's checkpoint restore stayed
+        # pinned at the system prompt).  The flag is carried by the engine's decode-time budget instead, so what
+        # the template renders keeps the session's normal head.
+        from unittest.mock import patch
+        tools = [{"name": "edit", "parameters": {}}]
+        svc, seen = self.make_svc()
+        kwargs = {"enable_thinking": False}
+        _, thinking, _ = svc.prepare([{"role": "user", "content": "fix it"}], tools, kwargs, 8192, api="openai")
+        self.assertTrue(thinking)
+        self.assertNotIn("enable_thinking", seen["kwargs"])
+        self.assertEqual(kwargs.get("_think_req"), HARNESS_OFF_THINK)
+        # MNTQ_HARNESS_STABLE_HEAD=0 restores the plain behaviour: the flag reaches the template again
+        with patch.dict("os.environ", {"MNTQ_HARNESS_STABLE_HEAD": "0"}):
+            svc, seen = self.make_svc()
+            kwargs = {"enable_thinking": False}
+            _, thinking, _ = svc.prepare([{"role": "user", "content": "fix it"}], tools, kwargs, 8192, api="openai")
+            self.assertFalse(thinking)
+            self.assertIs(seen["kwargs"].get("enable_thinking"), False)
+        # the web chat keeps its own thinking flag (a chat client means it)
+        svc, seen = self.make_svc()
+        kwargs = {"enable_thinking": False}
+        _, thinking, _ = svc.prepare([{"role": "user", "content": "fix it"}], tools, kwargs, 8192, api="web")
+        self.assertFalse(thinking)
+        self.assertIs(seen["kwargs"].get("enable_thinking"), False)
 
     def test_tool_continuation_detection(self):
         call = {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "bash"}}]}

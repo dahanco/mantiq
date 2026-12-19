@@ -15,7 +15,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -29,12 +29,14 @@ __all__ = [
     "SUPPORTED_HARNESSES",
     "audit_config",
     "config_path_for",
+    "live_target",
     "merge_provider_config",
     "probe_server",
     "probe_tool_call",
     "provider_config",
     "resolve_target",
     "run_connect",
+    "server_context",
     "write_connect_config",
 ]
 
@@ -296,6 +298,61 @@ def probe_server(target: ConnectTarget, *, timeout: float = 5.0) -> CheckResult:
     return CheckResult("server", True, detail)
 
 
+def _n_ctx(props: dict) -> int:
+    """The context in a /props answer (llama.cpp's default_generation_settings.n_ctx, else a bare n_ctx): 0 if absent."""
+    sources: list[dict] = []
+    if isinstance(props, dict):
+        gen = props.get("default_generation_settings")
+        if isinstance(gen, dict):
+            sources.append(gen)
+        sources.append(props)
+    for src in sources:
+        try:
+            n = int(src.get("n_ctx") or 0)
+        except (TypeError, ValueError):
+            n = 0
+        if n > 0:
+            return n
+    return 0
+
+
+def _models_ctx(models: dict) -> int:
+    """The context in a /v1/models answer (context_length, else meta.n_ctx): 0 if absent."""
+    for m in (models.get("data") or []) if isinstance(models, dict) else []:
+        if not isinstance(m, dict):
+            continue
+        for src in (m, m.get("meta") if isinstance(m.get("meta"), dict) else {}):
+            try:
+                n = int(src.get("context_length") or src.get("n_ctx") or 0)
+            except (TypeError, ValueError):
+                n = 0
+            if n > 0:
+                return n
+    return 0
+
+
+def server_context(target: ConnectTarget, *, timeout: float = 5.0) -> int:
+    """The context the running server actually serves: /props (n_ctx), else /v1/models (context_length).  0 when it
+    cannot be read (server off, or an unexpected shape) - the caller keeps whatever it guessed."""
+    root = _server_root(target.base_url)
+    for url, pick in ((root + "/props", _n_ctx), (target.base_url + "/models", _models_ctx)):
+        try:
+            n = pick(_request(url, target, None, timeout))
+        except Exception:  # noqa: BLE001 - a probe reports, it does not raise
+            n = 0
+        if n > 0:
+            return n
+    return 0
+
+
+def live_target(target: ConnectTarget, *, timeout: float = 5.0) -> ConnectTarget:
+    """The target with the context the running server actually serves, when that can be read.  A fresh machine has
+    no saved config, so resolve_target falls back to DEFAULT_CONTEXT (32768) - the harness would then compact far
+    too early against a 65536 engine.  The server is the source of truth; unreadable (server off) leaves the guess."""
+    n = server_context(target, timeout=timeout)
+    return replace(target, context=n) if n > 0 and n != target.context else target
+
+
 def probe_tool_call(harness: str, target: ConnectTarget, *, timeout: float = 240.0) -> CheckResult:
     """Step 3: one forced tool call, shaped as the harness sends it; the reply must call
     ping_workspace with the asked-for message."""
@@ -355,6 +412,9 @@ def run_connect(harness: str, *, check: bool = False, url: str | None = None, dr
         for r in results:
             say(f"[{('OK' if r.ok else 'FAIL')}] {r.name}: {r.detail}")
         return 0 if all(r.ok for r in results) else 1
+    # the running server is the source of truth for the context: a fresh machine has no saved config, so the
+    # limits would otherwise be written from DEFAULT_CONTEXT and the harness would compact far too early.
+    target = live_target(target)
     result = write_connect_config(harness, target, dry_run=dry_run, home=home,
                                   xdg_config_home=xdg_config_home)
     verb = {"created": "created", "merged": "merged into", "replaced": "replaced (not JSON) ",

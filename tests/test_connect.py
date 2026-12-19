@@ -31,6 +31,7 @@ def target(base="http://127.0.0.1:7711/v1", model="qwen35moe", context=32768):
 
 class Handler(BaseHTTPRequestHandler):
     mode = "ok"          # ok | wrong_tool | bad_json
+    context = 0          # the /v1/models context_length the mock advertises (0 = omit, as llama.cpp may)
 
     def log_message(self, *args):
         pass
@@ -44,7 +45,10 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        self._send({"object": "list", "data": [{"id": "qwen35moe"}]})
+        model = {"id": "qwen35moe"}
+        if Handler.context:
+            model["context_length"] = Handler.context
+        self._send({"object": "list", "data": [model]})
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
@@ -262,6 +266,34 @@ class RunConnectCheckTest(unittest.TestCase):
             result, saved = audit_config("pi", path)
             self.assertFalse(result.ok)
             self.assertIsNone(saved)
+
+    def test_connect_learns_the_context_from_the_live_server(self):
+        # a fresh machine has no saved config, so the context would default to 32768 and OpenCode would compact
+        # far too early; the running server knows its real window - --connect must write that
+        with MockServer() as srv:
+            Handler.context = 65536
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    home = Path(td)
+                    rc, out = run_capture(harness="opencode", url=f"http://127.0.0.1:{srv.port}", home=home)
+                    self.assertEqual(rc, 0, out)
+                    data = json.loads((home / ".config/opencode/opencode.json").read_text(encoding="utf-8"))
+                    limit = data["provider"]["mantiq"]["models"]["qwen35moe"]["limit"]
+                    self.assertEqual(limit["context"], 65536)
+                    self.assertEqual(limit["input"], 65536 - 4096)
+                    self.assertEqual(limit["output"], 65536 - 2048)
+            finally:
+                Handler.context = 0
+
+    def test_connect_offline_keeps_the_config_default(self):
+        # writing a config does not need the server: when nothing answers, the resolved/default context stands
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            rc, out = run_capture(harness="opencode", url="http://127.0.0.1:1", home=home)
+            self.assertEqual(rc, 0, out)
+            data = json.loads((home / ".config/opencode/opencode.json").read_text(encoding="utf-8"))
+            limit = data["provider"]["mantiq"]["models"]["qwen35moe"]["limit"]
+            self.assertEqual(limit["context"], 32768)
 
 
 if __name__ == "__main__":

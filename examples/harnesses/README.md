@@ -127,4 +127,10 @@ Stop-HarnessTree <pid>
   the model is the limit — a higher quant helps more than settings.
 - *Cache misses every turn:* the harness is reordering tools or editing
   history mid-conversation. Tool order is stabilised server-side; edited
-  history re-reads from the edit point only.
+  history re-reads from the edit point only. A harness that flips
+  `enable_thinking` between requests is the same fault by another door: the
+  template writes that flag into the FIRST line of the system prompt
+  ("Reasoning effort is set to …"), so every flip rewrote the cacheable
+  prefix and the whole conversation was read again. Mantiq carries a harness
+  request's "no thinking" through the engine's decode-time budget instead, so
+  the head stays put; set `MNTQ_HARNESS_STABLE_HEAD=0` to opt out.
