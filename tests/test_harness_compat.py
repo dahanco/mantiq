@@ -522,6 +522,45 @@ class HarnessThinkCapTest(unittest.TestCase):
         self.assertFalse(thinking)
         self.assertIs(seen["kwargs"].get("enable_thinking"), False)
 
+    def test_conflicting_thinking_settings_never_reach_the_template(self):
+        # Qwen4's template raises on enable_thinking=false together with any other reasoning_effort ("Conflicting
+        # thinking settings", seen live 2026-12-20).  A server policy that forces thinking off - a required tool
+        # call's prefill, a step with MNTQ_HARNESS_STEP_THINK=0 - sets the flag while the client's own effort (or
+        # the run config's) is still in the kwargs; render() reconciles the pair before it reaches the template.
+        import tempfile
+
+        from serve.frontend import ChatTemplate
+        src = (
+            "{%- set enable_thinking = enable_thinking | default(none) -%}"
+            "{%- set reasoning_effort = reasoning_effort | default(none) -%}"
+            "{%- if enable_thinking is none -%}"
+            "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}"
+            "{%- elif enable_thinking -%}"
+            "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}"
+            "{%- else -%}"
+            "{%- if reasoning_effort is not none and reasoning_effort != 'off' -%}"
+            "{{- raise_exception('Conflicting thinking settings: enable_thinking=false with reasoning_effort=' "
+            "~ reasoning_effort ~ '.') -}}"
+            "{%- endif -%}{%- set effort = 'off' -%}{%- endif -%}"
+            "{{- '<|im_start|>system\\nReasoning effort is set to ' + effort + '.' -}}"
+            "{%- for m in messages -%}{{- '<|im_start|>' + m.role + '\\n' + m.content + '<|im_end|>\\n' -}}{%- endfor -%}"
+            "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- endif -%}")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "chat_template.jinja"
+            p.write_text(src, encoding="utf-8")
+            tpl = ChatTemplate(p)
+            out = tpl.render([{"role": "user", "content": "hi"}], reasoning_effort="low", enable_thinking=False)
+            self.assertIn("Reasoning effort is set to off.", out)      # thinking off carries no effort
+            out = tpl.render([{"role": "user", "content": "hi"}], reasoning_effort="low")
+            self.assertIn("Reasoning effort is set to low.", out)      # thinking on keeps the client's effort
+        # what produces the pair: a forced tool call (thinking off) with the client's effort still set
+        svc, seen = self.make_svc()
+        _, thinking, _ = svc.prepare([{"role": "user", "content": "fix it"}], [{"name": "edit", "parameters": {}}],
+                                     {"_force_tool": "", "reasoning_effort": "low"}, 8192, api="openai")
+        self.assertFalse(thinking)
+        self.assertIs(seen["kwargs"].get("enable_thinking"), False)
+        self.assertEqual(seen["kwargs"].get("reasoning_effort"), "low")
+
     def test_tool_continuation_detection(self):
         call = {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "bash"}}]}
         self.assertTrue(tool_continuation([call, {"role": "tool", "content": "done"}]))

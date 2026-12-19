@@ -130,6 +130,13 @@ class ChatTemplate:
             kwargs["reasoning_effort"] = "low" if off else level if level in ("low", "high") else "max"
         elif kwargs.get("reasoning_effort") in QWEN_EFFORT and not self.deepseek:
             kwargs["reasoning_effort"] = QWEN_EFFORT[kwargs["reasoning_effort"]]
+        if not self.glm_effort and kwargs.get("enable_thinking") is False:
+            # Qwen4's template contract: enable_thinking=false with any reasoning_effort other than "off" raises
+            # ("Conflicting thinking settings").  A server policy that forces thinking off - a required tool call's
+            # prefill, a step with MNTQ_HARNESS_STEP_THINK=0 - sets the flag while the client's own effort (or the run
+            # config's) may still be in the kwargs; drop it here and the template writes effort "off" instead of
+            # failing the request.
+            kwargs.pop("reasoning_effort", None)
         if add_generation_prompt and not self.glm_effort:
             # The parser treats a generated turn as reasoning unless explicitly disabled. Pass
             # that same default to templates which use enable_thinking; templates which ignore it
