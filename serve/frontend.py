@@ -58,6 +58,10 @@ class ChatTemplate:
         # GLM's own (low / high / max, or thinking off: the think block closed the way the template writes a turn
         # without reasoning).  Another model's template gets them in its own words (Qwen: low / medium / xhigh).
         self.glm_effort = "reasoning_effort in ['low', 'high']" in self.source
+        # Qwen4's template: reasoning_effort in (xhigh, high, low, off) only - a client's OpenAI "medium" (or
+        # "max" / "minimal" / anything else) raises in the template and drops the request; render() maps those
+        # spellings onto its words first.
+        self.qwen4_effort = "reasoning_effort not in ('xhigh', 'high', 'low', 'off')" in self.source
         # DeepSeek-V4.1 (tools/ds4/chat_template.jinja): the levels by their own names (its budgets 50 / 75 / 100), tool
         # calls in DSML (OutputParser(dsml=True) reads them)
         self.deepseek = "｜DSML｜" in self.source
@@ -72,6 +76,21 @@ class ChatTemplate:
         # what llama.cpp hands it); templates that iterate the mapping (GLM's) need the parsed dict instead.
         self.string_tool_args = ("tool_call.arguments is string" in self.source
                                  and "were passed as a JSON string" not in self.source)
+
+    def _render_safe(self, messages, tools, add_generation_prompt, kwargs) -> str:
+        """The template render, with one retry without reasoning_effort: a template whose effort contract this
+        build did not normalize for (a new harness spelling, a template update) must fall back to its own
+        default level, never fail the request.  Any other template error still propagates (and the server
+        answers it as a 400)."""
+        try:
+            return self.template.render(messages=messages, tools=tools,
+                                        add_generation_prompt=add_generation_prompt, **kwargs)
+        except jinja2.TemplateError as e:
+            if "reasoning_effort" in kwargs and "effort" in str(e):
+                kwargs = {k: v for k, v in kwargs.items() if k != "reasoning_effort"}
+                return self.template.render(messages=messages, tools=tools,
+                                             add_generation_prompt=add_generation_prompt, **kwargs)
+            raise
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
@@ -121,13 +140,22 @@ class ChatTemplate:
                 kwargs["reasoning_effort"] = level
             # (its template reads tool.function: the server's flat tools go back into OpenAI's form)
             tools = [t if "function" in t else {"type": "function", "function": t} for t in tools or []] or None
-            return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
-                                        **kwargs)
+            return self._render_safe(messages, tools, add_generation_prompt, kwargs)
         off = False
         if self.glm_effort:
             off = kwargs.pop("enable_thinking", True) is False
             level = kwargs.pop("reasoning_effort", None)
             kwargs["reasoning_effort"] = "low" if off else level if level in ("low", "high") else "max"
+        if kwargs.get("reasoning_effort") == "minimal":   # OpenAI's smallest: every template here calls it low
+            kwargs["reasoning_effort"] = "low"
+        if self.qwen4_effort:
+            lvl = kwargs.get("reasoning_effort")
+            if lvl == "medium":
+                kwargs["reasoning_effort"] = "high"
+            elif lvl == "max":
+                kwargs["reasoning_effort"] = "xhigh"
+            elif lvl is not None and lvl not in ("xhigh", "high", "low", "off"):
+                kwargs["reasoning_effort"] = "high"
         elif kwargs.get("reasoning_effort") in QWEN_EFFORT and not self.deepseek:
             kwargs["reasoning_effort"] = QWEN_EFFORT[kwargs["reasoning_effort"]]
         if not self.glm_effort and kwargs.get("enable_thinking") is False:
@@ -142,8 +170,7 @@ class ChatTemplate:
             # that same default to templates which use enable_thinking; templates which ignore it
             # remain unchanged.
             kwargs["enable_thinking"] = kwargs.get("enable_thinking") is not False
-        out = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
-                                   **kwargs)
+        out = self._render_safe(messages, tools, add_generation_prompt, kwargs)
         if off and add_generation_prompt and out.endswith("<think>"):
             out += "</think>"
         if self.forced_thinking and add_generation_prompt and kwargs.get("enable_thinking") is False and \
@@ -202,14 +229,18 @@ def effort_name(value) -> str | None:
 
 
 def effort_kwargs(value) -> dict:
-    """A reasoning effort as given by a client -> the template's kwargs.  Unknown values are a 400, not a crash."""
-    if value is None or value == "":
+    """A reasoning effort as given by a client -> the template's kwargs.  Never raises: harness agents spell
+    this field every way imaginable ("medium", "MAX", 3, true, an object), and an unrecognized spelling must
+    degrade to the middle-high level, not drop the request - the templates' own contracts differ again."""
+    if value is None or value == "" or value is True:
         return {}
     if value is False:
         return {"enable_thinking": False}
+    if isinstance(value, (int, float)):
+        return {"enable_thinking": False} if value <= 0 else {"reasoning_effort": "high"}
     key = str(value).strip().lower()
     if key not in EFFORT:
-        raise ValueError(f"unknown reasoning effort {value!r}: use {EFFORT_WORDS}")
+        return {"reasoning_effort": "high"}
     level = EFFORT[key]
     if level is None:
         return {"enable_thinking": False}
@@ -218,13 +249,12 @@ def effort_kwargs(value) -> dict:
 
 
 def deepseek_effort_kwargs(value) -> dict:
-    """DeepSeek's 1..100 budget, retaining the existing named effort aliases."""
+    """DeepSeek's 1..100 budget, retaining the existing named effort aliases.  Clamps instead of raising, for
+    the same reason effort_kwargs never raises: a harness's out-of-range or oddly-typed effort must not crash."""
     if type(value) is int:
-        if not 1 <= value <= 100:
-            raise ValueError("DeepSeek reasoning_effort must be in [1, 100]")
-        return {"reasoning_effort": value}
+        return {"reasoning_effort": max(1, min(100, value))}
     if value is not None and value is not False and not isinstance(value, str):
-        raise ValueError("DeepSeek reasoning_effort must be an integer in [1, 100] or a named effort")
+        return effort_kwargs(value)
     return effort_kwargs(value)
 
 

@@ -9,7 +9,7 @@ import {S, confirmDialog, emit, toast} from "./state.js";
 import {newChat} from "./chats.js";
 import {setSide, showView} from "./sidebar.js";
 import {GLM_KV_BYTES, ctxHint, ctxStopsIn, loadCtxInfo} from "./server.js";
-import {CtxSlider, Icon, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
+import {CtxSlider, Icon, Menu, MenuItem, MenuLabel, MenuSep, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 
 // the page's own state (beside S: nothing else reads it but the model menu's count)
 export const MS = {data: null, err: null, details: {}, edit: null, draft: null, tab: 0, preview: null,
@@ -18,7 +18,8 @@ export const MS = {data: null, err: null, details: {}, edit: null, draft: null, 
                    mtpFor: null, mtpJob: null, mtpPicking: false, mtpPath: null, mtpErr: null, mtpApplying: false,
                    visionFor: null, visionJob: null, visionPicking: false, visionPath: null, visionErr: null,
                    visionApplying: false,
-                   dflashJob: null, dflashPicking: false, dflashPath: null, dflashErr: null, dflashApplying: false};
+                   dflashJob: null, dflashPicking: false, dflashPath: null, dflashErr: null, dflashApplying: false,
+                   draftMenu: null, draftKindStep: false};
 
 export async function loadModels() {
   try {
@@ -47,7 +48,7 @@ function saidDeleted(x) {
 const MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 const titleOf = (m) => m.model_label || `${modelName(m.model)} ${m.quant}`.trim();   // (the model as users see it,
                                                      // from its GGUF: "SignOfFour Coder · Q4_K_M"; else the engine's name)
-const DRAFTS = {mtp: "MTP", dflash2: "DFlash2", dspark: "DSpark", none: "off"};
+const DRAFTS = {mtp: "MTP", "mtp-in": "MTP-In", dflash2: "DFlash", dspark: "DSpark", none: "Off"};
 const size = (b) => (b >= 1e8 ? `${fmt(b / 1e9, b < 1e10 ? 1 : 0)} GB` : null);
 const setUpOn = (w) => {
   const d = w ? new Date(String(w).replace(" ", "T")) : null;
@@ -433,7 +434,11 @@ function mm3Fields(m, d, s, ch, images, gpus) {
 const QWEN_KV = [{id: "fp16", label: "FP16", bytes: 26112}, {id: "int8", label: "INT8", bytes: 14208},
                  {id: "k8v4", label: "K8 V4", bytes: 11328}, {id: "q4_0", label: "Q4_0", bytes: 8448}];
 function qwenFields(m, d, s, ch, gpus) {
-  const mtp = m.choices.draft.includes("mtp");
+  const mtpIn = m.choices.draft.includes("mtp-in");               // (the model file's own NextN block)
+  const mtp = m.choices.draft.includes("mtp");                    // (an external MTP GGUF, built into the pack)
+  const mtpAny = mtpIn || mtp;                                    // (settings show one MTP: the built source, whichever it is)
+  const mtpKind = ["mtp-in", "mtp"].includes(d.draft) ? d.draft
+    : (m.mtp_source || {}).active === "external" ? "mtp" : "mtp-in";
   const dflash = m.choices.draft.includes("dflash2");            // (the CUDA / HIP engine's DFlash2 pack drafter, --draft dflash2)
   const ggml = ["metal", "cpu", "vulkan"].includes(m.backend);   // (the ggml builds draft with the GGUF's own NextN block)
   const kv = QWEN_KV.find((f) => f.id === d.kv) || QWEN_KV[0];
@@ -446,24 +451,18 @@ function qwenFields(m, d, s, ch, gpus) {
         hint=${m.choices.images ? "Reads images in chats: the image encoder starts when a picture arrives, no VRAM kept for it. Off reads text only."
           : "This model was set up without its image encoder: the setup adds it."}>
         <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
-      html`<${Row} label="Drafting" flag=${dflash ? "--draft" : (ggml ? "MNTQ_GLM_MTP_DECODE" : "--mtp-max-t")} changed=${ch("draft", "mtp_drafts", "dflash_drafts", "draft_conf")}
-        hint=${dflash ? "MTP is the model's own draft block. DFlash2 is a separate block-diffusion drafter (.pack, --draft dflash2): it drafts several tokens a round for the model to check (the same answers). DFlash2 drafts for one answer at a time."
-          : mtp ? (ggml ? "The model file's own MTP (NextN) block drafts a few tokens for the model to check: the same answer. Off keeps the block out of the engine, its memory left to the expert pool."
-          : "The model's own MTP block drafts a few tokens for the model to check: the same answer. Off keeps it loaded with its drafts off. The setup measures which is faster on this PC.")
-          : (ggml ? "This model file carries no MTP (NextN) block: there is nothing to draft with."
-          : "This pack has no MTP drafter: the setup builds it from the model file.")}
-        below=${d.draft === "mtp" ? html`<div class="mdl-sub"><span>Drafts a round${ggml ? " (MNTQ_GLM_MTP_DRAFT)" : ""}</span>
+      html`<${Row} label="Drafting" flag=${d.draft === "dflash2" ? "--draft" : (ggml ? "MNTQ_GLM_MTP_DECODE" : "--mtp-max-t")} changed=${ch("draft", "mtp_drafts", "dflash_drafts", "dflash_kind", "draft_conf")}
+        hint="Off drafts nothing. MTP is the model's draft block (its own NextN block, or an external MTP file chosen with the Draft button - switching between them rebuilds it there); DFlash is a separate block-diffusion drafter - a .pack or a .gguf - drafting several tokens a round for the model to check (the same answers)."
+        below=${["mtp-in", "mtp"].includes(d.draft) ? html`<div class="mdl-sub"><span>Drafts a round${ggml ? " (MNTQ_GLM_MTP_DRAFT)" : ""}</span>
           <${Stepper} label="Drafts a round" value=${d.mtp_drafts} min=${1} max=${8}
             on=${(v) => setDraft({mtp_drafts: v})}/><//>`
           : d.draft === "dflash2" ? html`<div class="mdl-sub"><span>Drafts a round (--spec)</span>
           <${Stepper} label="Drafts a round" value=${d.dflash_drafts} min=${1} max=${7}
             on=${(v) => setDraft({dflash_drafts: v})}/><//>` : null}>
-        ${dflash
-          ? html`<${Seg} label="Drafting" value=${d.draft}
-              options=${[...(mtp ? [{id: "mtp", label: "MTP"}] : []), {id: "dflash2", label: "DFlash2"}, {id: "none", label: "Off"}]}
-              onChange=${(v) => setDraft({draft: v})}/>`
-          : html`<${Switch} label="Drafting" on=${d.draft === "mtp"} disabled=${!mtp}
-              onChange=${(v) => setDraft({draft: v ? "mtp" : "none"})}/>`}<//>`,
+        <${Seg} label="Drafting" value=${["mtp-in", "mtp"].includes(d.draft) ? "mtp" : d.draft}
+          options=${[{id: "none", label: "Off"}, ...(mtpAny ? [{id: "mtp", label: "MTP"}] : []),
+            ...(dflash ? [{id: "dflash2", label: "DFlash"}] : [])]}
+          onChange=${(v) => setDraft({draft: v === "mtp" ? mtpKind : v})}/><//>`,
       html`<${Row} label="Prompt lookup" flag="--suffix-draft" changed=${ch("prompt_lookup")}
         hint="Where the answer repeats earlier text (code edits, quotes), the words that followed it there are checked as drafts: the same answer, often much faster. Off: --suffix-draft 0.">
         <${Switch} label="Prompt lookup" on=${d.prompt_lookup} onChange=${(v) => setDraft({prompt_lookup: v})}/><//>`]},
@@ -1059,7 +1058,8 @@ function MtpDialog() {
         <button type="button" class="icon-btn dialog__close" aria-label=${(busy || dBusy) ? "Hide" : "Close"}
           onClick=${closeMtp}><${Icon} name="close"/></button></div>
       <div class="dialog__body">
-        <p><b>${titleOf(m)}</b> drafts with MTP.</p>
+        <p><b>${titleOf(m)}</b> drafts with MTP-In (the model file's own NextN block), MTP (an external file, below),
+          DFlash (.pack or .gguf, below), or not at all - the same four choices as Settings &gt; Drafting.</p>
         <p class="mdl-dl__txt" role="status">Active now: <b>${active}</b></p>
         ${busy ? html`<div class="mdl-mtp__status" role="status" aria-live="polite"><${Spin}/><span>${mtpStageText(activeJob)}</span></div>
           ${activeJob ? AddBar(activeJob, "MTP drafter") : null}
@@ -1241,17 +1241,64 @@ function VisionDialog() {
     </div></div>`;
 }
 
+// The card front's Draft chip dropdown: exactly four items - Off / MTP-In / MTP / DFlash. Off and MTP-In
+// apply as settings at once; MTP opens the file picker (choose an external MTP .gguf, then it rebuilds);
+// DFlash opens the file picker (choose a .pack or a .gguf, then it applies). The Draft dialog's pickers
+// are the same flows, kept for the running build/revert jobs it shows.
+async function applyDraftChip(m, patch) {
+  MS.draftMenu = null; MS.draftKindStep = false; emit();
+  if (m.running && MS.data.restarts) {
+    const ok = await confirmDialog(`Restart ${titleOf(m)} with this drafting?`,
+      `<p>Mantiq saves the drafting into <code>${esc(m.file)}</code> and loads the model again with it. That takes a few minutes.</p>` +
+      `<ul><li>Your chats stay here; the next answer reads the chat again.</li>` +
+      `<li>Apps using the API get a “try again” until it is back.</li></ul>`, "Change and restart");
+    if (!ok) return;
+  }
+  const settings = toSend({...JSON.parse(JSON.stringify(m.settings)), ...patch});
+  try {
+    const out = await api("api/models/settings", {method: "POST", body: {file: m.file, settings}});
+    if (out.restarts) { watchRestart({why: "settings", file: m.file, name: titleOf(m)}); return; }
+    toast("success", "Drafting changed", m.running
+      ? `Saved into ${m.file}. It applies from Mantiq's next start.`
+      : `Saved into ${m.file}. ${titleOf(m)} starts with it when you switch to it.`, 8000);
+    loadModels();
+  } catch (e) {
+    toast("error", "Drafting not changed", e.message, 12000);
+  }
+  emit();
+}
+
+// MTP from the front dropdown: pick the external .gguf, then build it (the Draft dialog's flow, without
+// opening the dialog). Cancelling the picker changes nothing.
+async function pickMtpChip(m) {
+  MS.draftMenu = null; MS.draftKindStep = false; emit();
+  MS.mtpPath = null;
+  await pickMtp(m);
+  if (MS.mtpErr) { toast("error", "MTP file not chosen", MS.mtpErr, 12000); return; }
+  if (MS.mtpPath) { await applyMtp(m, false); if (MS.mtpErr) toast("error", "MTP not changed", MS.mtpErr, 12000); }
+}
+// DFlash from the front dropdown: pick the drafter file (.pack DF2P or legacy .gguf), then apply it.
+async function pickDflashChip(m) {
+  MS.draftMenu = null; MS.draftKindStep = false; emit();
+  MS.dflashPath = null;
+  await pickDflash(m);
+  if (MS.dflashErr) { toast("error", "DFlash file not chosen", MS.dflashErr, 12000); return; }
+  if (MS.dflashPath) { await applyDflash(m, false); if (MS.dflashErr) toast("error", "DFlash not changed", MS.dflashErr, 12000); }
+}
+
 // ------------------------------------------------------------------ a model's card
 function Card({m}) {
+  const draftBtn = useRef(null);
   const s = m.settings, open = !!MS.details[m.file], editing = MS.edit === m.file, r = MS.restart;
   const stopping = m.running && r && r.why === "switch", restarting = m.running && r && r.why === "settings";
   const loading = r && r.why === "switch" && r.file === m.file;
   const mtps = m.mtp_source || {};
+  const draftGgml = ["metal", "cpu", "vulkan"].includes(m.backend);   // (the ggml builds have no DFlash)
   const vs = m.vision_source || {};
   const dfs = m.dflash_source || {};
-  const draftValue = s.draft === "dflash2" ? (dfs.label ? `DFlash2 · ${dfs.label}` : "DFlash2")
-    : s.draft === "mtp" ? (mtps.active === "external" ? `MTP · ${mtps.label}`
-      : mtps.active === "infile" ? "MTP · In-file" : "MTP") : DRAFTS[s.draft] || s.draft;
+  const draftValue = s.draft === "dflash2" ? (dfs.label ? `DFlash · ${dfs.label}` : "DFlash")
+    : s.draft === "mtp" ? (mtps.active === "external" ? `MTP · ${mtps.label}` : "MTP")
+    : s.draft === "mtp-in" ? "MTP-In" : DRAFTS[s.draft] || s.draft;
   const imagesValue = s.images ? (vs.active === "encoder" ? `on · ${vs.label}` : "on") : "off";
   const chips = [["Context", ctxfmt(s.context)], ["Draft", draftValue], ["GPUs", s.gpus.join(", ") || "–"],
                  ["Images", imagesValue], ...(s.parallel > 1 ? [["At once", String(s.parallel)]] : [])];
@@ -1270,9 +1317,24 @@ function Card({m}) {
         : !m.ok ? html`<span class="pill pill--warn" title=${m.missing || ""}>${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span>`
         : html`<button type="button" class="btn btn--secondary btn--sm" disabled=${!!r} onClick=${() => switchTo(m)}><${Icon} name="swap" sm/>Switch to this</button>`}
     </div>
-    <div class="mdl-chips">${chips.map(([k, v]) => k === "Draft" && (mtps.can_change || dfs.can_change)
-      ? html`<button type="button" class="mdl-chip mdl-chip--btn" title="Choose a drafter (MTP or DFlash2)"
-          aria-haspopup="dialog" onClick=${() => openMtp(m)}><span>${k}</span><b>${v}</b></button>`
+    <div class="mdl-chips">${chips.map(([k, v]) => k === "Draft" && m.family === "qwen"
+      ? html`<span><button type="button" ref=${draftBtn} class="mdl-chip mdl-chip--btn" title="Drafting: Off, MTP-In, MTP or DFlash"
+          aria-haspopup="menu" aria-expanded=${String(MS.draftMenu === m.file)}
+          onClick=${() => { MS.draftKindStep = false; MS.draftMenu = MS.draftMenu === m.file ? null : m.file; emit(); }}><span>${k}</span><b>${v} ▾</b></button>
+        <${Menu} open=${MS.draftMenu === m.file} label="Drafting" align="left" anchor=${draftBtn}
+          onClose=${() => { MS.draftMenu = null; MS.draftKindStep = false; emit(); }}>
+          <${MenuItem} label="Off" sub="no drafts" checked=${s.draft === "none"}
+            onClick=${() => applyDraftChip(m, {draft: "none"})}/>
+          ${m.choices.draft.includes("mtp-in") || mtps.infile ? html`<${MenuItem} label="MTP-In" sub="the model file's own NextN block"
+            checked=${s.draft === "mtp-in"}
+            onClick=${async () => { MS.draftMenu = null; emit();
+              if (mtps.active === "external") await applyMtp(m, true);   // rebuild from the in-file block
+              else await applyDraftChip(m, {draft: "mtp-in"}); }}/>` : null}
+          <${MenuItem} label="MTP" sub=${mtps.active === "external" ? (mtps.label || "external file") : "choose a .gguf, then rebuild"}
+            checked=${s.draft === "mtp"} onClick=${() => pickMtpChip(m)}/>
+          ${draftGgml ? null : html`<${MenuItem} label="DFlash" sub=${s.draft === "dflash2" ? ((s.dflash_kind === "gguf" ? ".gguf" : ".pack") + " drafter") : "choose a .pack or .gguf"}
+            checked=${s.draft === "dflash2"} onClick=${() => pickDflashChip(m)}/>`}
+        <//></span>`
       : k === "Images" && vs.can_change
       ? html`<button type="button" class="mdl-chip mdl-chip--btn" title="Choose an image encoder (mmproj)"
           aria-haspopup="dialog" onClick=${() => openVision(m)}><span>${k}</span><b>${v}</b></button>`

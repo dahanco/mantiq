@@ -31,19 +31,25 @@ Qwen4/RadixArk packs default to block-input), overridable with `--draft-tap`.
 
 Wiring (`--draft dflash2 --draft-model PACK`, `--draft-conf`, `--draft-fallback mtp|none`,
 `--mtp-draft-vocab`; default fallback none = solo, no MTP layer loaded, as Flash2): the pack loads
-before the prompt read (the prompt is then read through verify windows — a batched read captures
-no taps, the same trade the GGUF drafter makes), binds after `ver.init`, and drafts in
+before the prompt read, binds after `ver.init`, and drafts in
 `draft_after_commit`'s place from the committed window's taps. Window size by cumulative selector
 probability (`--draft-conf`) else `--spec-min-p`. Suffix lookup is deferred to the pack in this
 port. All three loops are wired: CLI, the artifact serve loop, and the repl/rows loop that
 `--serve` on a native pack actually routes to (`native_serve`). In the browser it is selected
-like any other drafter: Models page (or Settings > Model) > Drafting > DFlash2 - the settings
+like any other drafter: the model card's front Draft chip is a four-item dropdown - Off / MTP-In /
+MTP / DFlash (MTP-In = the model file's own NextN block; choosing MTP opens the file picker for an
+external MTP .gguf and rebuilds, choosing DFlash opens the picker for a .pack or .gguf) - and
+Settings > Model shows the same choices reduced to Off / MTP / DFlash - the settings
 writer (`serve/models.py`) discovers the pack beside the model (`Dflash/dflash2-q4_0-sel4.pack`
 under the installer's models folder, or the Flash2 release's `models/qwen4/dflash2/`) and writes
 `--draft dflash2 --draft-model <pack> --draft-conf 0.7 --spec 8`, plus `--mtp-draft-vocab` when
 one is found; the Draft dialog's file picker accepts the same `.pack`. The serve/repl loops call
 `begin_request` per turn (ring-log rebuild over the resume point; a cold ring only costs draft
-quality, never correctness) and `note_rows` on every committed window. A mid-request draft
+quality, never correctness) and `note_rows` on every committed window. The prompt reads **batched**
+with DF2 on: `Prefill::set_taps` captures the tapped layers during the chunked read (block-input at
+the HC read, output at the half-1 write) and hands each chunk to the drafter's `context()` — measured
+on an 8,000-token serve prompt: 7.9 s (~1000 tok/s) instead of ~59 s through verify windows, with
+acceptance unchanged (71/74 that turn, 11/12 on the resume turn). A mid-request draft
 failure kills the drafter for the server and the MTP drafts from there on; the turn is never lost.
 
 Measured on this machine (RTX 3070 8 GB, Qwen4 UD-IQ1_S `pack-orig`, 199-token prompt, greedy,

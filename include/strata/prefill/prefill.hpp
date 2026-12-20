@@ -92,6 +92,19 @@ public:
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
     std::function<bool()> should_stop;
 
+    /// DFlash2 prompt taps (single stage only): before `run`, ask for the tapped layers' tensors
+    /// (`layers` = the pack's requested target ids, in pack order; `block_input`: each id names the block
+    /// input of the layer after it - see core/tap_plan.hpp - else the layer's completed output). Rows at
+    /// positions >= `first_pos` are captured per chunk into a [rows][layers][n_embd] device buffer (sized
+    /// to the chunk, `cap_rows` is advisory) and handed to `on_taps(taps, rows, first row position, err)`
+    /// after the chunk, with this path's stream synchronized; the callback runs on the caller's thread and
+    /// must be done with the buffer before it returns. `clear_taps` drops the request and the buffer.
+    void set_taps(const std::vector<int>& layers, int64_t first_pos, int64_t cap_rows, bool block_input = false) {
+        tap_layers_ = layers; tap_first_ = first_pos; tap_cap_ = cap_rows; tap_block_ = block_input;
+    }
+    void clear_taps();
+    std::function<bool(const float* taps, int64_t rows, int64_t pos0, std::string& err)> on_taps;
+
     /// The vision path: HOST rows (n_embd floats) indexed by absolute position, read in place of the token
     /// embedding where non-null (an image's <|image_pad|> cells).  Null (default): every position embeds its token.
     const float* const* embd_rows = nullptr;
@@ -111,6 +124,11 @@ private:
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
     bool drain_pipe(std::string& err);  // waits for the chunks handed on to the later stages
     bool carve(std::size_t T, void* alloc);   // the device buffers of a chunk (prefill.cpp's Alloc)
+    // DFlash2 prompt taps (set_taps): the requested ids and the staging buffer (rows x tapped layers x n_embd)
+    bool tap_block_ = false;
+    std::vector<int> tap_layers_;
+    int64_t tap_first_ = 0, tap_cap_ = 0, tap_alloc_rows_ = 0;
+    float* tap_dev_ = nullptr;
     struct Impl;
     std::unique_ptr<Impl> impl_;
     PrefillStats stats_;

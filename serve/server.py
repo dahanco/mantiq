@@ -1242,8 +1242,9 @@ class StrataEngine:
     multi = 0         # READY ... multi=<n> (set per start; the class default for engines built without __init__)
 
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
-                 env: dict | None = None):
+                 env: dict | None = None, required: bool = True):
         self.spawn = (exe, list(args), cwd, log, env)   # to start it again after it died (issue #27)
+        self.start_error = None   # (required=False: why the start failed, the object still built - see below)
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
         self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
         self.log_path = log
@@ -1301,7 +1302,17 @@ class StrataEngine:
                 break
         loading.set()
         if self.max_context <= 0:
-            raise RuntimeError("the engine exited before it was ready" + (f" (see {log})" if log else ""))
+            msg = "the engine exited before it was ready" + (f" (see {log})" if log else "")
+            if required:
+                raise RuntimeError(msg)
+            # required=False (the dashboard's own start): keep the object - spawn/info/proc are set, alive()
+            # reads False on the dead process, and ensure_engine/restart() tries the start again on the next
+            # request - so a failed start (a context the card cannot hold) leaves the dashboard up with the
+            # settings fixable, instead of the process dying on a traceback.
+            self.start_error = msg
+            self.lines: queue.Queue = queue.Queue()
+            threading.Thread(target=self._pump, daemon=True).start()
+            return
         # (from PR #41, midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
         # report their own version (INFO engine=, 0.1.8+) win, the manifest stays the fallback for older ones
         if self.info.get("engine"):
@@ -7628,6 +7639,12 @@ def make_handler(svc: Service):
                     self._fail(500, "server_error", f"{type(e).__name__}: {e}")
                 except OSError:
                     self.close_connection = True   # the peer is gone; nothing more can be sent
+            except Exception as e:   # noqa: BLE001 - anything else a request can raise (a template's contract, a harness's odd field): answer 500, never drop the connection - Mantiq stays up
+                traceback.print_exc()
+                try:
+                    self._fail(500, "server_error", f"{type(e).__name__}: {e}")
+                except OSError:
+                    self.close_connection = True
 
         def _props(self):
             model = parse_qs(urlsplit(self.path).query).get("model", [svc.model])[0]
@@ -7908,7 +7925,12 @@ def make_handler(svc: Service):
                 return
             if not req.get("path") and not req.get("off"):
                 try:
-                    self._json(200, {"path": model_add.pick_gguf(title="Choose a DFlash2 drafter (.pack or GGUF)")})
+                    self._json(200, {"path": model_add.pick_gguf(
+                        title="Choose a DFlash2 drafter (.pack or GGUF)",
+                        filetypes=[("DFlash2 drafter (.pack or .gguf)", "*.pack *.gguf"),
+                                   ("DF2P pack (.pack)", "*.pack"),
+                                   ("DFlash2 GGUF (.gguf)", "*.gguf"),
+                                   ("All files", "*.*")])})
                 except (ValueError, OSError) as e:
                     self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
@@ -9048,8 +9070,13 @@ def main() -> int:
         if len(gpu_list(cfg)) > 1:
             print(f"[mntq] layer split across GPUs {gpu_list(cfg)} ({cfg.get('layer_split') or 'auto'})", flush=True)
         t0 = time.time()
-        engine = StrataEngine(cfg["exe"], engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env)
+        engine = StrataEngine(cfg["exe"], engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env,
+                              required=False)
         engine.load_s = round(time.time() - t0, 1)      # (the dashboard's estimate of a reload: this start's time)
+        if getattr(engine, "start_error", None):
+            print(f"[mntq] ERROR: {engine.start_error}. The dashboard stays up - fix the settings (for a long "
+                  "context: KV streaming, or a smaller context) and load the model again; every attempt retries "
+                  "the start. The engine's own lines are in its log.", flush=True)
         warn_tight_ram(engine.info.get("arena_mib"))
         if vision is None and not vcfg and engine.info.get("vision") == "ds4":
             # DeepSeek-V4.1: the engine's own vision tower (the checkpoint's); the server resizes the pictures

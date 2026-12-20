@@ -19,6 +19,10 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/native_head.hpp"
+#include "strata/core/tap_plan.hpp"
+#if defined(STRATA_HAVE_DFLASH2)
+#include "strata/kernels/dflash2.hpp"  // df2_tap_rows (the prompt taps)
+#endif
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
@@ -434,7 +438,26 @@ strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, co
 }  // namespace
 
 Prefill::Prefill() : impl_(new Impl) {}
+
+void Prefill::clear_taps() {
+    if (tap_dev_ != nullptr) {
+        if (impl_) cudaSetDevice(impl_->device);
+        cudaFree(tap_dev_);
+        tap_dev_ = nullptr;
+    }
+    tap_alloc_rows_ = 0;
+    tap_layers_.clear();
+    tap_first_ = tap_cap_ = 0;
+    tap_block_ = false;
+    on_taps = nullptr;
+}
+
 Prefill::~Prefill() {
+    if (tap_dev_ != nullptr) {
+        if (impl_) cudaSetDevice(impl_->device);
+        cudaFree(tap_dev_);
+        tap_dev_ = nullptr;
+    }
     if (!impl_) return;
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
@@ -1129,6 +1152,31 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     core::SessionState& ss = *m.ss;
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
+    // DFlash2 prompt taps (set_taps): single stage only - the taps are gathered into one device buffer and
+    // handed on whole per chunk; a stage of a split sees only its layers (the verifier gathers those).
+    const bool tap_req = !tap_layers_.empty();
+    std::vector<int> tap_local;
+    std::vector<int64_t> tap_slot;
+    if (tap_req) {
+#if defined(STRATA_HAVE_DFLASH2)
+        const int64_t LEe = LE < 0 ? (int64_t) g.n_layers : LE;
+        if (!on_taps) { err = "prefill: the DFlash2 prompt taps need an on_taps callback"; return false; }
+        if (LB != 0 || LEe != (int64_t) g.n_layers || next_ != nullptr || hand_in_ != nullptr) {
+            err = "prefill: the DFlash2 prompt taps are a single-stage read (no layer split)";
+            return false;
+        }
+        tap_local = core::tap_plan::stage_layers(tap_layers_,
+                            tap_block_ ? core::tap_plan::Style::BlockInput : core::tap_plan::Style::Output,
+                            (int) LB, (int) LEe, (int) g.n_layers);
+        if (tap_local.empty()) { err = "prefill: the DFlash2 pack has no usable tap layers for this model"; return false; }
+        tap_slot.assign((size_t) g.n_layers, -1);
+        for (int64_t k = 0; k < (int64_t) tap_local.size(); ++k) tap_slot[(size_t) tap_local[(size_t) k]] = k;
+#else
+        (void) tap_local; (void) tap_slot;
+        err = "prefill: the DFlash2 prompt taps need a build with the DFlash2 kernels";
+        return false;
+#endif
+    }
     // The next stage reads chunk c on a thread while this one reads chunk c + 1.  The first stage of the chain (the
     // one `run` is called on from outside) waits for all of them before it returns, an early return too, before
     // anything they read goes away; a later stage, called once per chunk by the one before it, returns as soon as it
@@ -1219,6 +1267,21 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         if (std::getenv("STRATA_TRACE")) { std::fprintf(stderr, "mntq trace: prompt chunk %lld of %lld\n", (long long) c0, (long long) n); std::fflush(stderr); }
         const int64_t T = std::min(m.T, n - c0), p0 = pos0 + c0;
+        // DFlash2 taps: this chunk's tapped rows are [tap_t0, T) (positions >= tap_first_), staged from row 0
+        const int64_t tap_t0 = tap_req ? std::clamp(tap_first_ - p0, (int64_t) 0, T) : T;
+        const int64_t tap_rows = T - tap_t0;
+#if defined(STRATA_HAVE_DFLASH2)
+        if (tap_req && tap_rows > tap_alloc_rows_) {
+            if (tap_dev_ != nullptr) cudaFree(tap_dev_);
+            tap_dev_ = nullptr;
+            tap_alloc_rows_ = 0;
+            if (cudaMalloc((void**) &tap_dev_, (size_t) tap_rows * tap_local.size() * (size_t) N * sizeof(float)) != cudaSuccess) {
+                err = std::string("prefill: the DFlash2 tap staging does not fit: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            tap_alloc_rows_ = tap_rows;
+        }
+#endif
         ++stats_.chunks;
         pt.mark(kPfStart, cs);
         const auto tsetup = Clock::now();
@@ -1526,6 +1589,15 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 } else if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
                 if (gr_unfused() || prefill_fp32()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
                 else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
+#if defined(STRATA_HAVE_DFLASH2)
+                // DFlash2 block-input tap: the tensor this layer's attention reads (after the HC mix, before
+                // attention) - the same point the verifier's block-input tap reads.
+                if (tap_req && tap_block_ && half == 0 && tap_rows > 0 && l < (int64_t) tap_slot.size() &&
+                    tap_slot[(size_t) l] >= 0)
+                    strata::kernels::df2_tap_rows(m.mixed + (size_t) tap_t0 * N,
+                                                  tap_dev_ + (size_t) tap_slot[(size_t) l] * N,
+                                                  (int64_t) tap_local.size() * N, N, 1, (int) tap_rows, m.cs);
+#endif
 
                 if (half == 0 && !core::is_qsa_layer(g, l)) {
                     // ======================= GDN =======================
@@ -2184,6 +2256,14 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 }
                 if (half == 1 && strata::kernels::cvec().covers(l))   // --control-vector-scaled
                     strata::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
+#if defined(STRATA_HAVE_DFLASH2)
+                // DFlash2 output tap: this layer's completed output (the write above landed in R), mean of streams.
+                if (tap_req && !tap_block_ && half == 1 && tap_rows > 0 && l < (int64_t) tap_slot.size() &&
+                    tap_slot[(size_t) l] >= 0)
+                    strata::kernels::df2_tap_rows(m.R + (size_t) tap_t0 * D,
+                                                  tap_dev_ + (size_t) tap_slot[(size_t) l] * N,
+                                                  (int64_t) tap_local.size() * N, N, (int) HC, (int) tap_rows, m.cs);
+#endif
             }
             // MNTQ_DUMP_R_LAYER (diagnostic): per-layer final residuals of the first chunk at sampled
             // positions (records: int32 layer, int32 pos, D floats) - layer-wise bisect vs the verifier.
@@ -2214,6 +2294,15 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         }
         stats_.tokens += T;
         pt.mark(kPfStart, cs);
+#if defined(STRATA_HAVE_DFLASH2)
+        if (tap_req && tap_rows > 0) {   // hand this chunk's taps on, stream synchronized (the callback consumes them)
+            if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                err = std::string("prefill: the DFlash2 tap sync: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            if (!on_taps(tap_dev_, tap_rows, p0 + tap_t0, err)) return false;
+        }
+#endif
         if (next_ != nullptr) {
             // the rows to the host buffer the next stage read two chunks ago (it has finished: waited below)
             float* h = m.hand[hand_buf];

@@ -8,7 +8,8 @@ A config's settings, as the page shows them (None: the engine's own default, or 
   MiniMax:   parallel, draft ("dspark" | "none"), tp (0: the layers split, no groups), kv_cache, kv_streaming,
              kv_resident, cpu_threads (mntq-mm3 stops at a flag it does not know: only its own are written)
   CYBER-FROST (the `mntq` engine's Qwen path; its server always loads the MTP drafter - "none" is --mtp-max-t 1):
-             draft ("mtp" | "dflash2" | "none"), mtp_drafts (the drafts its MTP offers a round, 1 by default),
+             draft ("none" | "mtp-in" | "mtp" | "dflash2"), mtp_drafts (the drafts its MTP offers a round, 1 by default),
+             dflash_kind ("pack" | "gguf": the DF2P .pack or the legacy DFlash2 GGUF),
              dflash_drafts (the most a DFlash2 round may offer, --spec-draft-n-max, 1..7; 7 = the whole block),
              prompt_lookup (--suffix-draft, the prompt lookup), expert_cache, prefill, kv ("fp16" | "int8" |
              "k8v4" | "q4_0"), ram_gb (the experts' RAM tier, MNTQ_EXPERT_RAM_GB); no images (text only)
@@ -62,8 +63,8 @@ DS4_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "parallel", "draf
             "cpu_threads", "prompt_lookup", "dspark_conf")
 MM3_KEYS = ("context", "images", "gpus", "env", "parallel", "draft", "tp", "kv_cache", "kv_streaming", "kv_resident",
             "cpu_threads", "reserve_gb", "prefill_chunk", "cache_gb", "dspark_conf")
-QWEN_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "draft", "mtp_drafts", "dflash_drafts", "draft_conf",
-             "prompt_lookup", "expert_cache", "prefill", "kv", "ram_gb")
+QWEN_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "draft", "mtp_drafts", "dflash_drafts", "dflash_kind",
+             "draft_conf", "prompt_lookup", "expert_cache", "prefill", "kv", "ram_gb")
 
 
 # ------------------------------------------------------------------ the engine's arguments
@@ -537,14 +538,28 @@ def choices(cfg: dict) -> dict:
         return {"draft": ["dspark", "none"] if ds4_has_drafter(cfg) else ["none"],
                 "images": ds4_has_vision(cfg) or "--vision" not in (cfg.get("args") or [])}
     if family(cfg) == "qwen":                          # (images: the setup's mntq-vision entry, on or kept off)
-        can = (ggml_mtp(cfg) or bool(ggml_mtp_file(cfg))) if ggml(cfg) else qwen_mtp(cfg) is not None
+        # The Drafting dropdown's four ways, in the order the page shows them: Off, MTP-In (the model file's own
+        # NextN block, built into the pack by the setup), MTP (an external MTP GGUF the user chose, likewise
+        # built), DFlash2. Each MTP is offered only when it is the built source today - switching between them
+        # rebuilds the drafter, which the Draft dialog (not a settings save) does.
+        src = mtp_source_info(cfg)
+        opts = ["none"]
+        if src["active"] == "infile" or src["infile"]:
+            opts.append("mtp-in")
+        if src["active"] == "external" or src["external"]:
+            opts.append("mtp")
+        if len(opts) == 1 and not ggml(cfg) and qwen_mtp(cfg) is not None \
+                and flag(cfg.get("args") or [], "--mtp") and flag(cfg.get("args") or [], "--mtp-max-t") != "1":
+            opts.append("mtp-in")   # (already drafting with the built MTP, though its source went unseen)
         # the DFlash2 drafter is the CUDA / HIP engine's alone: the ggml builds draft with the GGUF's own NextN block.
         # (The DF2P .pack is the drafter the page offers; a config already drafting with a --dflash GGUF keeps
         # the choice so its page still saves.)
         dfl = None if ggml(cfg) else (qwen_dflash_pack_file(cfg) or qwen_dflash_file(cfg)
                                       or flag(cfg.get("args") or [], "--dflash")
                                       or flag(cfg.get("args") or [], "--draft-model"))
-        return {"draft": (["mtp"] if can else []) + (["dflash2"] if dfl is not None else []) + ["none"],
+        if dfl is not None:
+            opts.append("dflash2")
+        return {"draft": opts,
                 "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
     f = dflash_file(cfg)
     # ("none" is always offered: the page's Drafting select lists it, and apply() accepts it - a choices list
@@ -588,7 +603,10 @@ def settings_of(cfg: dict) -> dict:
             off = str(mntq_names.lookup(env, "MNTQ_GLM_NO_MTP", "") or "").strip() not in ("", "0")
             # an external MTP GGUF (MNTQ_GLM_MTP_FILE) drafts even where the model file carries no NextN block
             has_draft = ggml_mtp(cfg) or bool(ggml_mtp_file(cfg))
-            out.update(draft="mtp" if has_draft and not off and _int(dec, 1) != 0 else "none",
+            drafting_on = has_draft and not off and _int(dec, 1) != 0
+            out.update(draft=("mtp" if mtp_source_info(cfg)["active"] == "external" else "mtp-in")
+                       if drafting_on else "none",
+                       dflash_kind="pack",
                        mtp_drafts=max(1, min(8, _int(mntq_names.lookup(env, "MNTQ_GLM_MTP_DRAFT"), 1) or 1)),
                        prompt_lookup=_int(flag(args, "--suffix-draft"), 3) != 0)
             return out
@@ -601,8 +619,10 @@ def settings_of(cfg: dict) -> dict:
         #  block, the engine's own default - anything out of range or unset reads as 7.)
         pack_draft = flag(args, "--draft") == "dflash2"
         dflash_drafts = (_int(flag(args, "--spec"), 8) - 1) if pack_draft else (_int(flag(args, "--spec-draft-n-max"), 0) or 0)
+        drafting_on = bool(flag(args, "--mtp")) and flag(args, "--mtp-max-t") != "1"
         out.update(draft="dflash2" if pack_draft or flag(args, "--dflash") else
-                   "mtp" if flag(args, "--mtp") and flag(args, "--mtp-max-t") != "1" else "none",
+                   ("mtp" if mtp_source_info(cfg)["active"] == "external" else "mtp-in") if drafting_on else "none",
+                   dflash_kind="pack" if pack_draft else "gguf",
                    mtp_drafts=max(1, _int(flag(args, "--mtp-max-t"), 2) - 1),
                    dflash_drafts=dflash_drafts if 1 <= dflash_drafts <= 7 else 7,
                    draft_conf=_float(flag(args, "--draft-conf"), 0.7),
@@ -760,11 +780,12 @@ def apply(cfg: dict, settings: dict) -> dict:
     reserve = _num(s, "reserve_mib", 0, 65536, "VRAM kept free") if fam != "minimax" else None
     if fam == "qwen":
         if s.get("draft") not in can["draft"]:
-            raise ValueError("Drafting: this model file carries no MTP (NextN) block"
-                             if s.get("draft") == "mtp" and ggml(cfg)
-                             else "Drafting: this pack has no MTP drafter (the setup builds it)" if s.get("draft") == "mtp"
+            raise ValueError("Drafting: this model file carries no in-file MTP (NextN) block"
+                             if s.get("draft") == "mtp-in" and ggml(cfg)
+                             else "Drafting: this pack has no in-file MTP drafter (the setup builds it)" if s.get("draft") == "mtp-in"
+                             else "Drafting: no external MTP file is set for this model (the Draft button chooses one)" if s.get("draft") == "mtp"
                              else "Drafting: the DFlash2 drafter is not on this PC" if s.get("draft") == "dflash2"
-                             else "Drafting: MTP, DFlash2 or none")
+                             else "Drafting: Off, MTP-In, MTP or DFlash2")
         drafts = int(_num(s, "mtp_drafts", 1, 8, "MTP drafts") or 1)
         if ggml(cfg):
             # the ggml engine reads the GGUF itself: the CUDA engine's --mtp / --mtp-max-t mean nothing to it (it reads
@@ -775,19 +796,32 @@ def apply(cfg: dict, settings: dict) -> dict:
             args = drop_flag(args, "--mtp-max-t")
             env2 = dict(out.get("env") or {})
             for name in (*mntq_names.both_names("MNTQ_GLM_MTP_DECODE"), *mntq_names.both_names("MNTQ_GLM_MTP_DRAFT"),
-                         *mntq_names.both_names("MNTQ_GLM_NO_MTP")):
+                         *mntq_names.both_names("MNTQ_GLM_NO_MTP"), *mntq_names.both_names("MNTQ_GLM_MTP_FILE")):
                 env2.pop(name, None)
-            if s["draft"] == "mtp":
+            if s["draft"] in ("mtp-in", "mtp"):
                 env2[mntq_names.shown("MNTQ_GLM_MTP_DECODE")] = "1"
                 env2[mntq_names.shown("MNTQ_GLM_MTP_DRAFT")] = str(drafts)
+                if s["draft"] == "mtp":   # the external file the Draft dialog chose (its record, not a rebuild: ggml reads it in place)
+                    ext = mtp_source_info(cfg)["external"]
+                    if ext:
+                        env2[mntq_names.shown("MNTQ_GLM_MTP_FILE")] = str(ext)
             else:
                 env2[mntq_names.shown("MNTQ_GLM_NO_MTP")] = "1"
             out["env"] = env2
         else:
             if s["draft"] == "dflash2":
+                # the DFlash kind the page picked: the DF2P .pack or the legacy GGUF. Unset: a pack when one
+                # is on this PC, else the GGUF (a config already drafting keeps drafting what it drafts).
+                kind = str(s.get("dflash_kind") or "")
                 pack = qwen_dflash_pack_file(cfg)
+                if kind not in ("pack", "gguf"):
+                    kind = "pack" if (pack is not None or flag(args, "--draft") == "dflash2") else "gguf"
                 dfl_drafts = int(_num(s, "dflash_drafts", 1, 7, "DFlash drafts") or 7)
-                if pack is not None:
+                if kind == "pack" and pack is None:
+                    raise ValueError("Drafting: no DFlash2 .pack drafter is on this PC (the setup's packs folder?)")
+                if kind == "gguf" and qwen_dflash_file(cfg) is None:
+                    raise ValueError("Drafting: no DFlash2 .gguf drafter is on this PC")
+                if kind == "pack":
                     # DFlash2 pack (--draft dflash2 --draft-model PACK): Flash2's DF2P block drafter. It runs
                     # ALONE by default (--draft-fallback none: no MTP layer is loaded, its memory goes to the
                     # expert pool); --mtp is kept in the args so switching the page back to MTP is one save.
@@ -836,13 +870,21 @@ def apply(cfg: dict, settings: dict) -> dict:
                 args = drop_flag(args, "--mtp-draft-vocab")
                 args = drop_flag(args, "--draft-tap")
                 args = drop_flag(args, "--draft-fallback")
+                if s["draft"] in ("mtp-in", "mtp"):
+                    # The built drafter in <pack>/mtp is built from ONE source; switching source rebuilds it,
+                    # which a settings save cannot do - the Draft dialog's build does. Say so, write nothing.
+                    want = "infile" if s["draft"] == "mtp-in" else "external"
+                    src_now = mtp_source_info(cfg)
+                    if src_now["active"] != want:
+                        raise ValueError("Drafting: switching between MTP-In and MTP rebuilds the drafter - "
+                                         "use this model's Draft button for that (nothing was saved)")
                 if qwen_mtp(cfg) is not None:   # (loaded either way - the server needs it; "none" keeps its drafts off)
                     args = set_flag(args, "--mtp", qwen_mtp(cfg))
                 # Drafting: the MTP offers --mtp-max-t - 1 drafts a round (the window is the pending token plus them),
                 # so N drafts is N + 1; off keeps the drafter loaded with its window at 1, no draft at all.  The engine
                 # caps the drafter only while --mtp-max-t is below --spec (generate.cpp: `S_mtp < o.spec`), and a window
                 # as wide as --spec would leave it at its one-draft default - so the verify cap is raised to fit them.
-                if s["draft"] == "mtp":
+                if s["draft"] in ("mtp-in", "mtp"):
                     args = set_flag(args, "--mtp-max-t", drafts + 1)
                     spec = _int(flag(args, "--spec"), 0)
                     if spec and spec < drafts + 2:
@@ -878,6 +920,12 @@ def apply(cfg: dict, settings: dict) -> dict:
         if kv not in QWEN_KV:
             raise ValueError("KV cache: " + ", ".join(f.upper() for f in QWEN_KV))
         args = set_flag(args, "--kv", kv) if kv != "fp16" or "--kv" in args else args
+        # A long context held wholly in VRAM leaves nothing for the expert pool (0 slots - and a solo
+        # DFlash2 load then fails outright, ending the start): the setup's long-context configs stream
+        # the KV (a resident window in VRAM, the rest in pinned RAM), so a settings context past 64K
+        # does the same. At or under it the config's own --kv-streaming (or none) stands.
+        if (_int(flag(args, "--max-context"), 0) or 0) > 65536 and flag(args, "--kv-streaming") != "on":
+            args = set_flag(args, "--kv-streaming", "on")
         ram = _num(s, "ram_gb", 0, 4096, "Experts in RAM (GB)")
         env2 = dict(out.get("env") or {})
         if ram is None:

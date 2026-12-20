@@ -5079,7 +5079,14 @@ int main(int argc, char** argv) {
     // see glm_pack_generate).  --glm-pack with an explicit non-default --pack is almost certainly a
     // mistake worth saying out loud.
     // --kv-streaming on|off: on streams with --kv-resident's window (32768 when it gives none), off keeps every cell in
-    // VRAM whatever --kv-resident says
+    // VRAM whatever --kv-resident says. Unset at a long context: auto-on - the whole KV in VRAM leaves no room
+    // for the expert cache (0 slots, and a solo DFlash2 load then dies on its scratch allocation), which ended
+    // the start outright at 262144 tokens on an 8 GB card. An explicit off still stands (and may do exactly that).
+    if (o.kv_streaming.empty() && o.kv_resident == 0 && o.max_context > 65536 && o.glm_pack.empty()) {
+        o.kv_resident = 32768;
+        std::fprintf(stderr, "mntq generate: KV streaming auto-on (%lld-token context: the whole KV in VRAM would "
+                             "leave no room for the expert cache)\n", (long long) o.max_context);
+    }
     if (!o.kv_streaming.empty()) {
         if (o.kv_streaming == "on") {
             if (o.kv_resident <= 0) o.kv_resident = 32768;
@@ -7988,11 +7995,13 @@ int main(int argc, char** argv) {
             return true;
         };
         sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
-            std::vector<int32_t> nxt((size_t) T);
-            for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
-            // E-9: batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
-            const bool batched = !multi_gpu && sp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e);
-            if (!e.empty() || (!batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
+            if (!use_df2pak) {   // (the DF2P pack primes from the prompt taps instead - below; MTP priming is its old job)
+                std::vector<int32_t> nxt((size_t) T);
+                for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
+                // E-9: batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
+                const bool batched = !multi_gpu && sp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e);
+                if (!e.empty() || (!batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
+            }
             // progress for the server window: PP <position reached> <prompt tokens> <ms> <fresh tokens/s>
             const int64_t done = p0 + T;
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
@@ -8818,10 +8827,10 @@ int main(int argc, char** argv) {
             // STRATA_CKPT_REREAD compares a restored checkpoint with a batched re-read, so it keeps every read batched.
             static const bool no_short = std::getenv("STRATA_CKPT_REREAD") != nullptr;
             auto windows_ok = [&](int64_t a, int64_t b) -> bool {
-                // DFlash2: the prompt is read through windows on every read, so the window tap stages its rows into
-                // the drafter's ring (the batched path captures nothing).  A vision request's embedding rows still
-                // force the batched path.
-                if (!use_dflash && !use_df2pak && (no_short || b - a > o.short_read)) return false;
+                // The GGUF --dflash prompt is read through windows on every read (the batched path captures
+                // nothing for it); the DF2P pack's prompt taps ride the batched read instead (set_taps below).
+                // A vision request's embedding rows still force the batched path.
+                if (!use_dflash && (no_short || b - a > o.short_read)) return false;
                 if (sp.embd_rows != nullptr)
                     for (int64_t i = a; i < b; ++i)
                         if (sp.embd_rows[i] != nullptr) return false;
@@ -8996,6 +9005,17 @@ int main(int argc, char** argv) {
                         if (i >= o.prompt_cache_root) root_at = i;
                         break;
                     }
+#if defined(STRATA_HAVE_DFLASH2)
+            if (use_df2pak && !df2pak_dead && !multi_gpu) {
+                std::vector<int32_t> cur32(cur.size());
+                for (size_t i = 0; i < cur.size(); ++i) cur32[i] = (int32_t) cur[i];
+                sp.set_taps(df2pak.tap_layers(), read_from, 2048, df2pak_block_input);
+                sp.on_taps = [&, cur32](const float* taps, int64_t rows, int64_t p0, std::string& ee) -> bool {
+                    if (p0 >= 0 && p0 + rows <= (int64_t) cur32.size()) df2pak.note_rows(cur32.data() + p0, rows, p0);
+                    return df2pak.context(taps, rows, p0, ee);
+                };
+            }
+#endif
             int64_t at = read_from;
             bool read_failed = false;
             for (const int64_t to : {reread_to, root_at, turn_at, n - 1}) {
@@ -9052,6 +9072,9 @@ int main(int argc, char** argv) {
                     continue;   // the conversation is fine, only its checkpoint is lost: the next request runs
                 }
             }
+#if defined(STRATA_HAVE_DFLASH2)
+            if (use_df2pak) sp.clear_taps();
+#endif
             if (read_failed) {
                 // The expert cache is whole again (the lent slots hold their experts), and the next request reads
                 // its prompt with a smaller chunk: the memory this request wanted is not there.
@@ -9545,7 +9568,7 @@ int main(int argc, char** argv) {
     // token embedding (--native-head-gguf + a --native pack), and the verify window taps each committed row into
     // its ring (src/core/verify.cpp; `ver.set_dflash` is called just before `ver.init` below).  A load/bind failure
     // falls back to MTP.  The prompt is read through the verify windows (a batched read captures no hidden states),
-    // so `n_batched` is 0 for DFlash.
+    // so `n_batched` is 0 for the GGUF drafter. (The DF2P pack below primes from the batched read's taps.)
     strata::core::GlmDflash dflash;
     bool use_dflash = false;
     strata::core::WSlot dflash_head;
@@ -9577,9 +9600,10 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
     // DFlash2 pack (--draft dflash2): Flash2's DF2P block drafter (core/dflash2.hpp). Loaded before the
     // prompt read so the tap layers are known when the verifier is set up below; bound after ver.init
-    // (it needs the native head). Like --dflash, the prompt is read through the verify windows (a
-    // batched read captures no taps), so n_batched is 0. --draft-fallback none (the default, Flash2's
-    // rule) loads no MTP layer and a drafter that cannot start is an error; mtp keeps the MTP fallback.
+    // (it needs the native head). The prompt reads batched like any other (Prefill's taps prime the ring
+    // per chunk); qwen35moe's own chunk path has no taps and still reads through the windows.
+    // --draft-fallback none (the default, Flash2's rule) loads no MTP layer and a drafter that cannot
+    // start is an error; mtp keeps the MTP fallback.
     strata::core::Dflash2Drafter df2pak;
     bool df2pak_block_input = false;
     if (o.draft == "dflash2") {
@@ -9625,8 +9649,12 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    const int64_t n_batched = (use_dflash || use_df2pak) ? 0
+    // The DF2P pack reads its prompt batched too: Prefill captures the taps during the chunked read
+    // (set_taps below), so only the GGUF --dflash path (and qwen35moe's own chunk path, which has no taps)
+    // still reads through the verify windows.
+    const int64_t n_batched = (use_dflash || (use_df2pak && qm_prompt)) ? 0
         : (o.prefill_until > 0 && o.prefill_until < n_prompt - 1) ? o.prefill_until : n_prompt - 1;
+    bool df2_batched_primed = false;   // the batched read primed the pack drafter's ring (the tail read must not reset it)
     bool spec_go = false;   // the speculative loop runs (spec_pos can be 0: a native pack's prompt read by windows)
     if (o.prefill_chunk > 0 && n_prompt > 1 && n_batched > 0) {
         void* borrow = nullptr;
@@ -9685,7 +9713,7 @@ int main(int argc, char** argv) {
         // prompt).  qwen35moe's drafter is fed the chunk's rows directly (`mtp.prefill`, the way its verify
         // windows feed it): `draft_kv` relayouts the G2 artifact's shared K/V and is not this model's.
         std::function<bool(const float*, int64_t, int64_t, std::string&)> mtp_chunk;
-        if (!o.mtp.empty()) {
+        if (!o.mtp.empty() && !(use_df2pak && df2_solo)) {
             if (!mtp.bind(wt, &native_head, nullptr, err)) {
                 std::fprintf(stderr, "mntq generate: %s\n", err.c_str());
                 return 1;
@@ -9705,9 +9733,27 @@ int main(int argc, char** argv) {
                 return dump_prompt_rows(R_rows, T, p0, e) && (!mtp_chunk || mtp_chunk(R_rows, T, p0, e));
             };
         }
+#if defined(STRATA_HAVE_DFLASH2)
+        if (use_df2pak && !qm_prompt) {
+            df2pak.reset();
+            std::vector<int32_t> tok32(o.tokens.size());
+            for (size_t i = 0; i < o.tokens.size(); ++i) tok32[i] = (int32_t) o.tokens[i];
+            prefill.set_taps(df2pak.tap_layers(), 0, 2048, df2pak_block_input);
+            prefill.on_taps = [&, tok32](const float* taps, int64_t rows, int64_t p0, std::string& e) -> bool {
+                if (p0 >= 0 && p0 + rows <= (int64_t) tok32.size()) df2pak.note_rows(tok32.data() + p0, rows, p0);
+                return df2pak.context(taps, rows, p0, e);
+            };
+        }
+#endif
         const Clock::time_point tp0 = Clock::now();
         const bool ran = qm_prompt ? qprefill.run(o.tokens.data(), n_batched, 0, err)
                                    : prefill.run(o.tokens.data(), n_batched, 0, err);
+#if defined(STRATA_HAVE_DFLASH2)
+        if (use_df2pak && !qm_prompt) {
+            prefill.clear_taps();
+            if (ran) df2_batched_primed = true;
+        }
+#endif
         if (!ran) {
             std::fprintf(stderr, "mntq generate: %s\n", err.c_str());
             return 1;
@@ -10230,7 +10276,7 @@ int main(int argc, char** argv) {
         // (glm_prefill.cu is shaped for the artifact), so this is how its prompt is read.
         if (native_pack && p < n_prompt - 1) {
 #if defined(STRATA_HAVE_DFLASH2)
-            if (use_df2pak) df2pak.reset();   // a fresh ring for this prompt (a resumed state replays through here too)
+            if (use_df2pak && !df2_batched_primed) df2pak.reset();   // a fresh ring for this prompt (a resumed state replays through here too); the batched read already primed it
 #endif
             ver.set_head_sampling(false);
             // --prompt-window: a wide window groups each layer's routed experts over all its tokens, so their weights
@@ -11337,7 +11383,23 @@ int main(int argc, char** argv) {
                         const int64_t chunk_n =
                             prefill_tail > 0 ? std::max<int64_t>(0, full_n - prefill_tail) : full_n;
                         const bool tail_ok = chunk_n == full_n || chunk_n >= q4pf->chunk();
+#if defined(STRATA_HAVE_DFLASH2)
+                        if (use_df2pak && !df2pak_dead) {
+                            std::vector<int32_t> tt32(t.size());
+                            for (size_t i = 0; i < t.size(); ++i) tt32[i] = (int32_t) t[i];
+                            q4pf->set_taps(df2pak.tap_layers(), base0, 2048, df2pak_block_input);
+                            q4pf->on_taps = [&, tt32](const float* taps, int64_t rows, int64_t p0, std::string& ee) -> bool {
+                                const int64_t off = p0 - base0;
+                                if (off >= 0 && off + rows <= (int64_t) tt32.size())
+                                    df2pak.note_rows(tt32.data() + off, rows, p0);
+                                return df2pak.context(taps, rows, p0, ee);
+                            };
+                        }
+#endif
                         const bool ran = tail_ok && q4pf->run(t.data(), chunk_n, base0, e);
+#if defined(STRATA_HAVE_DFLASH2)
+                        if (use_df2pak) q4pf->clear_taps();
+#endif
                         if (ran && chunk_n < full_n) window_from = chunk_n;
                         if (ran) {
                             const strata::prefill::PrefillStats& qs = q4pf->stats();
@@ -12124,6 +12186,8 @@ int main(int argc, char** argv) {
                     // prompts with the same <|image_pad|> run are the same tokens but not the same pictures
                     const bool cont = (L == hist.size() && L < ids.size() && ids[L] == (int64_t) x &&
                                        imgs_below(req_imgs, (int64_t) hist.size()) == live_imgs);
+                    if (!cont && L > 0 && L < hist.size())   // the resent prompt changed early: only a checkpoint at or before L can be reused (the usual cause of a full re-read every turn)
+                        std::fprintf(stderr, "mntq repl:   -> prompt diverges from the resident history at token %zu (a checkpoint at or before it is all that can be reused)\n", L);
                     int64_t best = -1;
                     size_t best_i = 0;
                     bool from_live = false;
@@ -12293,9 +12357,10 @@ int main(int argc, char** argv) {
                 read_fresh = (p == 0);   // (a fresh conversation builds its state from zero)
                 // Every read may use the chunked path, a delta included: q4_whole_prompt keeps each read to one run
                 // and the module is rebuilt for it, so a delta continues the restored state instead of a rebuilt one.
-                // DFlash2: the batched read captures no hidden states, so every turn goes through the verify
-                // windows (the window tap fills the drafter's ring).
-                chunk_ok = !use_dflash && !use_df2pak;
+                // DFlash2 (GGUF): the batched read captures no hidden states, so every turn goes through the verify
+                // windows (the window tap fills the drafter's ring). The DF2P pack primes from the chunked
+                // read's taps instead (q4pf set_taps in read_turn).
+                chunk_ok = !use_dflash && !(use_df2pak && qm_prompt);   // the chunked read primes the pack drafter via Prefill taps (below); qwen35moe's own chunk path has no taps
                 // The chunked read runs the WHOLE prompt in one call: the module borrows the cache tail, and each
                 // refill after a segment writes expert blobs over the module's own buffers - a later, shorter chunk
                 // then read NaN padding rows (`N N N`).  One run means one borrow and one refill, no reuse after it,

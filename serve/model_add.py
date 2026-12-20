@@ -4,6 +4,7 @@ own native dialog (tkinter: the desktop session this server runs in), then the s
 output is read.  One add at a time."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -21,6 +22,7 @@ _EXPERTS = re.compile(r"experts (\d+)/(\d+)")
 # The dialog run as the main thread of a child process: on macOS Tk must be built on the process's main thread, and
 # building it in one of the server's threads hangs the whole server (the page's Add Local Model never gets an answer).
 _TK_PICK = r'''
+import json
 import sys
 try:
     import tkinter
@@ -31,9 +33,13 @@ try:
         root.attributes("-topmost", True)
     except Exception:  # noqa: BLE001 - not every window manager knows it
         pass
+    try:
+        types = [tuple(t) for t in json.loads(sys.argv[2])] if len(sys.argv) > 2 else [("GGUF model", "*.gguf"), ("All files", "*.*")]
+    except Exception:  # noqa: BLE001 - the caller's types did not parse: the GGUF default
+        types = [("GGUF model", "*.gguf"), ("All files", "*.*")]
     sys.stdout.write(filedialog.askopenfilename(
         title=sys.argv[1] if len(sys.argv) > 1 else "Choose a model file (GGUF)",
-        filetypes=[("GGUF model", "*.gguf"), ("All files", "*.*")]) or "")
+        filetypes=types) or "")
     root.update()
     root.destroy()
 except BaseException as e:  # noqa: BLE001 - no tkinter, or no desktop: the page is told
@@ -42,14 +48,18 @@ except BaseException as e:  # noqa: BLE001 - no tkinter, or no desktop: the page
 '''
 
 
-def pick_gguf(timeout: float = 900.0, title: str = "Choose a model file (GGUF)") -> str | None:
-    """The server's own file dialog to choose one .gguf file; the full path is returned, or None when it is cancelled.
-    Tk is created, used and closed in one thread (the one that makes it is the one that closes it); on macOS that
-    thread has to be the process's main one, so there the dialog runs in a child process of its own; a machine with no
-    desktop to show it on raises ValueError, which the page reports."""
+def pick_gguf(timeout: float = 900.0, title: str = "Choose a model file (GGUF)", filetypes=None) -> str | None:
+    """The server's own file dialog to choose one file (a .gguf by default; `filetypes` - (label, pattern) pairs
+    for the dialog's type dropdown - says otherwise, e.g. the DFlash2 picker's (.pack or .gguf)); the full path
+    is returned, or None when it is cancelled. Tk is created, used and closed in one thread (the one that makes
+    it is the one that closes it); on macOS that thread has to be the process's main one, so there the dialog
+    runs in a child process of its own; a machine with no desktop to show it on raises ValueError, which the
+    page reports."""
+    types = filetypes or [("GGUF model", "*.gguf"), ("All files", "*.*")]
     if sys.platform == "darwin":
         try:
-            r = subprocess.run([sys.executable, "-c", _TK_PICK, title], capture_output=True, text=True, timeout=timeout)
+            r = subprocess.run([sys.executable, "-c", _TK_PICK, title, json.dumps(types)],
+                               capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             raise ValueError("the file dialog was left open too long")
         if r.returncode != 0:
@@ -69,7 +79,7 @@ def pick_gguf(timeout: float = 900.0, title: str = "Choose a model file (GGUF)")
                 pass
             out["path"] = filedialog.askopenfilename(
                 title=title,
-                filetypes=[("GGUF model", "*.gguf"), ("All files", "*.*")]) or None
+                filetypes=types) or None
             root.update()
             root.destroy()
         except Exception as e:  # noqa: BLE001 - no tkinter, or no desktop: the page is told
