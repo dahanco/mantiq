@@ -37,6 +37,7 @@
 namespace strata::core {
 
 class NativeHead;
+class GlmDflash;
 
 /// The CPU pool for a window: x_f (n_tok, n_embd), ids (n_tok, k) -> out (n_tok * k, n_embd), hit rows zeroed.
 using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
@@ -107,6 +108,23 @@ public:
     void set_stage(int64_t layer_begin, int64_t layer_end, const float* handoff_in, float* handoff_out) {
         lb_ = layer_begin; le_ = layer_end; hand_in_ = handoff_in; hand_out_ = handoff_out;
     }
+    /// DFlash2: capture, per window row, the residual after each of the drafter's trunk layers (its `target_layers`),
+    /// and hand them to the drafter's pinned staging (`GlmDflash::stage_row`/`staged`) after every `run`.  Set before
+    /// `init`; the drafter must outlive the verifier, and the window must cover the whole model (no layer split).
+    void set_dflash(GlmDflash* d) { dflash_ = d; }
+    /// DFlash2 pack (core/dflash2.hpp, Flash2's --draft dflash2): capture, per window row, the tensors the
+    /// pack reads (`layers` = its requested target ids, in pack order) into tap_dev() =
+    /// [max_t][n_taps][n_embd]. `block_input`: each id names the block input of the layer after it (after
+    /// that layer's hyper-connection mix and per-stream norm, before attention - the RadixArk/Qwen4 tap,
+    /// core/tap_plan.hpp) instead of the layer's own completed output (the mean of the hc streams).
+    /// Single-stage only (the whole model in one window); set before `init`. The two tap modes are
+    /// exclusive: the pack taps feed Dflash2Drafter directly on the device, set_dflash's feed staging.
+    void set_taps(const std::vector<int>& layers, bool block_input = false) {
+        tap_req_ = layers; tap_block_ = block_input; tap_pack_ = true;
+    }
+    const float* tap_dev() const { return tap_dev_; }
+    bool tapping() const { return tap_pack_ && n_taps_ > 0; }
+    bool tap_block_input() const { return tap_block_; }
     /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
     /// and `final_R` are the last stage's.
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
@@ -264,6 +282,19 @@ private:
     uint16_t* sh_bf16_ = nullptr;
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
+    // DFlash2 (set_dflash): the trunk layers the drafter reads and the window rows' captured residuals
+    GlmDflash* dflash_ = nullptr;
+    int n_taps_ = 0;                                          // the drafter's target_layers count
+    std::vector<int> tap_slot_;                               // trunk layer -> its slot in the tap buffer, or -1
+    float* tap_dev_ = nullptr;                                // device [max_t][n_taps][n_embd]
+    float* tap_scratch_ = nullptr;                            // device [max_t][hc][n_embd]: a row's completed output
+    float* h_tap_ = nullptr;                                  // pinned host copy of one window's tap rows
+    // DFlash2 pack (set_taps): the pack's requested ids and the layers actually tapped (tap_plan maps
+    // block-input ids to the next layer); tap_slot_/tap_dev_ above are shared with the set_dflash path
+    bool tap_pack_ = false;
+    bool tap_block_ = false;                                  // set_taps(..., block_input)
+    std::vector<int> tap_req_;                                // the pack's requested target ids, in pack order
+    std::vector<int> tap_layers_;                             // the layers actually tapped (slot order = pack order)
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
 };
 

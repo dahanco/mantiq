@@ -2979,6 +2979,8 @@ class Service:
         self._mtp_lock = threading.Lock()
         self.vision_job = None                           # an image encoder being set for a model (the Models page, /api/models/vision)
         self._vision_lock = threading.Lock()
+        self.dflash_job = None                           # a DFlash2 drafter being set for a model (the Models page, /api/models/dflash)
+        self._dflash_lock = threading.Lock()
         self.unloaded = False                            # the engine was ended by the idle unload (not by a crash)
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
         self.updater = Updater(MNTQ_VERSION)             # About > Updates: a newer release, and updating to it
@@ -3832,6 +3834,131 @@ class Service:
             msg = str(e) or type(e).__name__
             print(f"[mntq] {p.name}: the image encoder was not changed: {msg}", flush=True)
             self._vision_set(state="error", stage="error", error=msg, message=msg)
+            if was_loaded:
+                try:
+                    with self.fifo:
+                        self.ensure_engine()
+                except Exception:   # noqa: BLE001 - the next request loads it again (ensure_engine)
+                    pass
+
+    def dflash_snapshot(self) -> dict | None:
+        """The DFlash2 drafter change running now (or the last one), as the page polls it."""
+        with self._dflash_lock:
+            if not self.dflash_job:
+                return None
+            out = dict(self.dflash_job)
+            out["log"] = list(out.get("log") or [])[-12:]
+            return out
+
+    def _dflash_set(self, **kw):
+        with self._dflash_lock:
+            if self.dflash_job is not None:
+                self.dflash_job.update(kw)
+
+    def _dflash_log(self, text: str):
+        with self._dflash_lock:
+            if self.dflash_job is not None:
+                self.dflash_job["log"] = (self.dflash_job.get("log") or [])[-59:] + [text]
+
+    def set_model_dflash(self, name, gguf) -> dict:
+        """The Models page's Draft picker: point the model's DFlash2 drafter at the DF2P pack `gguf` (.pack ->
+        --draft dflash2 --draft-model) or the legacy GGUF (.gguf -> --dflash), or, with None, drop the choice
+        (the drafter found beside the model is used, if any). Validated here (a clear error, nothing written);
+        the change itself runs in _dflash_run - the running model is unloaded first, then loaded again with
+        the new file. Choosing a file switches the model to DFlash2 and runs it alone."""
+        p = self._model_path(name)
+        cfg = models.read(p)
+        if models.family(cfg) != "qwen" or models.ggml(cfg):
+            raise ValueError("a DFlash2 drafter applies to the native Qwen model (the CUDA / HIP engine)")
+        if gguf:
+            cand = Path(str(gguf)).expanduser()
+            if not cand.is_file():
+                raise ValueError(f"{cand}: not a file")
+            if cand.suffix.lower() not in (".gguf", ".pack"):
+                raise ValueError(f"{cand.name}: a DFlash2 drafter is a .pack (DF2P) or .gguf file")
+        else:
+            cand = None
+        self._restart_busy()
+        with self._dflash_lock:
+            if self.dflash_job and self.dflash_job.get("state") in ("starting", "working"):
+                if self.dflash_job.get("file") == p.name and \
+                        self.dflash_job.get("path") == (str(cand) if cand else None):
+                    return dict(self.dflash_job)        # (a duplicate submit - that change is the answer)
+                raise ValueError(f"a DFlash2 drafter is being set for {self.dflash_job.get('file')}; wait for it")
+            self.dflash_job = {"file": p.name, "path": str(cand) if cand else None,
+                               "name": cand.name if cand else None, "off": cand is None,
+                               "state": "starting", "stage": "starting", "error": None,
+                               "started": time.time(), "message": "", "log": []}
+        threading.Thread(target=self._dflash_run, args=(p, cand), daemon=True).start()
+        return self.dflash_snapshot()
+
+    def _dflash_run(self, p: Path, cand: Path | None):
+        """set_model_dflash's change, in its own thread: unload the running model cleanly (between requests), write the
+        config's --dflash (dropping --mtp so DFlash2 runs alone, and raising --spec to fit its block), and load the
+        model again if it was loaded."""
+        was_loaded = False
+        try:
+            if self._is_running(p):
+                self._dflash_set(state="working", stage="stopping",
+                                 message="Stopping the model so its drafter can change…")
+                for _ in range(30):                       # (unload waits for no request in flight or queued)
+                    r = self.unload()
+                    if r == "unloaded":
+                        was_loaded = True
+                        break
+                    if r == "not loaded":
+                        break
+                    if r == "unsupported":
+                        raise ValueError("this engine cannot be stopped cleanly to change its DFlash2 drafter")
+                    self._dflash_set(message="The model is answering; it stops between requests…")
+                    time.sleep(2)
+                else:
+                    raise ValueError("the model kept answering; try again when it is idle")
+            self._dflash_set(stage="applying",
+                             message=f"Setting the DFlash2 drafter to {cand.name}…" if cand
+                             else "Using the DFlash2 drafter found beside the model…")
+            cfg = models.read(p)
+            args = cfg.get("args") or []
+            for fl in ("--dflash", "--spec-draft-n-max", "--draft", "--draft-model", "--draft-conf",
+                       "--mtp-draft-vocab", "--draft-tap", "--draft-fallback"):
+                args = models.drop_flag(args, fl)
+            if cand and cand.suffix.lower() == ".pack":
+                # DF2P pack: --draft dflash2 runs alone by default (no MTP layer loaded); --mtp is kept in
+                # the args so switching back to MTP is one settings save. The block is 8 rows, so --spec 8.
+                args = models.set_flag(args, "--draft", "dflash2")
+                args = models.set_flag(args, "--draft-model", str(cand))
+                vocab = models.qwen_draft_vocab_file(cfg)
+                if vocab is not None:
+                    args = models.set_flag(args, "--mtp-draft-vocab", vocab)
+                args = models.set_flag(args, "--draft-conf", "0.7")
+                args = models.set_flag(args, "--spec", 8)
+                self._dflash_log(f"draft dflash2 pack = {cand}")
+            elif cand:
+                # DFlash2 runs alone: no MTP loaded beside it, and --spec wide enough for its block of 8.
+                args = models.drop_flag(args, "--mtp")
+                args = models.drop_flag(args, "--mtp-max-t")
+                args = models.set_flag(args, "--dflash", str(cand))
+                spec = models.flag(args, "--spec")
+                if not spec or int(spec) < 9:
+                    args = models.set_flag(args, "--spec", 9)
+                self._dflash_log(f"dflash = {cand}")
+            cfg["args"] = args
+            models.write(p, cfg)
+            self._dflash_set(stage="done" if not was_loaded else "restarting",
+                             message="Loading the model with the new DFlash2 drafter…" if was_loaded
+                             else "The DFlash2 drafter applies from the model's next start")
+            if was_loaded:
+                with self.fifo:                           # (ensure_engine's caller holds the FIFO)
+                    self.ensure_engine()
+                self._dflash_set(stage="done", message="The model is running with the new DFlash2 drafter")
+            self._dflash_set(state="success", error=None)
+            print(f"[mntq] {p.name}: DFlash2 drafter "
+                  + (f"set to {cand.name}" if cand else "back to the file beside the model")
+                  + ("" if was_loaded else " (applies from its next start)"), flush=True)
+        except Exception as e:   # noqa: BLE001 - the page is told, and a stopped model is brought back below
+            msg = str(e) or type(e).__name__
+            print(f"[mntq] {p.name}: the DFlash2 drafter was not changed: {msg}", flush=True)
+            self._dflash_set(state="error", stage="error", error=msg, message=msg)
             if was_loaded:
                 try:
                     with self.fifo:
@@ -7238,6 +7365,10 @@ def make_handler(svc: Service):
                 # the Models page's Images picker: the image-encoder change running now, or the last one
                 if self._authorized():
                     self._json(200, {"vision": svc.vision_snapshot()})
+            elif path == "/api/models/dflash/status":
+                # the Models page's Draft picker: the DFlash2-drafter change running now, or the last one
+                if self._authorized():
+                    self._json(200, {"dflash": svc.dflash_snapshot()})
             elif path == "/api/connect/status":
                 # the Connect page: each harness's saved config, its audit, and the snippet to copy
                 if self._authorized():
@@ -7400,6 +7531,9 @@ def make_handler(svc: Service):
                     return
                 if path == "/api/models/vision":
                     self._models_vision()
+                    return
+                if path == "/api/models/dflash":
+                    self._models_dflash()
                     return
                 if path in ("/api/connect/apply", "/api/connect/check"):
                     self._connect(path.rsplit("/", 1)[1])
@@ -7755,6 +7889,36 @@ def make_handler(svc: Service):
                            {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
             self._json(202, {"vision": out})
+
+        def _models_dflash(self):
+            # The Models page's Draft picker (a card's Draft chip): without a path, this PC's file dialog picks the
+            # DFlash2 drafter (.pack preferred, .gguf legacy; the page then confirms and posts it); with `off`, the
+            # choice is dropped (the file found beside the model is used).  Applying stops the running model, writes
+            # --draft dflash2 / --dflash (alone, no MTP), and loads it again (Service.set_model_dflash) - the page
+            # follows it by /api/models/dflash/status.  Only the app's own page.
+            body = self._body()
+            if not self._own_page("the DFlash2 drafter can be changed"):
+                return
+            try:
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict):
+                    raise ValueError("the request body must be a JSON object")
+            except (TypeError, ValueError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            if not req.get("path") and not req.get("off"):
+                try:
+                    self._json(200, {"path": model_add.pick_gguf(title="Choose a DFlash2 drafter (.pack or GGUF)")})
+                except (ValueError, OSError) as e:
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            try:
+                out = svc.set_model_dflash(req.get("file"), None if req.get("off") else req.get("path"))
+            except (TypeError, ValueError, OSError) as e:
+                self._json(409 if "being set" in str(e) else 400,
+                           {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(202, {"dflash": out})
 
         def _turbo(self):
             # It changes the engine's settings (and restarts it) for every client: only the app's own page

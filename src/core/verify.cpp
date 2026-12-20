@@ -5,6 +5,11 @@
 #endif
 
 #include "strata/core/native_head.hpp"
+#include "strata/core/glm_dflash.hpp"
+#include "strata/core/tap_plan.hpp"
+#if defined(STRATA_HAVE_DFLASH2)
+#include "strata/kernels/dflash2.hpp"  // df2_tap_rows (the pack taps)
+#endif
 #include "strata/core/on_device.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -57,6 +62,28 @@ using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 const bool g_dbg = std::getenv("STRATA_VERIFY_DEBUG") != nullptr;
 #define VDBG(...) do { if (g_dbg) { std::fprintf(stderr, "verify dbg: " __VA_ARGS__); std::fflush(stderr); } } while (0)
+
+// DFlash2 bring-up: MNTQ_DFLASH_TRACE prints each tap / inject step to stderr (it lands in the engine's log, so a
+// crash names the call it died in), and MNTQ_DFLASH_NO_TAP / MNTQ_DFLASH_NO_INJ take one of the two out at a time
+// (MNTQ_DFLASH_NO_DRAFT, in generate.cpp, takes the third).  All three are diagnostics, not settings.  For this
+// bring-up build the trace is ON by default (set MNTQ_DFLASH_TRACE=0 to silence it): the crash is in this path, so
+// the user's ordinary run must carry it.
+bool dflash_trace_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("MNTQ_DFLASH_TRACE");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+bool dflash_no_tap() {
+    static const bool off = std::getenv("MNTQ_DFLASH_NO_TAP") != nullptr;
+    return off;
+}
+bool dflash_no_inj() {
+    static const bool off = std::getenv("MNTQ_DFLASH_NO_INJ") != nullptr;
+    return off;
+}
+#define DTRACE(...) do { if (dflash_trace_on()) { std::fprintf(stderr, "mntq dflash: " __VA_ARGS__); std::fflush(stderr); } } while (0)
 
 // BRING-UP LADDER (STRATA_VERIFY_LADDER=1).  The plain-residual architecture's per-layer state lives only in the
 // window's arena, so none of the session-level `--dump-*` ladders can see it (a native pack never runs
@@ -256,7 +283,7 @@ Verifier::~Verifier() {
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
     if (arena_) cudaFree(arena_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_flagB_};
+                     h_flagA_, h_plan_, h_flagB_, h_tap_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
 }
@@ -311,6 +338,45 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: the stage's layer range or its hand-off buffers are wrong";
         return false;
     }
+    // DFlash2: the drafter reads the residual after its `target_layers`, which only the whole model's window can
+    // capture (a layer-split stage sees just part of the trunk).
+    if (dflash_ != nullptr) {
+        if (lb_ != 0 || le_ != g.n_layers) {
+            err = "verify: the DFlash2 drafter needs the whole model in one window (no layer split)";
+            return false;
+        }
+        n_taps_ = (int) dflash_->target_layers().size();
+        if (n_taps_ <= 0 || n_taps_ > 32) {
+            err = "verify: the DFlash2 drafter has no usable target_layers";
+            return false;
+        }
+        tap_slot_.assign((size_t) g.n_layers, -1);
+        for (int k = 0; k < n_taps_; ++k) {
+            const int l = dflash_->target_layers()[(size_t) k];
+            if (l >= 0 && l < g.n_layers) tap_slot_[(size_t) l] = k;
+        }
+    }
+    // DFlash2 pack (set_taps): the same tap buffer, fed by tap_plan's layer mapping. Whole model only
+    // in this port (Flash2 gathers taps across a layer split; Mantiq's pack path is single-stage).
+    if (tap_pack_) {
+        if (dflash_ != nullptr) {
+            err = "verify: set_dflash and the pack taps (set_taps) are exclusive";
+            return false;
+        }
+        if (lb_ != 0 || le_ != g.n_layers) {
+            err = "verify: the DFlash2 pack taps need the whole model in one window (no layer split)";
+            return false;
+        }
+        const auto style = tap_block_ ? tap_plan::Style::BlockInput : tap_plan::Style::Output;
+        tap_layers_ = tap_plan::stage_layers(tap_req_, style, (int) lb_, (int) le_, (int) g.n_layers);
+        n_taps_ = (int) tap_layers_.size();
+        if (n_taps_ <= 0) {
+            err = "verify: the DFlash2 pack has no usable tap layers for this model";
+            return false;
+        }
+        tap_slot_.assign((size_t) g.n_layers, -1);
+        for (int k = 0; k < n_taps_; ++k) tap_slot_[(size_t) tap_layers_[(size_t) k]] = k;
+    }
     const WeightRef* wo = wt.find("output.weight");
     if (wo == nullptr) { err = "verify: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
@@ -347,6 +413,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
     if (!ok) { err = "verify: mapped staging allocation failed"; return false; }
+    if (n_taps_ > 0 &&
+        cudaHostAlloc((void**) &h_tap_, (size_t) max_t * (size_t) n_taps_ * (size_t) g.n_embd * 4, cudaHostAllocPortable) !=
+            cudaSuccess) {
+        h_tap_ = nullptr;
+        err = "verify: the DFlash2 tap staging allocation failed";
+        return false;
+    }
     // the GPU plan: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
     {
         const int64_t cap = (int64_t) (T * K);
@@ -407,6 +480,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         sh_up_ = b.take<float>(T * (uint64_t) g.n_ff); sh_g_ = b.take<float>(T + 4);
         head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
         hist_snap_ = b.take<float>(T * HS);
+        // DFlash2: each window row's tap residual (its slots) and the scratch one row is completed in
+        tap_dev_ = n_taps_ > 0 ? b.take<float>(T * (uint64_t) n_taps_ * N) : nullptr;
+        tap_scratch_ = n_taps_ > 0 ? b.take<float>(T * HCS * N) : nullptr;
     };
     Bump count;
     carve(count);
@@ -649,6 +725,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             return true;
         };
         if (!gr_read_group(0, pending, inj2_, inj_)) return false;
+#if defined(STRATA_HAVE_DFLASH2)
+        // DFlash2 pack, --draft-tap block-input: the tensor this layer's attention reads, after the
+        // hyper-connection mix and per-stream norm (gr_read above, into mixed_) and before any attention
+        // kernel - the Qwen4/RadixArk tap. The output style taps the layer's completed output in post().
+        if (tap_pack_ && tap_block_ && l >= 0 && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
+            const int64_t nt = n_taps_;
+            strata::kernels::df2_tap_rows(mixed_ + (size_t) tb * N, tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N,
+                                          nt * N, N, 1, n, cs);
+        }
+#endif
         stamp(l, 1, grp);
         float* xm = mixed_ + tb * N;
         try {
@@ -1115,6 +1201,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (g_ladder != nullptr && plain && l == 0 && grp == 0)   // BRING-UP LADDER: layer 0's MoE output
             cudaMemcpyAsync(g_ladder + 5 * (size_t) N, bo_ + (size_t) tb * N, (size_t) N * sizeof(float),
                             cudaMemcpyDeviceToDevice, cs);
+        // DFlash2: the layer's completed output the drafter reads - its residual with this FFN half's write
+        // applied (a deferred write, folded into the next layer's read, is applied to a scratch instead), the mean
+        // of the hc streams, all the group's rows in one launch.  Mirrors PolyStrata's df2_tap_gr.
+        const bool tap_here = (dflash_ != nullptr || (tap_pack_ && !tap_block_)) && n_taps_ > 0 &&
+                              (size_t) l < tap_slot_.size() && tap_slot_[(size_t) l] >= 0;
+        if (tap_here && !plain && !dflash_no_tap()) {
+            const int64_t sl = tap_slot_[(size_t) l];
+            for (int t = tb; t < te; ++t) {
+                float* srow = tap_scratch_ + (size_t) (t - tb) * HC * N;
+                cudaMemcpyAsync(srow, Rt(t), (size_t) HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+                gr_write(srow, bo_ + t * N, inj2_ + t * HC, gs, srow, cs);
+            }
+            dflash_tap_rows(tap_scratch_, HC * N, tap_dev_ + ((size_t) tb * n_taps_ + sl) * N,
+                            (int64_t) n_taps_ * N, (int) N, (int) HC, (int) n, cs);
+        }
         if (plain) {
             // the plain residual's MoE add, `inpL = inpL + moe(cur)`, on every layer: no
             // `gr_write` gate, no per-stream injection and no control vector on this architecture.
@@ -1125,6 +1226,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         } else if (cvec().covers(l)) {
             cvec_apply(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, cs);
         }
+        if (tap_here && plain && !dflash_no_tap())   // the write above already completed the output: R itself is the tap
+            dflash_tap_rows(Rt(tb), N, tap_dev_ + ((size_t) tb * n_taps_ + tap_slot_[(size_t) l]) * N,
+                            (int64_t) n_taps_ * N, (int) N, (int) HCS, (int) n, cs);
         if (g_ladder != nullptr && grp == 0)   // BRING-UP LADDER: this layer's output residual, captured in-graph
             cudaMemcpyAsync(g_ladder + (size_t) (19 + l) * (size_t) N, Rt(tb), (size_t) N * sizeof(float),
                             cudaMemcpyDeviceToDevice, cs);
@@ -1368,6 +1472,7 @@ bool Verifier::capture_commit(std::string& err) {
 
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err) {
+    DTRACE("run: T=%d pos0=%lld (split=%d)\n", T, (long long) pos0, split_ ? 1 : 0);
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
@@ -1488,6 +1593,20 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
     progress_at("verify window: waiting for the expert copies", (int64_t) T);
     cudaStreamSynchronize(copy_);   // no host function of this window may raise flag B in the next one
+    if (dflash_ != nullptr && n_taps_ > 0 && !dflash_no_tap()) {
+        // DFlash2: the window's tap rows into the drafter's pinned staging - one row a (position, slot).  `commit`
+        // then uploads the kept positions into the drafter's K/V ring (GlmDflash::inject).
+        DTRACE("window tap: T=%d pos0=%lld (%d slots x %lld floats) -> staging\n", T, (long long) pos0, n_taps_,
+               (long long) g.n_embd);
+        cudaMemcpy(h_tap_, tap_dev_, (size_t) T * (size_t) n_taps_ * (size_t) g.n_embd * 4, cudaMemcpyDeviceToHost);
+        for (int t = 0; t < T; ++t)
+            for (int k = 0; k < n_taps_; ++k)
+                std::memcpy(dflash_->stage_row(pos0 + t, k), h_tap_ + ((size_t) t * n_taps_ + k) * g.n_embd,
+                            (size_t) g.n_embd * 4);
+        for (int t = 0; t < T; ++t)
+            for (int k = 0; k < n_taps_; ++k) dflash_->staged(pos0 + t, k);
+        DTRACE("window tap: staged\n");
+    }
     if (prof_on_ && G == 1) {       // the window's GPU stage stamps
         cudaMemcpy(prof_h_.data(), prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost);
         const int64_t L = g.n_layers;
@@ -1729,6 +1848,17 @@ bool Verifier::commit(int n_keep, std::string& err) {
     const cudaError_t se = cudaStreamSynchronize(cs_);
     if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
     next_pos_ = last_pos0_ + n_keep;
+    if (dflash_ != nullptr && n_taps_ > 0 && !dflash_no_inj()) {
+        // DFlash2: the kept positions the window just staged into the drafter's K/V ring
+        DTRACE("commit: inject [%lld, %lld)\n", (long long) last_pos0_, (long long) (last_pos0_ + n_keep));
+        cudaSetDevice(dflash_->dev());
+        cudaStream_t ds = dflash_->stream();
+        if (ds == nullptr || !dflash_->inject(last_pos0_, last_pos0_ + n_keep, ds, err)) {
+            if (ds == nullptr) err = "verify: the DFlash2 drafter has no stream";
+            return false;
+        }
+        DTRACE("commit: injected\n");
+    }
     if (ple_stage())   // stages that share one session must advance it once
         for (int t = 0; t < n_keep; ++t) {
             ss_->ple_prev[0] = ss_->ple_prev[1];

@@ -25,6 +25,13 @@ public:
     int type() const { return type_; }
     /// Bytes of one vocabulary row.
     size_t row_bytes() const { return n_out_ > 0 ? (size_t) (bytes_ / (uint64_t) n_out_) : 0; }
+    /// DFlash2 pack port: Mantiq's head is never peer-split across two cards (Flash2's split-head
+    /// feature), so the drafter's split-head branch is dead here; these keep its bind() compiling.
+    bool is_split() const { return false; }
+    bool gather_rows(const int32_t*, int64_t, int, uint8_t*, std::string& err) const {
+        err = "native head: not split (no peer head to gather from)";
+        return false;
+    }
 
 private:
     void* weights_ = nullptr;
@@ -52,6 +59,10 @@ public:
     void gather_one(int64_t token, float* out, void* stream) const;
     uint64_t bytes() const { return bytes_; }
     int type() const { return type_; }
+    /// The GGUF rows in pinned host memory and one row's byte size: the DFlash2 drafter reads the target's
+    /// embedding rows on the host (a ggml type + a host pointer), so it needs both.
+    const uint8_t* host() const { return (const uint8_t*) host_; }
+    size_t row_bytes() const { return row_; }
 
 private:
     void* host_ = nullptr;

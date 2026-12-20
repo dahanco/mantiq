@@ -81,3 +81,20 @@ __device__ __forceinline__ unsigned strata_dp4a_sm60(const unsigned a, const uns
 #define strata_hmul2(a, b) __hmul2((a), (b))
 #define strata_hsub2(a, b) __hsub2((a), (b))
 #endif
+
+// STRATA_DP4A(a, b, c) (the DFlash2 pack kernels, from Flash2's dp4a.hpp): the signed four-lane byte
+// dot product with an int32 accumulator. Hardware __dp4a at cc 6.1+, the vmad form below it; the
+// operands are plain values, so a and b may be the same register and c may share one with either.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 610)
+__device__ __forceinline__ int strata_dp4a(const int a, const int b, const int c) {
+    int r;
+    asm("vmad.s32.s32.s32 %0, %1.b0, %2.b0, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    asm("vmad.s32.s32.s32 %0, %1.b1, %2.b1, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(r));
+    asm("vmad.s32.s32.s32 %0, %1.b2, %2.b2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(r));
+    asm("vmad.s32.s32.s32 %0, %1.b3, %2.b3, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(r));
+    return r;
+}
+#define STRATA_DP4A(a, b, c) strata_dp4a((a), (b), (c))
+#else
+#define STRATA_DP4A(a, b, c) __dp4a((a), (b), (c))
+#endif

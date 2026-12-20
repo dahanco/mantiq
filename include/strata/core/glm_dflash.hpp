@@ -99,4 +99,11 @@ private:
     std::unique_ptr<Impl> d_;
 };
 
+/// The verify window's tap (defined in glm_dflash.cu, called from the plain-C++ src/core/verify.cpp): out[r][e] =
+/// the mean over the hc residual streams s of R[r][s][e].  R rows are R_stride floats apart, out rows out_stride
+/// (a slot of the tap buffer [rows][n_taps][n_embd]).  The layer the drafter reads is tapped at its completed
+/// output, i.e. the residual after this layer's write is applied.
+void dflash_tap_rows(const float* R, int64_t R_stride, float* out, int64_t out_stride, int n_embd, int hc,
+                     int rows, cudaStream_t stream);
+
 }  // namespace strata::core

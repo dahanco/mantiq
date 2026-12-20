@@ -1709,6 +1709,20 @@ std::size_t native_q8_1_il_bytes(int n_in, int ncols) {
     return std::size_t(n_in / Q8K) * std::size_t(native_q8_1_il_cp(ncols)) * (16 * sizeof(int) + sizeof(float));
 }
 
+// The interleaved copy (native_mmvq.hpp) of columns already quantized into plain q8_1 blocks, whoever wrote them (the
+// quantizer, a fused norm): the same bytes, one int of a block a thread. Ported from Flash2's native_mmvq.cu.
+__global__ void native_q8_1_interleave_kernel(const Q81Block* __restrict__ y, int* __restrict__ bm, int* __restrict__ pm,
+                                              float* __restrict__ dl, int nb, int n_total, int cp) {
+    const int i = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (i >= n_total) return;
+    const int c = i / (nb * 8), r = i - c * nb * 8, b = r / 8, p = r % 8;
+    const Q81Block& blk = y[std::size_t(c) * nb + b];
+    const int q = reinterpret_cast<const int*>(blk.qs)[p];
+    bm[(std::size_t(b) * 8 + p) * cp + c] = q;
+    pm[(std::size_t(p) * nb + b) * cp + c] = q;
+    if (p == 0) dl[std::size_t(b) * cp + c] = __low2float(blk.ds);
+}
+
 void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in, int ncols, void* stream) {
     validate_shape(n_in, ncols);
     if (ncols < 2 || ncols > 8) throw std::invalid_argument("native_quantize_q8_1_il requires 2 <= ncols <= 8");
@@ -1723,6 +1737,21 @@ void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in,
     native_quantize_q8_1_il_kernel<<<unsigned((n_total + QUANT_THREADS - 1) / QUANT_THREADS), QUANT_THREADS, 0, s>>>(
         x, static_cast<Q81Block*>(x_q8_1), const_cast<int*>(p.bm), const_cast<int*>(p.pm), const_cast<float*>(p.d),
         n_in, n_total, cp);
+    launch_check();
+}
+
+void native_q8_1_interleave(const void* x_q8_1, void* x_il, int n_in, int ncols, void* stream) {
+    validate_shape(n_in, ncols);
+    if (ncols < 2 || ncols > 8) throw std::invalid_argument("native_q8_1_interleave requires 2 <= ncols <= 8");
+    validate_pointer(x_q8_1);
+    validate_pointer(x_il);
+    validate_stream(stream);
+    const int nb = n_in / Q8K, cp = native_q8_1_il_cp(ncols);
+    const Q81IlParts parts = q8_1_il_parts(x_il, n_in, ncols);
+    const int n_total = nb * 8 * ncols;
+    native_q8_1_interleave_kernel<<<unsigned((n_total + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const Q81Block*>(x_q8_1), const_cast<int*>(parts.bm), const_cast<int*>(parts.pm),
+        const_cast<float*>(parts.d), nb, n_total, cp);
     launch_check();
 }
 

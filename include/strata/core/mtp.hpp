@@ -37,6 +37,7 @@
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -128,7 +129,10 @@ private:
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
     bool capture_round(int T, std::string& err);
     bool capture_step(int j, std::string& err);
-    cudaGraphExec_t step_exec_[9] = {};
+    // One captured graph per row count T in [1, max_t_], and `load` allows max_t up to kVerifyMaxT: the arrays
+    // must hold index max_t_ itself (a `[9]` here scribbled the next member when `--spec 9` set max_t_ = 9).
+    static constexpr int kMaxT = strata::kernels::kVerifyMaxT + 1;
+    cudaGraphExec_t step_exec_[kMaxT] = {};
     const float* f32(const char* name) const;
     const uint16_t* bf16(const char* name) const;
     const void* q8(const char* name) const;
@@ -144,11 +148,11 @@ private:
     int64_t n_vocab_ = 0;
     uint64_t vram_ = 0;
     cudaStream_t cs_ = nullptr;
-    cudaGraphExec_t prefill_exec_[9] = {};
-    cudaGraphExec_t prefill_dev_exec_[9] = {};
+    cudaGraphExec_t prefill_exec_[kMaxT] = {};
+    cudaGraphExec_t prefill_dev_exec_[kMaxT] = {};
     int32_t* pf_dev_ = nullptr;   ///< E-4: a prompt's rows' token / step / position records, uploaded at once
     int64_t pf_cap_ = 0;          ///< its capacity in ints
-    cudaGraphExec_t round_exec_[9] = {};
+    cudaGraphExec_t round_exec_[kMaxT] = {};
 
     struct Tensor { std::string name, kind; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
     std::vector<Tensor> tensors_;

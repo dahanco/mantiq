@@ -8,8 +8,9 @@ A config's settings, as the page shows them (None: the engine's own default, or 
   MiniMax:   parallel, draft ("dspark" | "none"), tp (0: the layers split, no groups), kv_cache, kv_streaming,
              kv_resident, cpu_threads (mntq-mm3 stops at a flag it does not know: only its own are written)
   CYBER-FROST (the `mntq` engine's Qwen path; its server always loads the MTP drafter - "none" is --mtp-max-t 1):
-             draft ("mtp" | "none"), mtp_drafts (the drafts its MTP offers a round, 1 by default), prompt_lookup
-             (--suffix-draft, the prompt lookup), expert_cache, prefill, kv ("fp16" | "int8" |
+             draft ("mtp" | "dflash2" | "none"), mtp_drafts (the drafts its MTP offers a round, 1 by default),
+             dflash_drafts (the most a DFlash2 round may offer, --spec-draft-n-max, 1..7; 7 = the whole block),
+             prompt_lookup (--suffix-draft, the prompt lookup), expert_cache, prefill, kv ("fp16" | "int8" |
              "k8v4" | "q4_0"), ram_gb (the experts' RAM tier, MNTQ_EXPERT_RAM_GB); no images (text only)
              on the ggml engine's own builds (backend cpu / vulkan / metal: mntq-cpu, mntq-vulkan, Metal) the same two
              drafting keys go to the environment instead - MNTQ_GLM_MTP_DECODE (1 on, 0 off), MNTQ_GLM_MTP_DRAFT (drafts
@@ -61,8 +62,8 @@ DS4_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "parallel", "draf
             "cpu_threads", "prompt_lookup", "dspark_conf")
 MM3_KEYS = ("context", "images", "gpus", "env", "parallel", "draft", "tp", "kv_cache", "kv_streaming", "kv_resident",
             "cpu_threads", "reserve_gb", "prefill_chunk", "cache_gb", "dspark_conf")
-QWEN_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "draft", "mtp_drafts", "prompt_lookup",
-             "expert_cache", "prefill", "kv", "ram_gb")
+QWEN_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "draft", "mtp_drafts", "dflash_drafts", "draft_conf",
+             "prompt_lookup", "expert_cache", "prefill", "kv", "ram_gb")
 
 
 # ------------------------------------------------------------------ the engine's arguments
@@ -246,6 +247,96 @@ def dflash_file(cfg: dict) -> Path | None:
     except OSError:
         found = []
     return found[0] if found else None
+
+
+def qwen_dflash_file(cfg: dict) -> Path | None:
+    """The qwen path's DFlash2 drafter: the one the config drafts with (--dflash), else a DFlash2 drafter GGUF found
+    in the models folder the config's files were downloaded to ("*DFlash2*.gguf" beside them).  None: none on this PC.
+    Several on a PC: the plain drafter over the "-Agent-" variant ("...-DFlash2-Q8_0.gguf" over "...-DFlash2-Agent-...")."""
+    p = flag(cfg.get("args") or [], "--dflash")
+    if p:
+        return Path(p)
+    models = (cfg.get("installer") or {}).get("models_dir")
+    if not models:
+        return None
+    try:
+        found = sorted(Path(models).rglob("*DFlash2*.gguf"),
+                       key=lambda q: ("agent" in q.name.lower(), q.name.lower()))
+    except OSError:
+        found = []
+    return found[0] if found else None
+
+
+def qwen_dflash_pack_file(cfg: dict) -> Path | None:
+    """The qwen path's DF2P pack drafter (--draft dflash2 --draft-model, Flash2's pack format): the one the
+    config drafts with, else the known pack in the models folder the config's files were downloaded to
+    ("Dflash/dflash2-q4_0-sel4.pack", else any "*dflash2*.pack" there). None: none on this PC."""
+    p = flag(cfg.get("args") or [], "--draft-model")
+    if p:
+        cand = Path(p)
+        return cand if cand.is_file() else None
+    models = (cfg.get("installer") or {}).get("models_dir")
+    if not models:
+        return None
+    base = Path(models)
+    # the preferred spots: <models>/Dflash/... and, when the models folder is a subfolder of the pack's
+    # home (the Flash2 release's models/qwen4/standard beside models/qwen4/dflash2), its parent's too
+    for root in (base, base.parent):
+        for cand in (root / "Dflash" / "dflash2-q4_0-sel4.pack", root / "dflash2" / "dflash2-q4_0-sel4.pack",
+                     root / "DFlash2" / "dflash2-q4_0-sel4.pack"):
+            if cand.is_file():
+                return cand
+    try:
+        found = sorted(base.rglob("*dflash2*.pack"), key=lambda q: q.name.lower())
+    except OSError:
+        found = []
+    return found[0] if found else None
+
+
+def qwen_draft_vocab_file(cfg: dict) -> Path | None:
+    """The draft head's token subset the pack drafter binds with (--mtp-draft-vocab): the config's own, else
+    <pack>/mtp/draft_vocab.bin, else a draft_vocab.bin found in the models folder. None: the engine runs
+    the draft head over the whole vocabulary (correct, a little slower)."""
+    p = flag(cfg.get("args") or [], "--mtp-draft-vocab")
+    if p and Path(p).is_file():
+        return Path(p)
+    pack = pack_of(cfg)
+    cand = (pack / "mtp" / "draft_vocab.bin") if pack else None
+    if cand is not None and cand.is_file():
+        return cand
+    models = (cfg.get("installer") or {}).get("models_dir")
+    if models:
+        base = Path(models)
+        for anc in (base, *base.parents):   # the Flash2 release layout: <root>/runtime/terminal/data/draft_vocab.bin
+            cand = anc / "runtime" / "terminal" / "data" / "draft_vocab.bin"
+            if cand.is_file():
+                return cand
+        try:
+            found = sorted(base.rglob("draft_vocab.bin"), key=lambda q: (len(q.parts), str(q).lower()))
+        except OSError:
+            found = []
+        if found:
+            return found[0]
+    return None
+
+
+def dflash_source_info(cfg: dict) -> dict:
+    """What drafts DFlash2 for this config today, and whether the card lets the user change the file.  On the
+    qwen path DFlash2 is the CUDA / HIP (non-ggml) engine's --draft dflash2 (a DF2P .pack, --draft-model),
+    with the older --dflash GGUF kept as a legacy choice: `active` is true when the config names its own
+    drafter file either way; `external` is that file; `auto` is the drafter found beside the model without
+    one; `label` is the file's name the card shows.  `can_change`: this engine takes a DFlash2 drafter
+    (the ggml builds do not)."""
+    info = {"can_change": False, "active": False, "label": "", "external": None, "auto": None}
+    if family(cfg) != "qwen" or ggml(cfg):
+        return info
+    chosen = flag(cfg.get("args") or [], "--draft-model") if flag(cfg.get("args") or [], "--draft") == "dflash2" \
+        else flag(cfg.get("args") or [], "--dflash")
+    found = qwen_dflash_pack_file(cfg) or qwen_dflash_file(cfg)
+    info.update(can_change=True, active=bool(chosen), external=chosen or None,
+                label=Path(chosen).name if chosen else (found.name if found else ""),
+                auto=None if chosen else (str(found) if found else None))
+    return info
 
 
 def ds4_has_drafter(cfg: dict) -> bool:
@@ -447,7 +538,13 @@ def choices(cfg: dict) -> dict:
                 "images": ds4_has_vision(cfg) or "--vision" not in (cfg.get("args") or [])}
     if family(cfg) == "qwen":                          # (images: the setup's mntq-vision entry, on or kept off)
         can = (ggml_mtp(cfg) or bool(ggml_mtp_file(cfg))) if ggml(cfg) else qwen_mtp(cfg) is not None
-        return {"draft": ["mtp", "none"] if can else ["none"],
+        # the DFlash2 drafter is the CUDA / HIP engine's alone: the ggml builds draft with the GGUF's own NextN block.
+        # (The DF2P .pack is the drafter the page offers; a config already drafting with a --dflash GGUF keeps
+        # the choice so its page still saves.)
+        dfl = None if ggml(cfg) else (qwen_dflash_pack_file(cfg) or qwen_dflash_file(cfg)
+                                      or flag(cfg.get("args") or [], "--dflash")
+                                      or flag(cfg.get("args") or [], "--draft-model"))
+        return {"draft": (["mtp"] if can else []) + (["dflash2"] if dfl is not None else []) + ["none"],
                 "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
     f = dflash_file(cfg)
     # ("none" is always offered: the page's Drafting select lists it, and apply() accepts it - a choices list
@@ -499,8 +596,16 @@ def settings_of(cfg: dict) -> dict:
         # own default.  --suffix-draft: 3 by the engine, the prompt lookup on; a config that leaves the flag out drafts.)
         # (reading the engine's own default here matters: --add-local-model writes the flag out at all, so a 0 read it
         # as off and the page showed a model that drafts as one that does not - and saving that page wrote the 0 in)
-        out.update(draft="mtp" if flag(args, "--mtp") and flag(args, "--mtp-max-t") != "1" else "none",
+        # (--spec-draft-n-max: the most a DFlash2 GGUF round may offer, 1..7; the DF2P pack's width is
+        #  --spec - 1 instead (its block is 8 rows), so the stepper reads --spec there. 7 = the whole
+        #  block, the engine's own default - anything out of range or unset reads as 7.)
+        pack_draft = flag(args, "--draft") == "dflash2"
+        dflash_drafts = (_int(flag(args, "--spec"), 8) - 1) if pack_draft else (_int(flag(args, "--spec-draft-n-max"), 0) or 0)
+        out.update(draft="dflash2" if pack_draft or flag(args, "--dflash") else
+                   "mtp" if flag(args, "--mtp") and flag(args, "--mtp-max-t") != "1" else "none",
                    mtp_drafts=max(1, _int(flag(args, "--mtp-max-t"), 2) - 1),
+                   dflash_drafts=dflash_drafts if 1 <= dflash_drafts <= 7 else 7,
+                   draft_conf=_float(flag(args, "--draft-conf"), 0.7),
                    prompt_lookup=_int(flag(args, "--suffix-draft"), 3) != 0)
         return out
     if family(cfg) == "deepseek":
@@ -658,7 +763,8 @@ def apply(cfg: dict, settings: dict) -> dict:
             raise ValueError("Drafting: this model file carries no MTP (NextN) block"
                              if s.get("draft") == "mtp" and ggml(cfg)
                              else "Drafting: this pack has no MTP drafter (the setup builds it)" if s.get("draft") == "mtp"
-                             else "Drafting: MTP or none")
+                             else "Drafting: the DFlash2 drafter is not on this PC" if s.get("draft") == "dflash2"
+                             else "Drafting: MTP, DFlash2 or none")
         drafts = int(_num(s, "mtp_drafts", 1, 8, "MTP drafts") or 1)
         if ggml(cfg):
             # the ggml engine reads the GGUF itself: the CUDA engine's --mtp / --mtp-max-t mean nothing to it (it reads
@@ -678,19 +784,71 @@ def apply(cfg: dict, settings: dict) -> dict:
                 env2[mntq_names.shown("MNTQ_GLM_NO_MTP")] = "1"
             out["env"] = env2
         else:
-            if qwen_mtp(cfg) is not None:   # (loaded either way - the server needs it; "none" keeps its drafts off)
-                args = set_flag(args, "--mtp", qwen_mtp(cfg))
-            # Drafting: the MTP offers --mtp-max-t - 1 drafts a round (the window is the pending token plus them), so N
-            # drafts is N + 1; off keeps the drafter loaded with its window at 1, no draft at all.  The engine caps the
-            # drafter only while --mtp-max-t is below --spec (generate.cpp: `S_mtp < o.spec`), and a window as wide as
-            # --spec would leave it at its one-draft default - so the verify cap is raised to fit the drafts asked for.
-            if s["draft"] == "mtp":
-                args = set_flag(args, "--mtp-max-t", drafts + 1)
-                spec = _int(flag(args, "--spec"), 0)
-                if spec and spec < drafts + 2:
-                    args = set_flag(args, "--spec", drafts + 2)
+            if s["draft"] == "dflash2":
+                pack = qwen_dflash_pack_file(cfg)
+                dfl_drafts = int(_num(s, "dflash_drafts", 1, 7, "DFlash drafts") or 7)
+                if pack is not None:
+                    # DFlash2 pack (--draft dflash2 --draft-model PACK): Flash2's DF2P block drafter. It runs
+                    # ALONE by default (--draft-fallback none: no MTP layer is loaded, its memory goes to the
+                    # expert pool); --mtp is kept in the args so switching the page back to MTP is one save.
+                    # The block is 8 rows (anchor + 7 drafts), so the window is --spec = drafts + 1 and the
+                    # confidence cut is the cumulative selector product (--draft-conf, default 0.7).
+                    args = drop_flag(args, "--dflash")
+                    args = drop_flag(args, "--spec-draft-n-max")
+                    args = drop_flag(args, "--draft-tap")
+                    args = drop_flag(args, "--draft-fallback")
+                    args = set_flag(args, "--draft", "dflash2")
+                    args = set_flag(args, "--draft-model", pack)
+                    vocab = qwen_draft_vocab_file(cfg)
+                    args = set_flag(args, "--mtp-draft-vocab", vocab) if vocab is not None \
+                        else drop_flag(args, "--mtp-draft-vocab")
+                    conf = _float(s.get("draft_conf"), None)
+                    if conf is None:
+                        conf = _float(flag(args, "--draft-conf"), 0.7)
+                    args = set_flag(args, "--draft-conf", f"{conf:g}")
+                    args = set_flag(args, "--spec", dfl_drafts + 1)
+                else:
+                    # DFlash2 GGUF (--dflash, the legacy choice): a block-diffusion drafter made for this model
+                    # drafts the whole block a round and the verify window checks it in one pass. It runs ALONE
+                    # - no MTP drafter is loaded at all (--mtp and --mtp-max-t are dropped, so its memory goes
+                    # to the expert pool). --spec-draft-n-max (1..7) caps the drafts a round may offer; the
+                    # whole block (7) is the engine's own default, so it is left out then.
+                    args = drop_flag(args, "--draft")
+                    args = drop_flag(args, "--draft-model")
+                    args = drop_flag(args, "--draft-conf")
+                    args = drop_flag(args, "--mtp-draft-vocab")
+                    args = drop_flag(args, "--mtp")
+                    args = drop_flag(args, "--mtp-max-t")
+                    args = set_flag(args, "--dflash", qwen_dflash_file(cfg))
+                    if dfl_drafts < 7:
+                        args = set_flag(args, "--spec-draft-n-max", dfl_drafts)
+                    else:
+                        args = drop_flag(args, "--spec-draft-n-max")
+                    spec = _int(flag(args, "--spec"), 0)
+                    if spec < 9:
+                        args = set_flag(args, "--spec", 9)
             else:
-                args = set_flag(args, "--mtp-max-t", 1)
+                args = drop_flag(args, "--dflash")
+                args = drop_flag(args, "--spec-draft-n-max")   # (DFlash2's cap means nothing to the MTP)
+                args = drop_flag(args, "--draft")
+                args = drop_flag(args, "--draft-model")
+                args = drop_flag(args, "--draft-conf")
+                args = drop_flag(args, "--mtp-draft-vocab")
+                args = drop_flag(args, "--draft-tap")
+                args = drop_flag(args, "--draft-fallback")
+                if qwen_mtp(cfg) is not None:   # (loaded either way - the server needs it; "none" keeps its drafts off)
+                    args = set_flag(args, "--mtp", qwen_mtp(cfg))
+                # Drafting: the MTP offers --mtp-max-t - 1 drafts a round (the window is the pending token plus them),
+                # so N drafts is N + 1; off keeps the drafter loaded with its window at 1, no draft at all.  The engine
+                # caps the drafter only while --mtp-max-t is below --spec (generate.cpp: `S_mtp < o.spec`), and a window
+                # as wide as --spec would leave it at its one-draft default - so the verify cap is raised to fit them.
+                if s["draft"] == "mtp":
+                    args = set_flag(args, "--mtp-max-t", drafts + 1)
+                    spec = _int(flag(args, "--spec"), 0)
+                    if spec and spec < drafts + 2:
+                        args = set_flag(args, "--spec", drafts + 2)
+                else:
+                    args = set_flag(args, "--mtp-max-t", 1)
         # the prompt lookup (--suffix-draft): on keeps a config's own shortest match (else the 4 the Qwen configs are
         # tuned to), off is --suffix-draft 0
         if not isinstance(s.get("prompt_lookup"), bool):
@@ -969,6 +1127,7 @@ def describe(path: Path, running: str | None) -> dict:
             "settings": cur, "setup": setup, "choices": choices(cfg), "command": command(cfg),
             "mtp_source": mtp_source_info(cfg),
             "vision_source": vision_source_info(cfg),
+            "dflash_source": dflash_source_info(cfg),
             "contexts": {"deepseek": DS4_CONTEXTS, "minimax": MM3_CONTEXTS, "qwen": QWEN_CONTEXTS}.get(family(cfg),
                                                                                                        CONTEXTS),
             # (the Engine settings' Context size slider: the same range as Settings > Model's for this model)
@@ -1207,8 +1366,9 @@ def _within(p: Path, d: Path) -> bool:
 
 
 def drafter_of(cfg: dict) -> Path | None:
-    """The DFlash2 drafter a config drafts with, or the one its setup downloaded for it (installer.draft)."""
-    p = flag(cfg.get("args") or [], "--dflash")
+    """The DFlash2 drafter a config drafts with (a DF2P pack or a GGUF), or the one its setup downloaded for it."""
+    args = cfg.get("args") or []
+    p = flag(args, "--draft-model") if flag(args, "--draft") == "dflash2" else flag(args, "--dflash")
     if p:
         return Path(p)
     return dflash_file(cfg) if (cfg.get("installer") or {}).get("draft") == "dflash2" else None

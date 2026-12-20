@@ -180,7 +180,11 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     cudaGetDevice(&device_);   // a layer split's last stage on another GPU: the drafter lives there
     g_ = &g;
     ss_ = &ss;
-    max_t_ = max_t;
+    // The drafter's own layer runs its projections with `native_mmvq`/`native_quantize_q8_1` at ncols = T directly
+    // (unlike the verifier, which chunks in <=8-column pieces - verify.cpp's kMmvqMaxCols), and those kernels are
+    // compiled for 2..8 columns only.  A wider width (e.g. --spec 9) therefore throws "requires ncols in
+    // {2..8, 16, 24, 32}" in the prompt prefill, in every mode that keeps --mtp loaded.  Cap at the widest tile.
+    max_t_ = std::min(max_t, 8);
     rt_dir_ = rt_dir;
     // The plain-residual architecture (`qwen35moe`'s `blk.40`) differs in one storage decision - its experts keep
     // the block's OWN GGUF blocks - and in every derived buffer width: one residual stream, an identity selection.

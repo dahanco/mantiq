@@ -17,7 +17,8 @@ export const MS = {data: null, err: null, details: {}, edit: null, draft: null, 
                    addLocal: null, picking: false, addHidden: false,
                    mtpFor: null, mtpJob: null, mtpPicking: false, mtpPath: null, mtpErr: null, mtpApplying: false,
                    visionFor: null, visionJob: null, visionPicking: false, visionPath: null, visionErr: null,
-                   visionApplying: false};
+                   visionApplying: false,
+                   dflashJob: null, dflashPicking: false, dflashPath: null, dflashErr: null, dflashApplying: false};
 
 export async function loadModels() {
   try {
@@ -433,6 +434,7 @@ const QWEN_KV = [{id: "fp16", label: "FP16", bytes: 26112}, {id: "int8", label: 
                  {id: "k8v4", label: "K8 V4", bytes: 11328}, {id: "q4_0", label: "Q4_0", bytes: 8448}];
 function qwenFields(m, d, s, ch, gpus) {
   const mtp = m.choices.draft.includes("mtp");
+  const dflash = m.choices.draft.includes("dflash2");            // (the CUDA / HIP engine's DFlash2 pack drafter, --draft dflash2)
   const ggml = ["metal", "cpu", "vulkan"].includes(m.backend);   // (the ggml builds draft with the GGUF's own NextN block)
   const kv = QWEN_KV.find((f) => f.id === d.kv) || QWEN_KV[0];
   const ec = AutoOr({label: "Expert cache", k: "expert_cache", d, dflt: 8000, unit: "experts", subLabel: "Experts in the GPU's pool"});
@@ -444,16 +446,24 @@ function qwenFields(m, d, s, ch, gpus) {
         hint=${m.choices.images ? "Reads images in chats: the image encoder starts when a picture arrives, no VRAM kept for it. Off reads text only."
           : "This model was set up without its image encoder: the setup adds it."}>
         <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
-      html`<${Row} label="Drafting" flag=${ggml ? "MNTQ_GLM_MTP_DECODE" : "--mtp-max-t"} changed=${ch("draft", "mtp_drafts")}
-        hint=${mtp ? (ggml ? "The model file's own MTP (NextN) block drafts a few tokens for the model to check: the same answer. Off keeps the block out of the engine, its memory left to the expert pool."
+      html`<${Row} label="Drafting" flag=${dflash ? "--draft" : (ggml ? "MNTQ_GLM_MTP_DECODE" : "--mtp-max-t")} changed=${ch("draft", "mtp_drafts", "dflash_drafts", "draft_conf")}
+        hint=${dflash ? "MTP is the model's own draft block. DFlash2 is a separate block-diffusion drafter (.pack, --draft dflash2): it drafts several tokens a round for the model to check (the same answers). DFlash2 drafts for one answer at a time."
+          : mtp ? (ggml ? "The model file's own MTP (NextN) block drafts a few tokens for the model to check: the same answer. Off keeps the block out of the engine, its memory left to the expert pool."
           : "The model's own MTP block drafts a few tokens for the model to check: the same answer. Off keeps it loaded with its drafts off. The setup measures which is faster on this PC.")
           : (ggml ? "This model file carries no MTP (NextN) block: there is nothing to draft with."
           : "This pack has no MTP drafter: the setup builds it from the model file.")}
         below=${d.draft === "mtp" ? html`<div class="mdl-sub"><span>Drafts a round${ggml ? " (MNTQ_GLM_MTP_DRAFT)" : ""}</span>
           <${Stepper} label="Drafts a round" value=${d.mtp_drafts} min=${1} max=${8}
-            on=${(v) => setDraft({mtp_drafts: v})}/><//>` : null}>
-        <${Switch} label="Drafting" on=${d.draft === "mtp"} disabled=${!mtp}
-          onChange=${(v) => setDraft({draft: v ? "mtp" : "none"})}/><//>`,
+            on=${(v) => setDraft({mtp_drafts: v})}/><//>`
+          : d.draft === "dflash2" ? html`<div class="mdl-sub"><span>Drafts a round (--spec)</span>
+          <${Stepper} label="Drafts a round" value=${d.dflash_drafts} min=${1} max=${7}
+            on=${(v) => setDraft({dflash_drafts: v})}/><//>` : null}>
+        ${dflash
+          ? html`<${Seg} label="Drafting" value=${d.draft}
+              options=${[...(mtp ? [{id: "mtp", label: "MTP"}] : []), {id: "dflash2", label: "DFlash2"}, {id: "none", label: "Off"}]}
+              onChange=${(v) => setDraft({draft: v})}/>`
+          : html`<${Switch} label="Drafting" on=${d.draft === "mtp"} disabled=${!mtp}
+              onChange=${(v) => setDraft({draft: v ? "mtp" : "none"})}/>`}<//>`,
       html`<${Row} label="Prompt lookup" flag="--suffix-draft" changed=${ch("prompt_lookup")}
         hint="Where the answer repeats earlier text (code edits, quotes), the words that followed it there are checked as drafts: the same answer, often much faster. Off: --suffix-draft 0.">
         <${Switch} label="Prompt lookup" on=${d.prompt_lookup} onChange=${(v) => setDraft({prompt_lookup: v})}/><//>`]},
@@ -846,8 +856,11 @@ function openMtp(m) {
   MS.mtpFor = m.file;
   MS.mtpPath = null;
   MS.mtpErr = null;
+  MS.dflashPath = null;
+  MS.dflashErr = null;
   emit();
   if (adding(MS.mtpJob)) watchMtp();
+  if (adding(MS.dflashJob)) watchDflash();
 }
 function closeMtp() {
   MS.mtpFor = null;
@@ -937,13 +950,99 @@ function mtpStageText(job) {
     default: return "Starting…";
   }
 }
+// ------------------------------------------------ the DFlash2 drafter (the SAME Draft dialog as MTP, lower half)
+// The native Qwen (CUDA / HIP) engine can draft with DFlash2 instead of MTP: --draft dflash2 names a DF2P pack
+// (.pack; a DFlash2 GGUF via --dflash is the legacy choice), which runs ALONE (no MTP is loaded beside it).  It is picked from the same Draft dialog as MTP (MS.mtpFor is
+// the card it is open for), so its state is separate.  The server shows this PC's file dialog, then POST
+// /api/models/dflash points the model at it (the running model stops first and loads again after; watched by
+// /api/models/dflash/status, like MTP).
+async function pickDflash(m) {
+  MS.dflashPicking = true;
+  MS.dflashErr = null;
+  emit();
+  try {
+    MS.dflashPath = (await api("api/models/dflash", {method: "POST", body: {file: m.file}})).path || null;
+  } catch (e) {
+    MS.dflashErr = `The file dialog did not open: ${e.message}`;
+  }
+  MS.dflashPicking = false;
+  emit();
+}
+async function applyDflash(m, off) {
+  if (MS.dflashApplying || adding(MS.dflashJob)) return;
+  MS.dflashApplying = true;
+  MS.dflashErr = null;
+  emit();
+  try {
+    MS.dflashJob = (await api("api/models/dflash", {method: "POST",
+      body: off ? {file: m.file, off: true} : {file: m.file, path: MS.dflashPath}})).dflash;
+  } catch (e) {
+    if (e.status === 409) {   // (a change is already running - a double click, another window: follow it, don't fail)
+      try { MS.dflashJob = (await api("api/models/dflash/status")).dflash; } catch (ignored) { /* the next poll got it */ }
+      if (!adding(MS.dflashJob)) MS.dflashErr = e.message;
+    } else {
+      MS.dflashErr = e.message;
+    }
+  }
+  MS.dflashApplying = false;
+  emit();
+  watchDflash();
+}
+let dflashTimer = null;
+function watchDflash() {
+  if (dflashTimer || !adding(MS.dflashJob)) return;
+  dflashTimer = setTimeout(async () => {
+    dflashTimer = null;
+    try {
+      const was = MS.dflashJob, out = await api("api/models/dflash/status");
+      MS.dflashJob = out.dflash;
+      if (was && out.dflash && was.state !== out.dflash.state && out.dflash.state === "success") {
+        toast("success", "DFlash2 drafter ready",
+          out.dflash.off ? "The DFlash2 drafter found beside the model drafts again."
+                         : `${out.dflash.name} is now the DFlash2 drafter for this model (MTP is off).`, 8000);
+        MS.dflashPath = null;
+        await loadModels();          // (the model's card's Draft chip shows the change without a reload)
+        emit();
+        return;
+      }
+      if (out.dflash && out.dflash.state === "error") {
+        MS.dflashErr = out.dflash.error || "The DFlash2 drafter was not changed";
+        toast("error", "The DFlash2 drafter was not changed", MS.dflashErr, 12000);
+      }
+    } catch (e) { /* the server is busy or restarting: asked again */ }
+    emit();
+    watchDflash();
+  }, 1000);
+}
+function resumeDflash() {
+  api("api/models/dflash/status").then((out) => {
+    if (adding(out.dflash)) {
+      MS.dflashJob = out.dflash;
+      emit();
+      watchDflash();
+    }
+  }).catch(() => { /* the server is busy or restarting */ });
+}
+// The change's stage in the user's words (the server's job.stage: starting, stopping, applying, restarting, done).
+function dflashStageText(job) {
+  switch (job && job.stage) {
+    case "stopping": return "Stopping model…";
+    case "applying": return job.off ? "Using the file beside the model…" : "Pointing the model at the drafter…";
+    case "restarting": return "Restarting model…";
+    case "done": return "Done.";
+    default: return "Starting…";
+  }
+}
 function MtpDialog() {
   const box = useRef(null);
   const m = (MS.data && MS.data.models || []).find((x) => x.file === MS.mtpFor);
   if (!m) return null;
   const mtps = m.mtp_source || {}, job = MS.mtpJob;
+  const dfs = m.dflash_source || {}, djob = MS.dflashJob;
   const activeJob = adding(job) && job.file === m.file ? job : null;   // (a finished job of another model is not shown)
+  const dActiveJob = adding(djob) && djob.file === m.file ? djob : null;
   const busy = MS.mtpApplying || !!activeJob;
+  const dBusy = MS.dflashApplying || !!dActiveJob;
   const keys = (e) => {
     if (e.key === "Tab") trapTab(e, box.current);
     else if (e.key === "Escape") { e.stopPropagation(); closeMtp(); }
@@ -951,10 +1050,13 @@ function MtpDialog() {
   const active = mtps.active === "external" ? `External: ${mtps.label}`
     : mtps.active === "infile" ? "In-file (the model file's own NextN block)" : "None built";
   const lines = (activeJob && activeJob.log || []).slice(-10);
+  const dActive = dfs.active ? `Chosen: ${dfs.label}`
+    : dfs.label ? `The file beside the model: ${dfs.label}` : "None";
+  const dLines = (dActiveJob && dActiveJob.log || []).slice(-10);
   return html`<div class="dialog-scrim" onPointerDown=${(e) => { if (e.target === e.currentTarget) closeMtp(); }}>
     <div ref=${box} class="dialog mdl-mtp" role="dialog" aria-modal="true" aria-labelledby="mdl-mtp-title" onKeyDown=${keys}>
-      <div class="dialog__head"><h2 id="mdl-mtp-title">MTP drafter</h2>
-        <button type="button" class="icon-btn dialog__close" aria-label=${busy ? "Hide" : "Close"}
+      <div class="dialog__head"><h2 id="mdl-mtp-title">Drafting</h2>
+        <button type="button" class="icon-btn dialog__close" aria-label=${(busy || dBusy) ? "Hide" : "Close"}
           onClick=${closeMtp}><${Icon} name="close"/></button></div>
       <div class="dialog__body">
         <p><b>${titleOf(m)}</b> drafts with MTP.</p>
@@ -968,6 +1070,24 @@ function MtpDialog() {
           Applying stops the model if it is running, builds the drafter (about a minute), and loads it again;
           the choice is kept when the model is added again.</p>
         ${MS.mtpErr ? html`<div class="mdl-warn mdl-warn--err" role="alert">${esc(MS.mtpErr)}</div>` : null}
+        ${dfs.can_change ? html`<hr/>
+        <p><b>DFlash2</b> (--draft dflash2): a block-diffusion drafter pack made for this model. It runs <b>alone</b> -
+          MTP is off while it drafts, and its memory goes to the expert pool. The file is a DF2P pack (.pack; a
+          DFlash2 GGUF also works); applying stops the model if it is running and loads it again.</p>
+        <p class="mdl-dl__txt" role="status">Active now: <b>${dActive}</b></p>
+        ${dBusy ? html`<div class="mdl-mtp__status" role="status" aria-live="polite"><${Spin}/><span>${dflashStageText(dActiveJob)}</span></div>
+          ${dActiveJob ? AddBar(dActiveJob, "DFlash2 drafter") : null}
+          ${dLines.length ? html`<pre class="mdl-setup__log mdl-mtp__log">${dLines.join("\n")}</pre>` : null}` : null}
+        ${MS.dflashPath ? html`<p class="mdl-dl__txt">Chosen: <code>${esc(MS.dflashPath)}</code></p>` : null}
+        ${MS.dflashErr ? html`<div class="mdl-warn mdl-warn--err" role="alert">${esc(MS.dflashErr)}</div>` : null}
+        <div class="dialog__actions">
+          ${dfs.active ? html`<button type="button" class="btn btn--secondary" disabled=${dBusy || MS.dflashPicking || MS.dflashApplying}
+            onClick=${() => applyDflash(m, true)}>${dBusy ? html`<${Spin}/>Applying…` : "Use the file beside the model"}</button>` : null}
+          <button type="button" class="btn btn--secondary" disabled=${dBusy || MS.dflashPicking || MS.dflashApplying}
+            onClick=${() => pickDflash(m)}>${MS.dflashPicking ? "Choosing…" : "Choose DFlash file…"}</button>
+          ${MS.dflashPath ? html`<button type="button" class="btn btn--primary" disabled=${dBusy || MS.dflashPicking || MS.dflashApplying}
+            onClick=${() => applyDflash(m, false)}>${dBusy ? html`<${Spin}/>Applying…` : "Apply DFlash2"}</button>` : null}
+        </div>` : null}
       </div>
       <div class="dialog__actions">
         <button type="button" class="btn btn--secondary" disabled=${busy || MS.mtpPicking || MS.mtpApplying} onClick=${closeMtp}>${busy ? "Hide" : "Close"}</button>
@@ -1128,8 +1248,10 @@ function Card({m}) {
   const loading = r && r.why === "switch" && r.file === m.file;
   const mtps = m.mtp_source || {};
   const vs = m.vision_source || {};
-  const draftValue = s.draft === "mtp" ? (mtps.active === "external" ? `MTP · ${mtps.label}`
-    : mtps.active === "infile" ? "MTP · In-file" : "MTP") : DRAFTS[s.draft] || s.draft;
+  const dfs = m.dflash_source || {};
+  const draftValue = s.draft === "dflash2" ? (dfs.label ? `DFlash2 · ${dfs.label}` : "DFlash2")
+    : s.draft === "mtp" ? (mtps.active === "external" ? `MTP · ${mtps.label}`
+      : mtps.active === "infile" ? "MTP · In-file" : "MTP") : DRAFTS[s.draft] || s.draft;
   const imagesValue = s.images ? (vs.active === "encoder" ? `on · ${vs.label}` : "on") : "off";
   const chips = [["Context", ctxfmt(s.context)], ["Draft", draftValue], ["GPUs", s.gpus.join(", ") || "–"],
                  ["Images", imagesValue], ...(s.parallel > 1 ? [["At once", String(s.parallel)]] : [])];
@@ -1148,8 +1270,8 @@ function Card({m}) {
         : !m.ok ? html`<span class="pill pill--warn" title=${m.missing || ""}>${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span>`
         : html`<button type="button" class="btn btn--secondary btn--sm" disabled=${!!r} onClick=${() => switchTo(m)}><${Icon} name="swap" sm/>Switch to this</button>`}
     </div>
-    <div class="mdl-chips">${chips.map(([k, v]) => k === "Draft" && mtps.can_change
-      ? html`<button type="button" class="mdl-chip mdl-chip--btn" title="Choose an external MTP drafter"
+    <div class="mdl-chips">${chips.map(([k, v]) => k === "Draft" && (mtps.can_change || dfs.can_change)
+      ? html`<button type="button" class="mdl-chip mdl-chip--btn" title="Choose a drafter (MTP or DFlash2)"
           aria-haspopup="dialog" onClick=${() => openMtp(m)}><span>${k}</span><b>${v}</b></button>`
       : k === "Images" && vs.can_change
       ? html`<button type="button" class="mdl-chip mdl-chip--btn" title="Choose an image encoder (mmproj)"
@@ -1177,7 +1299,7 @@ function Card({m}) {
 
 // ------------------------------------------------------------------ the page
 export function ModelsPage() {
-  useEffect(() => { loadModels(); resumeAdd(); resumeMtp(); resumeVision(); }, []);
+  useEffect(() => { loadModels(); resumeAdd(); resumeMtp(); resumeVision(); resumeDflash(); }, []);
   const phone = isPhone(), D = MS.data, r = MS.restart;
   return html`<main class="mon mdl">
     ${phone ? html`<header class="chat-head chat-head--float">

@@ -173,11 +173,12 @@ __global__ void kv_pos_kernel(int64_t pos0, int n, int ring, long long* __restri
 }
 
 // one (head, row) per block, kHeadDim threads: the row at position n_past + row reads the ring's positions in
-// [max(0, P - window + 1), n_past) whose slot holds that position, and every row of the block (non-causal)
+// [max(0, P - window + 1), n_past) whose slot holds that position, and every row of the block (non-causal) or, with
+// `causal`, only the block keys at or before that row
 __global__ void attn_kernel(const float* __restrict__ Q, const __half* __restrict__ Kr, const __half* __restrict__ Vr,
                             const long long* __restrict__ kv_pos, const float* __restrict__ Kb,
                             const float* __restrict__ Vb, int rows, int n_head, int n_kv, int64_t n_past, int ring,
-                            int window, float scale, float* __restrict__ out) {
+                            int window, float scale, int causal, float* __restrict__ out) {
     extern __shared__ float sc[];
     __shared__ float qs[kHeadDim];
     __shared__ float red[32];
@@ -201,6 +202,7 @@ __global__ void attn_kernel(const float* __restrict__ Q, const __half* __restric
         } else {
             const float* kb = Kb + (size_t) (k - nc) * kvd + (size_t) kvh * kHeadDim;
             for (int e = lane; e < kHeadDim; e += 32) acc += qs[e] * kb[e];
+            if (causal != 0 && (k - nc) > i) ok = false;   // block key after this row
         }
         acc = warp_sum(acc);
         if (lane == 0) sc[k] = ok ? acc * scale : -INFINITY;
@@ -261,7 +263,7 @@ __global__ void __launch_bounds__(256) attn_split_kernel(const float* __restrict
                                                          const long long* __restrict__ kv_pos,
                                                          const float* __restrict__ Kb, const float* __restrict__ Vb,
                                                          int rows, int n_head, int n_kv, int64_t n_past, int ring,
-                                                         int window, float scale, int per_split,
+                                                         int window, float scale, int per_split, int causal,
                                                          float* __restrict__ part) {
     __shared__ float qs[kAttnQ * (kHeadDim + 1)];
     __shared__ float ks[kAttnKeys * (kHeadDim + 1)];
@@ -324,8 +326,9 @@ __global__ void __launch_bounds__(256) attn_split_kernel(const float* __restrict
         for (int r = 0; r < 2; ++r) {
             const int q = (t >> 4) + 16 * r;
             float sv = -INFINITY;
-            // row i reads the context at or past its own window's start
-            if (q < nq && pos != -2 && (pos == -1 || pos >= n_past + q % rows - window + 1)) {
+            // row i reads the context at or past its own window's start; a block key only at or before that row
+            const bool blk = pos != -1 || causal == 0 || (c + j - nc) <= (q % rows);
+            if (q < nq && pos != -2 && blk && (pos == -1 || pos >= n_past + q % rows - window + 1)) {
                 float a = 0.0f;
 #pragma unroll 8
                 for (int e = 0; e < kHeadDim; ++e) a += qs[q * (kHeadDim + 1) + e] * ks[j * (kHeadDim + 1) + e];
@@ -614,6 +617,7 @@ struct GlmDflash::Impl {
     // geometry (the GGUF's dflash.* keys)
     int E = 0, n_layer = 0, n_head = 0, n_kv = 0, n_ff = 0, block = 0, taps = 0, group = 0, rank = 0, top_k = 0;
     int window = 0, ring = 0, K = 0;   // K: target layers
+    int causal = 0;                    // dflash.attention.causal: the block attends causally (RadixArk's Qwen4 draft)
     float eps = 1e-6f, rope_base = 10000.0f;
     int mask_tok = -1;
     std::vector<int> tl;               // target layers
@@ -804,10 +808,9 @@ bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
     m.rope_base = (float) num("rope.freq_base", 10000.0);
     const int head_dim = (int) num("attention.key_length", m.n_head > 0 ? m.E / m.n_head : 0);
     const int vdim = (int) num("attention.value_length", head_dim);
-    if (const auto* c = G.get("dflash.attention.causal"); c != nullptr && c->is_num() && c->u != 0) {
-        err = "glm dflash: " + path + " asks for causal block attention (this drafter attends non-causally)";
-        return false;
-    }
+    // dflash.attention.causal: some drafts (RadixArk's Qwen4 DFlash2) attend causally over the block - row i reads
+    // block key j only when j <= i.  The GLM drafts attend non-causally (every row reads every block key).
+    m.causal = num("attention.causal", 0) != 0.0 ? 1 : 0;
     if (const auto* tlv = G.get("dflash.target_layers"); tlv != nullptr && tlv->type == strata::MetaType::ARRAY)
         for (const auto& it : tlv->items) m.tl.push_back((int) it.num());
     if (const auto* mt = G.get("tokenizer.ggml.mask_token_id"); mt != nullptr && mt->is_num()) m.mask_tok = (int) mt->u;
@@ -1111,9 +1114,25 @@ static bool mv_cols(gf::MvJob j, int cols, size_t xq_s, size_t xf_s, size_t y_s,
     return true;
 }
 
+// DFlash2 bring-up diagnostics (the mirror of verify.cpp's DTRACE): MNTQ_DFLASH_TRACE names the call a crash died
+// in, and MNTQ_DFLASH_NO_INJ skips the ring injection entirely.  A bisect, not a setting.
+static bool dflash_trace_on_() {
+    static const bool on = [] {
+        const char* v = std::getenv("MNTQ_DFLASH_TRACE");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+static bool dflash_no_inj_() {
+    static const bool off = std::getenv("MNTQ_DFLASH_NO_INJ") != nullptr;
+    return off;
+}
+#define DTRACE_(...) do { if (dflash_trace_on_()) { std::fprintf(stderr, "mntq dflash: " __VA_ARGS__); std::fflush(stderr); } } while (0)
+
 bool GlmDflash::inject(int64_t lo, int64_t hi, cudaStream_t s, std::string& err) {
     Impl& m = *d_;
     if (hi <= lo) return true;
+    if (dflash_no_inj_()) return true;
     lo = std::max<int64_t>(lo, hi - m.window);
     const uint32_t full = m.K >= 32 ? 0xffffffffu : (1u << m.K) - 1u;
     const int KE = m.K * m.E, kvd = m.n_kv * kHeadDim;
@@ -1159,6 +1178,7 @@ bool GlmDflash::inject(int64_t lo, int64_t hi, cudaStream_t s, std::string& err)
     for (const auto& r : runs) {
         const int64_t p0 = r.first;
         const int n = (int) (r.second - r.first);
+        DTRACE_("inject run [%lld, %lld): %d rows\n", (long long) p0, (long long) r.second, n);
         // the staged rows (each position's K layers contiguous) -> feat; a run may wrap around the ring
         for (int i = 0; i < n;) {
             const size_t sl = (size_t) ((p0 + i) % m.ring);
@@ -1198,6 +1218,7 @@ bool GlmDflash::inject(int64_t lo, int64_t hi, cudaStream_t s, std::string& err)
     }
     if (s != ws && !runs.empty()) m.inj_pending = true;
     if (!ck(cudaGetLastError(), "inject", err)) return false;
+    DTRACE_("inject done\n");
     return true;
 }
 
@@ -1208,6 +1229,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
     n_max = std::min(n_max, m.block - 1);
     if (n_max < 1) return true;
     const int B = n_max + 1, E = m.E, qd = m.n_head * kHeadDim, kvd = m.n_kv * kHeadDim, cd = m.cdyn;
+    DTRACE_("draft_start anchor=%d n_past=%lld B=%d\n", anchor, (long long) n_past, B);
     cudaSetDevice(m.dev);
     const ggml_type_traits* tt = ggml_get_type_traits((ggml_type) emb_type);
     if (tt == nullptr || tt->to_float == nullptr || emb == nullptr) {
@@ -1227,6 +1249,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
     for (int t = 1; t < B; ++t) std::memcpy(m.emb_h + (size_t) t * E, m.mask_row.data(), (size_t) E * sizeof(float));
     cudaMemcpyAsync(m.h, m.emb_h, (size_t) B * E * sizeof(float), cudaMemcpyHostToDevice, s);
     cudaEventRecord(m.emb_ev, s);
+    DTRACE_("draft_start: emb uploaded\n");
     // (x: the float rows xq was quantized from, w.n_in apart - what F32 / BF16 weights read: xf_for)
     const auto job = [](const Impl::Mat& w, const void* xq, const float* x, float* y) {
         gf::MvJob j{w.w, xq, xf_for(w.type, x), y, nullptr, 1.0f, w.type, w.n_in, w.n_out};
@@ -1290,12 +1313,12 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
         if (split) {
             attn_split_kernel<<<dim3(m.n_kv, splits), 256, 0, s>>>(m.q, m.Kr + lay, m.Vr + lay, m.kv_pos, m.kb, m.vb,
                                                                   B, m.n_head, m.n_kv, n_past, m.ring, m.window, scale,
-                                                                  per_split, m.attn_part);
+                                                                  per_split, m.causal, m.attn_part);
             attn_merge_kernel<<<dim3(m.n_head, B), kHeadDim, 0, s>>>(m.attn_part, splits, B, m.n_head, m.n_kv, m.a);
         } else {
             attn_kernel<<<dim3(m.n_head, B), kHeadDim, smem, s>>>(m.q, m.Kr + lay, m.Vr + lay, m.kv_pos, m.kb, m.vb,
                                                                   B, m.n_head, m.n_kv, n_past, m.ring, m.window, scale,
-                                                                  m.a);
+                                                                  m.causal, m.a);
         }
         if (il == 0) dump("a0", m.a, (size_t) B * qd, s);
         gf::quantize_q8_1(m.a, m.aq, B * qd, s);
@@ -1322,6 +1345,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
         add_kernel<<<(B * E + 255) / 256, 256, 0, s>>>(m.h, m.xc, B * E);
         if (il == 0) dump("l0", m.h, (size_t) B * E, s);
     }
+    DTRACE_("draft_start: %d blocks queued\n", m.n_layer);
     m.inj_pending = false;
     // the mask rows' final norm, the target's head, the selector's gate, the candidates and the walk
     const int n = B - 1;
@@ -1415,11 +1439,13 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
         m.part_id, m.part_lg, m.top_k, m.sel_id, m.sel_lg);
     walk_kernel<<<1, m.rank, 0, s>>>(m.sel_id, m.sel_lg, m.sg, m.top_k, m.rank, m.sel_prev, m.sel_next, m.sel_type,
                                      anchor, n, m.tok, m.conf);
+    DTRACE_("draft_start: head + candidates + walk queued\n");
     cudaMemcpyAsync(m.tok_h, m.tok, (size_t) n * sizeof(int), cudaMemcpyDeviceToHost, s);
     cudaMemcpyAsync(m.conf_h, m.conf, (size_t) n * sizeof(float), cudaMemcpyDeviceToHost, s);
     m.pend_s = s;
     m.pend_n = n;
     m.pend_p_min = p_min;
+    DTRACE_("draft_start done: B=%d n=%d\n", B, n);
     return true;
 }
 
@@ -1430,7 +1456,9 @@ bool GlmDflash::draft_finish(std::vector<int32_t>& out, std::string& err, std::v
     const int n = m.pend_n;
     m.pend_n = 0;
     if (n <= 0) return true;
+    DTRACE_("draft_finish n=%d\n", n);
     if (!ck(cudaStreamSynchronize(m.pend_s), "draft", err)) return false;
+    DTRACE_("draft_finish: synced\n");
     if (m.head_timed) {
         m.head_timed = false;
         float ms = 0.0f;
@@ -1503,6 +1531,29 @@ bool GlmDflash::draft(int32_t anchor, int64_t n_past, int n_max, float p_min, co
 }
 
 int GlmDflash::top_k() const { return d_->top_k; }
+
+namespace {
+// A verify window's tap row: out[r][e] = the mean over the hc residual streams s of R[r][s][e].  R rows are
+// R_stride floats apart (hc * n_embd for a contiguous residual), out rows out_stride (a slot of the tap buffer
+// [rows][n_taps][n_embd]).  The device twin of `hc_mean_kernel` with a strided output.
+__global__ void tap_rows_kernel(const float* __restrict__ R, int64_t R_stride, float* __restrict__ out,
+                                int64_t out_stride, int E, int hc) {
+    const float* r = R + (size_t) blockIdx.x * R_stride;
+    float* o = out + (size_t) blockIdx.x * out_stride;
+    const float inv = 1.0f / (float) hc;
+    for (int e = threadIdx.x; e < E; e += blockDim.x) {
+        float a = 0.0f;
+        for (int s = 0; s < hc; ++s) a += r[(size_t) s * E + e];
+        o[e] = a * inv;
+    }
+}
+}  // namespace
+
+void dflash_tap_rows(const float* R, int64_t R_stride, float* out, int64_t out_stride, int n_embd, int hc,
+                     int rows, cudaStream_t stream) {
+    if (R == nullptr || out == nullptr || rows <= 0 || hc <= 0) return;
+    tap_rows_kernel<<<rows, 256, 0, stream>>>(R, R_stride, out, out_stride, n_embd, hc);
+}
 
 bool GlmDflash::last_rows(int n, std::vector<float>& hidden, std::vector<int>& cand, std::vector<float>& logit,
                           std::vector<int>& pick, std::vector<float>& conf) const {

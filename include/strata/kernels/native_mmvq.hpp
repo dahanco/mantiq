@@ -33,6 +33,10 @@ constexpr int native_q8_1_il_cp(int ncols) { return ncols <= 2 ? 2 : ncols <= 4 
 std::size_t native_q8_1_il_bytes(int n_in, int ncols);
 // Writes the plain q8_1 image AND its interleaved copy in one launch. ncols must be in 2..8.
 void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in, int ncols, void* stream);
+// The interleaved copy of columns already quantized into plain q8_1 blocks (whoever wrote them):
+// the same bytes native_quantize_q8_1_il writes, from the finished q8_1 image. ncols 2..8, CUDA only.
+// (Flash2's DFlash2 head needs it: its activations are quantized by the drafter's own kernels.)
+void native_q8_1_interleave(const void* x_q8_1, void* x_il, int n_in, int ncols, void* stream);
 // True when native_mmvq_il has a dedicated kernel for this shape (K-quants / IQ4_XS, 2..8 columns).
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) noexcept;
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y,

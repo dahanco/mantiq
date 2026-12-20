@@ -6,6 +6,69 @@ The released `v1.7.7` binaries contain the promoted lookup window and the EXPDEC
 The promoted CUDA build is `build-cuda`
 (CUDA 13.4, `sm_75;80;86;89`, `STRATA_NATIVE_EXPERTS=ON`, `STRATA_PORTABLE=ON`).
 
+## DFlash2 pack drafter (`--draft dflash2`) — Flash2's Niko-Strata DF2P port
+
+Ported from `zgsndzq/qwen4-35b-flash2` (itself Niko1221/Strata main): the generic DF2P pack drafter
+(`src/core/dflash2.cpp`, `src/kernels/cuda/dflash2.cu`, `include/strata/core/dflash2.hpp`,
+`kernels/dflash2.hpp` + `dflash2_mask.hpp`) for Qwen4, beside the existing GLM GGUF drafter
+(`--dflash`, exclusive with it). Verbatim copies except: Green-Context wiring removed (streams are
+plain), UBTree mode removed (the linear selector only; `tree_mode_` stays false), `kVerifyLongT`
+is 16 (Mantiq's widest window), and the causal-attention geometry is the literal `"flash_next"`.
+The draft head runs Flash2's interleaved path: `native_q8_1_interleave` (kernel + wrapper ported
+into `native_mmvq.cu`, same IL layout) feeding `native_mmvq_il` when the format/width is supported
+(`STRATA_DF2_HEAD_IL=0` falls back to plain `native_mmvq`). Small deps copied with
+them: `core/tap_plan.hpp`, `core/dflash2_attention_mode.hpp`, `kernels/gfx_arch.hpp`,
+`kernels/pdl.hpp` + `core/dispatch_stats.hpp` (PDL definitions in `src/kernels/cuda/pdl_defs.cu`:
+scope never set by Mantiq's recorder yet), `core/per_device_flag.hpp`, `core/sm120_series.hpp`,
+`core/nv8211.hpp`, `core/emulate.hpp`, `core/defaults_026.hpp`. `dp4a.hpp` gained Flash2's
+`STRATA_DP4A` macro; `NativeHead` gained a dead `is_split()/gather_rows()` stub (no peer head).
+
+Verifier taps (`set_taps` in `verify.hpp`/`verify.cpp`): the pack's requested layers
+(`cfg taps`, e.g. RadixArk pack 19/23/27/31/35) are captured per window row into the existing
+`tap_dev_` buffer — block-input style from the layer's `mixed_` after its HC read (the Qwen4 tap),
+output style from the completed residual. Style resolution is `tap_plan`'s (pack `cfg tap`, else
+Qwen4/RadixArk packs default to block-input), overridable with `--draft-tap`.
+
+Wiring (`--draft dflash2 --draft-model PACK`, `--draft-conf`, `--draft-fallback mtp|none`,
+`--mtp-draft-vocab`; default fallback none = solo, no MTP layer loaded, as Flash2): the pack loads
+before the prompt read (the prompt is then read through verify windows — a batched read captures
+no taps, the same trade the GGUF drafter makes), binds after `ver.init`, and drafts in
+`draft_after_commit`'s place from the committed window's taps. Window size by cumulative selector
+probability (`--draft-conf`) else `--spec-min-p`. Suffix lookup is deferred to the pack in this
+port. All three loops are wired: CLI, the artifact serve loop, and the repl/rows loop that
+`--serve` on a native pack actually routes to (`native_serve`). In the browser it is selected
+like any other drafter: Models page (or Settings > Model) > Drafting > DFlash2 - the settings
+writer (`serve/models.py`) discovers the pack beside the model (`Dflash/dflash2-q4_0-sel4.pack`
+under the installer's models folder, or the Flash2 release's `models/qwen4/dflash2/`) and writes
+`--draft dflash2 --draft-model <pack> --draft-conf 0.7 --spec 8`, plus `--mtp-draft-vocab` when
+one is found; the Draft dialog's file picker accepts the same `.pack`. The serve/repl loops call
+`begin_request` per turn (ring-log rebuild over the resume point; a cold ring only costs draft
+quality, never correctness) and `note_rows` on every committed window. A mid-request draft
+failure kills the drafter for the server and the MTP drafts from there on; the turn is never lost.
+
+Measured on this machine (RTX 3070 8 GB, Qwen4 UD-IQ1_S `pack-orig`, 199-token prompt, greedy,
+128 decoded, `--spec 8`; drafts via `dflash2-q4_0-sel4.pack` + the release `draft_vocab.bin`):
+
+| Arm | Decode | Acceptance |
+|---|---:|---|
+| MTP baseline (greedy: T=1, drafts skipped) | 73.2 tok/s | — |
+| MTP non-greedy (temp 0.7, the mode MTP drafts in) | 85.7 tok/s | 57/71 |
+| **DFlash2 pack, greedy** | **105.0 / 106.3 tok/s** (repeat) | 81/91 (89%) |
+| DFlash2 pack, non-greedy | 115.4 tok/s | 91/92 (99%) |
+
+Greedy output is deterministic across repeats and diverges from the T=1 token path at one
+near-tie token (the known batched-window vs token-path effect); corrupting every second draft
+drops acceptance to 16% with the continuation still coherent, so verification is doing its job.
+Solo mode (no `--mtp` at all) verified working. The IL head is bitwise the plain head: a greedy
+128-token run with `STRATA_DF2_HEAD_IL` on/off produced identical tokens.
+
+Serve (`--serve`, native pack → repl loop, same prompt, GEN1 128 + GEN2 resume 32):
+MTP 1436 ms decode (59/68 accepted) → **DF2 `--draft-conf 0.7`: 1327 ms (78/86; resume turn
+25/25)**. `--draft-conf 0` offers 259 drafts but decodes slower (1647 ms): on 8 GB the wider
+windows' expert traffic beats the extra accepted tokens, which is what the confidence cut is for.
+On this repetitive prompt MTP already accepts well, so the serve gain is modest (+8%); the CLI
+ladder above is the wider-window comparison.
+
 ## PLE compact read-ahead — `MNTQ_PLE_COMPACT`, `MNTQ_PLE_COPY_STREAM`
 
 * `PleTable::gather_raw_iq4nl()` copies a chunk's 16 rows/token as raw IQ4_NL bytes (90 B/row) instead of
