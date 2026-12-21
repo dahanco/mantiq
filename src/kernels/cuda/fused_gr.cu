@@ -307,6 +307,128 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
     }
 }
 
+// ---- Tier-1 port: STRATA_GR_UP75 (upstream Strata, MIT) ----
+// gr_up_multi_kernel's rows, sums and epilogue with the latency taken out of the warp's chain: a warp's 8 rows
+// of w_up are all loaded before any dot; a token's 8 activations per lane are read from shared memory once for
+// the 8 rows; the 8 rows' xor reductions run interleaved. On LR==320 the row's last 8 chunks are held 4 rows to
+// a uint4 and shuffled to lane j, so lane j still sums its two dots in gr_up_multi_kernel's order. Every row's
+// lane sums, xor tree (16,8,4,2,1) and epilogue are gr_up_multi_kernel's: the same bits. Adapted to this file's
+// dot8 (same 8-FMA order as upstream's unpack8+dot8u) and runtime T; upstream's q8_mixed tail does not exist here.
+__global__ void __launch_bounds__(THREADS, 4) gr_up75_kernel(GrMulti m) {
+    constexpr int RPW = HC * UPM_COLS / WARPS;    // 8 rows per warp
+    static_assert(RPW == 8 && UPM_COLS == 2 * WARPS && HC == 4, "geometry");
+    __shared__ __align__(16) float lo[kFusedGrMaxT][LR];
+    __shared__ float g[kFusedGrMaxT][HC][UPM_COLS];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int T = m.T;
+    const int d0 = blockIdx.x * UPM_COLS;
+    float mine[RPW];
+#pragma unroll
+    for (int i = 0; i < RPW; ++i) mine[i] = 0.0f;
+#pragma unroll
+    for (int bt = 0; bt < 2; ++bt) {
+        uint4 wa[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int r = 4 * bt + i, c = r >> 1, dd = warp + WARPS * (r & 1), row = c * N + d0 + dd;
+            wa[i] = __ldg(reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) row * LR) + lane);
+        }
+        uint4 wt = make_uint4(0, 0, 0, 0);
+        if constexpr (LR == 320) {
+            const int tj = lane & 7, ti = lane >> 3;
+            const int r = 4 * bt + ti, c = r >> 1, dd = warp + WARPS * (r & 1), row = c * N + d0 + dd;
+            wt = __ldg(reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) row * LR) + 32 + tj);
+        }
+        if (bt == 0) {
+            for (int i = t; i < T * LR; i += THREADS) lo[i / LR][i % LR] = m.a[i / LR].lo[i % LR];
+            __syncthreads();
+        }
+#pragma unroll 1
+        for (int k = 0; k < T; ++k) {
+            float tb = 0.0f;
+            if constexpr (LR == 320) {
+                const int tj = lane & 7;
+                tb = dot8(wt, lo[k] + (32 + tj) * 8);
+            }
+            float p[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float acc = dot8(wa[i], lo[k] + lane * 8);
+                if constexpr (LR == 320) {
+                    const int tj = lane & 7;
+                    const float b = __shfl_sync(0xffffffffu, tb, i * 8 + tj);
+                    if (lane < 8) acc += b;
+                }
+                p[i] = acc;
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) p[i] += __shfl_xor_sync(0xffffffffu, p[i], o);
+            }
+            if (lane == k) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) mine[4 * bt + i] = p[i];
+            }
+        }
+    }
+    if (lane < T) {
+        const FusedGrArgs& a = m.a[lane];
+        const bool apply = a.apply;
+        float rv[RPW], wn[RPW], bo[RPW];
+#pragma unroll
+        for (int i = 0; i < RPW; ++i) {
+            const int c = i >> 1, dd = warp + WARPS * (i & 1), row = c * N + d0 + dd;
+            rv[i] = a.R[row];
+            wn[i] = a.w_norm[row];
+            bo[i] = apply ? a.bo_prev[d0 + dd] : 0.0f;
+        }
+#pragma unroll
+        for (int i = 0; i < RPW; ++i) {
+            const int c = i >> 1, dd = warp + WARPS * (i & 1), row = c * N + d0 + dd;
+            float x0 = rv[i];
+            if (apply) {
+                x0 = fmaf(bo[i], 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC), x0);
+                a.R_out[row] = x0;
+            }
+            const float x = x0 * wn[i] * a.rs[c];
+            g[lane][c][dd] = x * sigmoidf_(mine[i]);
+        }
+    }
+    __syncthreads();
+    for (int i = t; i < T * UPM_COLS; i += THREADS) {
+        const int k = i / UPM_COLS, col = i - k * UPM_COLS;
+        float s = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) s += g[k][c][col];
+        m.a[k].mixed[d0 + col] = s / (float) HC;
+    }
+}
+
+// Upstream's rule: on LR==256 the kernel needs an explicit STRATA_GR_UP75>=2; on LR==320 an unset value means
+// the per-arch default (here: sm_86, upstream's nv_defaults table sets the env there). 3+ tokens only upstream.
+inline bool up75_on() {
+    const char* v = std::getenv("STRATA_GR_UP75");
+    if constexpr (LR == 256) {
+        return v != nullptr && std::atoi(v) >= 2;
+    } else {
+        if (v != nullptr) return std::atoi(v) != 0;
+        const char* perf = std::getenv("STRATA_SM86_PERF");
+        if (perf != nullptr && perf[0] == '0') return false;
+        static int per_dev[64];
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+        if (!per_dev[dev]) {
+            int major = 0, minor = 0;
+            const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+            if (!ok) cudaGetLastError();
+            per_dev[dev] = ok && major == 8 && minor == 6 ? 2 : 1;
+        }
+        return per_dev[dev] == 2;
+    }
+}
+
 }  // namespace
 
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
@@ -369,7 +491,8 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         }
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
-    gr_up_multi_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
+    if (n_tok >= 3 && up75_on()) gr_up75_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
+    else gr_up_multi_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "fused_gr_read_multi: %s\n", cudaGetErrorString(e));

@@ -50,6 +50,8 @@
 #include "strata/core/qwen_rows.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/prefill/qwen35moe_prefill.hpp"
+#include "strata/core/rtx30_q4.hpp"       // Tier-1 sm_86 gate (upstream Strata, MIT): STRATA_RTX30_Q4=1 fast mode
+#include "strata/core/defaults_026.hpp"   // qwen_defaults_026(): the v0.2.6-defaults master switch
 #include "strata/prefill/failure.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/glm_model.hpp"
@@ -1243,6 +1245,19 @@ static void set_env(const char* k, const char* v) {
 #else
     setenv(k, v, 1);
 #endif
+}
+
+// STRATA_ADAPT_LAG (upstream Strata, MIT): a verify window takes the adaptive tier's previous swaps only once
+// they are this many windows old, then waits for their copies (which have landed by then) - so the window that
+// first computes a swapped-in expert on the GPU depends on the window count, not on copy-completion timing.
+// Default 1 = Mantiq's usual nowait poll (apply_pending(false) at every window). Tier-1 measured on the 3070
+// is documented in docs/UPSTREAM_PORTS.md (sm_86 default-on upstream; here opt-in until that A/B says more).
+static int adapt_lag() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_ADAPT_LAG");
+        return e ? std::max(1, std::atoi(e)) : 1;
+    }();
+    return v;
 }
 
 // A failure in the request's own work - an allocation, a launch - is thrown (strata/prefill/failure.hpp) and
@@ -6397,7 +6412,37 @@ int main(int argc, char** argv) {
             // never above 2048: measured on this 8 GB card, a 4096 arena (own buffers, serve) dies in
             // cublasCreate and the borrow fit at 4096 leaves the one-shot path allocating its own buffers
             // instead of borrowing - 2048 is the largest chunk that runs in both paths here
-            if (o.prefill_chunk > 2048) o.prefill_chunk = 2048;
+            //
+            // Tier-1 port (upstream Strata 39920c2, PR8): with STRATA_RTX30_Q4=1 on sm_86, a 4096 request
+            // splits a ~4.1k prompt into 2 chunks (every expert streamed twice). Dropping the streamed
+            // ring 384->256 frees the difference, so ONE 4608-token chunk fits - but only when the same
+            // `fits` margins hold at ring=256, measured here before anything is committed. The ring env
+            // stays set for the process on success (prefill.cpp's ring_slots() reads it per call, which
+            // is what sizes the real arena); on failure it is removed and the 2048 cap stands.
+            bool rtx30_4608 = false;
+            if (o.prefill_chunk > 2048) {
+                const char* ring_env = std::getenv("STRATA_PREFILL_RING");
+                const bool ring_user_named = ring_env != nullptr && ring_env[0] != '\0';
+                const bool rtx30_fast_pf = strata::core::rtx30_q4_fast() &&
+                                           strata::core::rtx30_q4_env_sub("STRATA_RTX30_Q4_LM", true);
+                if (o.prefill_chunk == 4096 && rtx30_fast_pf && !ring_user_named &&
+                    !strata::qwen_defaults_026()) {
+                    set_env("STRATA_PREFILL_RING", "256");
+                    if (fits(4608)) {
+                        o.prefill_chunk = 4608;
+                        rtx30_4608 = true;
+                        std::fprintf(stderr, "mntq generate: rtx30_q4 prefill: chunk 4096 -> 4608 tokens in one "
+                                             "chunk with the streamed ring at 256 (sm_86, fits at ring=256)\n");
+                    } else {
+#if defined(_WIN32)
+                        _putenv_s("STRATA_PREFILL_RING", "");
+#else
+                        unsetenv("STRATA_PREFILL_RING");
+#endif
+                    }
+                }
+                if (!rtx30_4608) o.prefill_chunk = 2048;
+            }
             while (o.prefill_chunk > 256 && !fits(o.prefill_chunk)) o.prefill_chunk /= 2;
             const int64_t kept_slots = std::min<int64_t>(full_slots, slots_own(o.prefill_chunk));
             if (o.prefill_chunk != before) {
@@ -7618,7 +7663,33 @@ int main(int argc, char** argv) {
         if (o.prefill_auto) {
             for (const int64_t c : kAutoChunks) {
                 const int64_t k = slots_for(c);
-                if (k + 128 <= xcache.slots() && k * 100 <= kAutoLendPct * xcache.slots()) { chunk = c; return k; }
+                if (k + 128 <= xcache.slots() && k * 100 <= kAutoLendPct * xcache.slots()) {
+                    chunk = c;
+                    // Tier-1 port (upstream Strata 39920c2, PR8): auto picked 4096, which splits a
+                    // ~4.1k prompt into two chunks (experts streamed twice). With STRATA_RTX30_Q4=1
+                    // on sm_86 and no user-named ring, retry ONE 4608 chunk at ring=256 under the
+                    // same slot criteria; keep it (and the ring env) only if it fits.
+                    const char* ring_env = std::getenv("STRATA_PREFILL_RING");
+                    if (c == 4096 && strata::core::rtx30_q4_fast() &&
+                        strata::core::rtx30_q4_env_sub("STRATA_RTX30_Q4_LM", true) &&
+                        !strata::qwen_defaults_026() && !(ring_env != nullptr && ring_env[0] != '\0')) {
+                        set_env("STRATA_PREFILL_RING", "256");
+                        const int64_t k4608 = slots_for(4608);
+                        if (k4608 > 0 && k4608 + 128 <= xcache.slots() &&
+                            k4608 * 100 <= kAutoLendPct * xcache.slots()) {
+                            chunk = 4608;
+                            std::fprintf(stderr, "mntq serve: rtx30_q4 prefill: auto chunk 4096 -> 4608 tokens "
+                                                 "in one chunk with the streamed ring at 256\n");
+                            return k4608;
+                        }
+#if defined(_WIN32)
+                        _putenv_s("STRATA_PREFILL_RING", "");
+#else
+                        unsetenv("STRATA_PREFILL_RING");
+#endif
+                    }
+                    return k;
+                }
             }
             return 0;
         }
@@ -8061,6 +8132,7 @@ int main(int argc, char** argv) {
         }
         // plan v0.3 P6: swaps in flight - (residency index, slot) admitted when adapt_ev has completed
         std::vector<std::pair<int32_t, int32_t>> pending;
+        int pending_age = 0;   // the windows the pending swaps have waited (STRATA_ADAPT_LAG)
         cudaEvent_t adapt_ev = nullptr;
         cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
         // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own
@@ -8084,7 +8156,14 @@ int main(int argc, char** argv) {
             for (auto& st : stages) st->adapt_live = false;
             for (const auto& [i, slot] : pending) host_res[(size_t) i] = slot;
             pending.clear();
+            pending_age = 0;
             res_upload();
+        };
+        // STRATA_ADAPT_LAG: hold the commit until the swaps are lag windows old, then wait (they have landed);
+        // lag 1 (default) is the plain nowait poll.
+        auto apply_pending_lagged = [&]() {
+            if (adapt_lag() <= 1 || pending.empty()) { apply_pending(false); return; }
+            if (++pending_age >= adapt_lag()) apply_pending(true);
         };
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
         auto adapt = [&]() -> bool {
@@ -9243,7 +9322,7 @@ int main(int argc, char** argv) {
                 drive.d.layers = 0;
                 drive.d.experts = 0;
                 drive.d.failed = false;
-                apply_pending(false);
+                apply_pending_lagged();
                 if (hist_n > 0) {
                     // the tails the penalties count over, ONE PER ROW: the tokens the state has consumed, the
                     // fed-back head `x` (it joins `consumed` only after this window commits), then the drafts
@@ -10163,6 +10242,7 @@ int main(int argc, char** argv) {
         }
         // plan v0.3 P6: swaps in flight - (residency index, slot) admitted when adapt_ev has completed
         std::vector<std::pair<int32_t, int32_t>> pending;
+        int pending_age = 0;   // the windows the pending swaps have waited (STRATA_ADAPT_LAG)
         cudaEvent_t adapt_ev = nullptr;
         cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
         auto apply_pending = [&](bool wait) {
@@ -10171,8 +10251,15 @@ int main(int argc, char** argv) {
             else if (cudaEventQuery(adapt_ev) != cudaSuccess) return;
             for (const auto& [i, slot] : pending) host_res[(size_t) i] = slot;
             pending.clear();
+            pending_age = 0;
             if (d_res != nullptr)
                 cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        };
+        // STRATA_ADAPT_LAG: hold the commit until the swaps are lag windows old, then wait (they have landed);
+        // lag 1 (default) is the plain nowait poll.
+        auto apply_pending_lagged = [&]() {
+            if (adapt_lag() <= 1 || pending.empty()) { apply_pending(false); return; }
+            if (++pending_age >= adapt_lag()) apply_pending(true);
         };
         // Plan v0.3 P6: the VRAM tier follows the conversation.  Candidates are missing experts routed at least
         // twice (decayed); each is paired with its layer's least-routed resident expert and swapped when it was
@@ -10464,7 +10551,7 @@ int main(int argc, char** argv) {
             drive.d.layers = 0;
             drive.d.experts = 0;
             drive.d.failed = false;
-            apply_pending(false);
+            apply_pending_lagged();
             // whole vs split-halves: timed per window width by `wsplit` unless --spec-split / --no-spec-split fixes it
             const bool split_win = o.spec_split < 0 ? wsplit.split(T) : o.spec_split > 0;
             ver.set_split(split_win);
@@ -12561,7 +12648,7 @@ int main(int argc, char** argv) {
                     drive.d.layers = 0;
                     drive.d.experts = 0;
                     drive.d.failed = false;
-                    apply_pending(false);
+                    apply_pending_lagged();
                     // whole vs split-halves: timed per window width by `wsplit` unless --spec-split / --no-spec-split fixes it
                     const bool split_win = o.spec_split < 0 ? wsplit.split(T) : o.spec_split > 0;
                     ver.set_split(split_win);

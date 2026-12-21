@@ -618,3 +618,60 @@ Recommended: `--prefill 4096 MNTQ_QM_PREFILL_HEADROOM_MIB=96 MNTQ_QM_PREFILL_MIN
 needs ~1.9 GiB of arena; on an 8 GB card with a busy desktop or a second model running, it can still fail to
 allocate. `--prefill 256` is the robust fallback. Bigger prefill is no longer blocked by LMCache/CacheBlend ideas;
 it was blocked by 252 MiB of headroom and a 256-slot floor, not by math.
+
+## Tier-1 sm_86 port from upstream Strata (2026-12-21, RTX 3070 A/Bs)
+
+Ports of upstream's sm_86 work (the `rtx30` PR series of 2026-12-15 and the `nv_defaults` sm_86 bitwise
+table), adapted to Mantiq's stripped engines. Bench harness: `C:\tmp3\tier1_bench.py` (deterministic arms:
+`--adapt-every 0 --expert-cache 4500`, pack-orig UD-IQ1_S, output-token hash compared per arm; logs
+`C:\tmp3\tier1_*.log`). Headline stacked result (all switches on vs all off, 8K prompt, 256 greedy):
+**output 256/256 identical, prefill +6.1% (1622 -> 1717 tok/s), decode +1.7% avg (64.1 -> 65.2 tok/s)**.
+Upstream's larger stacked figure (+10% on a 3060) includes members whose gains Mantiq already had
+(nowait polling, below) or measured neutral here (B6 rows) - the delta above is what is actually new.
+
+### Prefill ring relaxation: one 4608 chunk instead of two 2048s - `STRATA_RTX30_Q4=1` (opt-in)
+
+Upstream `39920c2` (PR8). The 8192-cliff rule it guards against does not exist in Mantiq (the header rule is
+dead code, no caller), and there is no `lm_run` layer-major walk to borrow-tail - so the portable core is the
+ring trick only: with `STRATA_RTX30_Q4=1` on sm_86 and no user-named `STRATA_PREFILL_RING`, a `--prefill 4096`
+request retries at ring=256 with a single 4608-token chunk under the same `fits` margins as the 2048 path
+(`generate.cpp` clamp block; the same retry exists in `plan_lend`'s auto branch for serve). `ring_slots()`
+re-reads the env per call, so the relaxed ring is what sizes the real arena. Also ported:
+`Prefill::chunk_max()` and `include/strata/core/rtx30_q4.hpp` (upstream, MIT, verbatim).
+
+| Prompt | Gate off (2048 cap) | Gate on (4608, ring 256) | Change |
+|---|---:|---:|---:|
+| 3999 tok | 1535.6 tok/s, 2 chunks, 1466 cache slots | **1759.9 tok/s, 1 chunk, 531 slots** | **+14.6%** |
+| 7999 tok | 1622.4 tok/s, 4 chunks | **1814.4 tok/s**, 2 chunks | **+11.8%** |
+
+Decode unchanged (63.3 -> 63.1 tok/s). At a fixed expert cache the output is 128/128 identical (the chunk
+size does not change the arithmetic); under auto-cache sizing the output differs in 2/128 tokens because the
+bigger arena reserve leaves 531 vs 1466 slots - the documented residency-rounding effect, not a chunk effect.
+Stays opt-in like upstream; serve model configs that want it write `STRATA_RTX30_Q4=1` and `--prefill 4096`.
+The `plan_lend` serve-site retry is compiled but was not A/B'd through `--serve` (the clamp path above was).
+
+### sm_86 bitwise switches
+
+| Switch | Port | Default here | Measured on the 3070 |
+|---|---|---|---|
+| `STRATA_ATTN_DAILY` | pre75 chunk + merge_v2 (`qsa_decode_attn.cu`, upstream PR #540 arithmetic; no PDL/fp8 modes) | **on for sm_86** (`=0` / `STRATA_SM86_PERF=0` off) | output 256/256 identical; decode neutral (+0.3%); prefill +5% |
+| `STRATA_QSA_ROWS` | register-resident block scores, NQ<=4 (`qsa_select.cu`; upstream SMEM 5..8 variant not ported) | **on for sm_86** (same opt-outs) | output 256/256 identical; decode neutral at 8K (upstream measured the win at 131K context) |
+| `STRATA_CPU_IQ_ALL_EXACT1` | existing runtime-bit-checked exact one-token rows wired into the blob path (`native_expert.cpp`); upstream's `Fmt32` rewrite not ported | **on** (`=0` off); per-type picker still gates | inert for IQ1_S here (no AVX-512, type 19 uncovered); IQ3_XXS/S types are bit-checked against ggml at startup before use |
+| `STRATA_GR_UP75` | hoisted-load up kernel (`fused_gr.cu`, 3+ tokens) | LR=256 build: explicit `=2` only (upstream's rule); LR=320: sm_86 default in code | output 256/256 identical (seeded non-greedy); decode neutral |
+| `STRATA_ADAPT_LAG` | pending swaps commit only once `lag` windows old, then wait (`generate.cpp` all three loops) | 1 = unchanged nowait poll; `=2` opt-in | tier on: decode equal-or-steadier (73.1-77.3 -> 77.4-77.9), output identical in all reps; no default flip (Mantiq's unconditional nowait already had lag's stall avoidance) |
+| `STRATA_ADAPT_NOWAIT` | already unconditional in Mantiq (`apply_pending(false)` polling) | n/a (nothing to port; upstream's is sm_60-only anyway) | - |
+| `MNTQ_B6_MMVQ_ROWS` | already present | off (unchanged) | measured neutral on this card earlier (see B6 section) - not flipped |
+
+### Not ported (evidence)
+
+- **PR7 prefill experiments** (`8ed9a598e`: P2 prompt-attn, Ozaki selector, GDN-TC tiles/NP, `PF_R16`,
+  `PF_SG_DOT`, `PF_FUSE_INJECT`, fused combine+HC write): the commit only re-gates existing upstream
+  experiments behind `rtx30_q4_pf_exp()` (itself *reduced-precision, non-bitwise* per its header). None of
+  those kernels exists in Mantiq (`git grep` for `pf_fuse_combine_write|launch_i8_v4|gdn_rec_tc|pf_r16|
+  PF_FUSE_INJECT` over `src/ include/` is empty); porting PR7 means porting the experiments.
+- **`STRATA_SIDE_MIXER=2`**: upstream runs the GDN gates / QSA query chain on side streams of the verify
+  graph (`verify.cpp` `g_side_mixer()`, `verify.hpp:984`). Mantiq's verify records one stream inline; this is
+  a graph restructure, not a kernel port.
+- **`STRATA_GU_SWIGLU`**: upstream's fused kernel only replaces its 16-lane `native_gu_multi_kernel` path
+  (n_embd 2560 split formats / sub64 IQ). Mantiq has no multi-kernel family to fuse into - its grouped path
+  is the 256-thread `native_gu_kernel` - so this needs that family first.

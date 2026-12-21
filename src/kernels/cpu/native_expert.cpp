@@ -324,6 +324,32 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             return;
         }
     }
+    // STRATA_CPU_IQ_ALL_EXACT1 (upstream sm_86 default): at one token, the exact one-token rows (ggml's
+    // float order, runtime-checked bit-identical to ggml's dot in pick_rows1) serve the gate/up pair on
+    // this contiguous-blob path too - the split path (native_gu_rows_split) already uses them, and ggml's
+    // vec_dot rebuilds IQ3_XXS signs / IQ3_S 9-bit indices in vectors per row. =0 keeps ggml's dot.
+    static const bool exact1 = [] {
+        const char* v = std::getenv("STRATA_CPU_IQ_ALL_EXACT1");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (exact1 && nt == 1 && f.gu_type == f.up_type && r1 > r0) {
+        if (RowsFn fn = exact_rows1(f.gu_type); fn != nullptr) {
+            thread_local std::vector<float> gbuf, ubuf;
+            const int nr = r1 - r0;
+            gbuf.resize((size_t) nr);
+            ubuf.resize((size_t) nr);
+            float* go[1] = {gbuf.data()};
+            float* uo[1] = {ubuf.data()};
+            const int n = (int) f.n_embd;
+            fn(f.gu_type, blob + (size_t) r0 * f.gu_row, f.gu_row, n, act, 1, go, 0, nr);
+            fn(f.up_type, blob + f.up_off + (size_t) r0 * f.up_row, f.up_row, n, act, 1, uo, 0, nr);
+            for (int r = 0; r < nr; ++r) {
+                const float g = gbuf[(size_t) r], u = ubuf[(size_t) r];
+                ff[0][r0 + r] = (g / (1.f + std::exp(-g))) * u;
+            }
+            return;
+        }
+    }
     const ggml_vec_dot_t gdot = traits(f.gu_type)->vec_dot;
     const ggml_vec_dot_t udot = f.up_type == f.gu_type ? gdot : traits(f.up_type)->vec_dot;
     const uint8_t* ublob = blob + f.up_off;

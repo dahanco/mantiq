@@ -63,6 +63,9 @@ public:
     /// request lends only the slots its prompt needs.  The stream must be idle (between prompts).
     bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err);
     int64_t chunk() const;
+    /// The largest chunk `init` laid out (T_max): a relayout/request may ask for at most this many tokens.
+    /// Ported from upstream Strata (39920c2) for the sm_86 ring-relax sizing in generate.cpp.
+    int64_t chunk_max() const;
 
     /// The share of the streamed experts' bytes DMA-able straight from pinned RAM (1 = all).  Sizes the streamed
     /// ring (a big one only pays when the copy engine, not the host copies, is the limit); set before bytes_needed.
