@@ -25,6 +25,7 @@
 
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/core/rtx30_q4.hpp"   // Tier-2 port: the sm_86 IL rows tables' gate (upstream Strata, MIT)
 #include "q8_1_il.cuh"
 
 #include <cuda_fp16.h>
@@ -1585,13 +1586,70 @@ __global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w
 }
 
 int g_il_rows = -1;   // tests/benchmarks override; -1: MNTQ_MMVQ_IL_ROWS or the built-in heuristic
-int il_rows_for(int ncols, int n_out) {
+
+// ---- Tier-2 port: the sm_86 IL rows tables (upstream Strata, MIT; measured on RTX 3090 Ti by
+// mmvq_il_parity --bench --emit-table, 0-ULP bitwise vs native_mmvq at every T): rows a warp per
+// (type, n_out class, columns); 0 = the plain kernel wins this cell. Active only under
+// STRATA_RTX30_Q4=1 on sm_86 (upstream's il_cc 861 gate; STRATA_RTX30_Q4_MMVQ_IL58=0 opts out).
+// The pf-variant tables (Q6_K hoisted-load, upstream kIlPf_86) are NOT ported: Mantiq's IL kernel has no
+// pf bodies - rows only, which is the part measured to cut the T=5..8 cliff on the plain kernel.
+struct IlRows86 { int type; uint8_t r[3][5]; };
+constexpr IlRows86 kIlRows86Rtx30[] = {   // columns 2..4
+    {23, {{0, 4, 2, 4, 2}, {0, 4, 2, 4, 2}, {0, 4, 1, 2, 1}}},   // IQ4_XS
+    {12, {{0, 2, 2, 4, 4}, {0, 2, 2, 1, 1}, {0, 2, 1, 2, 2}}},   // Q4_K
+    {13, {{0, 0, 1, 4, 4}, {0, 2, 1, 2, 2}, {0, 2, 2, 2, 2}}},   // Q5_K
+    {14, {{0, 0, 0, 1, 1}, {0, 0, 1, 1, 1}, {0, 0, 2, 1, 2}}},   // Q6_K
+    {11, {{0, 2, 2, 2, 2}, {0, 4, 1, 2, 1}, {0, 4, 2, 2, 2}}},   // Q3_K
+};
+struct IlRows58_86 { int type; uint8_t r[4][5]; };
+constexpr IlRows58_86 kIlRows58_86[] = {   // columns 5..8; rows 4 runs as 2 there (upstream launch rule)
+    {23, {{0, 0, 2, 2, 2}, {0, 2, 4, 2, 2}, {0, 4, 2, 2, 2}, {1, 2, 1, 1, 1}}},   // IQ4_XS
+    {12, {{0, 4, 2, 2, 2}, {0, 0, 4, 4, 4}, {0, 2, 2, 2, 2}, {0, 1, 4, 4, 4}}},   // Q4_K
+    {13, {{0, 2, 2, 2, 2}, {0, 1, 4, 4, 4}, {0, 4, 2, 2, 4}, {0, 1, 1, 4, 2}}},   // Q5_K
+    {14, {{0, 2, 2, 2, 2}, {0, 4, 4, 2, 2}, {0, 4, 4, 2, 2}, {0, 4, 1, 4, 4}}},   // Q6_K
+    {11, {{0, 0, 2, 2, 4}, {0, 4, 1, 1, 1}, {0, 4, 4, 4, 4}, {0, 4, 4, 4, 4}}},   // Q3_K
+};
+inline int il86_nout_class(int n_out) {
+    return n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
+}
+// The table's rows for a cell, or -1 when the type is not in the tables (Q2_K: heuristic keeps serving).
+inline int il86_rows(int type, int ncols, int n_out) {
+    const int cls = il86_nout_class(n_out);
+    if (ncols <= 4) {
+        for (const auto& t : kIlRows86Rtx30)
+            if (t.type == type) return t.r[ncols - 2][cls];
+        return -1;
+    }
+    for (const auto& t : kIlRows58_86)
+        if (t.type == type) return t.r[ncols - 5][cls];
+    return -1;
+}
+inline bool il86_table_active() {
+    static int per_dev[64] = {};   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (!per_dev[dev]) {
+        int maj = 0, mnr = 0;
+        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        if (!ok) cudaGetLastError();
+        per_dev[dev] = ok && maj == 8 && mnr == 6 && strata::core::rtx30_q4_active(dev) &&
+                               strata::core::rtx30_q4_env_sub("STRATA_RTX30_Q4_MMVQ_IL58", true)
+                           ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+}
+
+int il_rows_for(int type, int ncols, int n_out) {
     if (g_il_rows >= 1 && g_il_rows <= 4) return g_il_rows;
     static const int env = [] {
         const char* v = std::getenv("MNTQ_MMVQ_IL_ROWS");
         return v ? std::atoi(v) : 0;
     }();
     if (env >= 1 && env <= 4) return env;
+    if (il86_table_active()) {
+        if (const int r = il86_rows(type, ncols, n_out); r >= 0) return r;   // 0 included: plain kernel
+    }
     return ncols <= 4 && n_out >= 1024 ? 2 : 1;
 }
 
@@ -1605,14 +1663,22 @@ void launch_il_one(const void* weights, const void* x_il, float* y, int n_in, in
     launch_check();
 }
 
-// Two rows a warp at most: beyond that the acc[4][R][NC] register array costs more occupancy than the extra reuse
-// buys on the desktop cards this engine targets. ncols 6..8 always stay at one row.
+// Two rows a warp at most on the heuristic path: beyond that the acc[4][R][NC] register array costs more
+// occupancy than the extra reuse buys on the desktop cards this engine targets. ncols 6..8 always stay at one
+// row there. Under the sm_86 tables (Tier-2 port) the measured rows count rules instead: 4 at <=4 columns
+// (instantiated below), clamped to 2 at 5..8 columns as upstream runs it.
 template <typename I>
-void launch_il(const void* weights, const void* x_il, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
-    const bool two = ncols <= 5 && il_rows_for(ncols, n_out) >= 2;
+void launch_il(int type, const void* weights, const void* x_il, float* y, int n_in, int n_out, int ncols,
+               cudaStream_t s) {
+    const int rows = il_rows_for(type, ncols, n_out);
+    const bool tbl = il86_table_active() && rows >= 0 && il86_rows(type, ncols, n_out) >= 0;
+    int rsel = 1;
+    if (tbl) rsel = rows >= 4 ? (ncols <= 4 ? 4 : 2) : rows >= 2 ? 2 : 1;
+    else rsel = ncols <= 5 && rows >= 2 ? 2 : 1;
 #define MNTQ_IL_COL(N)                                                                                               \
     case N:                                                                                                          \
-        if (two) launch_il_one<I, N, 2>(weights, x_il, y, n_in, n_out, s);                                           \
+        if (rsel >= 4) launch_il_one<I, N, 4>(weights, x_il, y, n_in, n_out, s);                                     \
+        else if (rsel >= 2) launch_il_one<I, N, 2>(weights, x_il, y, n_in, n_out, s);                                \
         else launch_il_one<I, N, 1>(weights, x_il, y, n_in, n_out, s);                                               \
         break
     switch (ncols) {
@@ -1758,9 +1824,20 @@ void native_q8_1_interleave(const void* x_q8_1, void* x_il, int n_in, int ncols,
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) noexcept {
     if (ncols < 2 || ncols > 8 || n_out <= 0) return false;
     switch (ggml_type) {
-        case 10: case 11: case 12: case 13: case 14: case 23: return true;   // Q2_K..Q6_K, IQ4_XS
+        case 10: case 11: case 12: case 13: case 14: case 23: break;   // Q2_K..Q6_K, IQ4_XS
         default: return false;
     }
+    // Tier-2: under the sm_86 tables a 0 cell declines the interleaved kernel (the plain kernel measured
+    // faster there); g_il_rows / MNTQ_MMVQ_IL_ROWS overrides keep serving, as in il_rows_for.
+    if (g_il_rows < 1 || g_il_rows > 4) {
+        static const bool env_set = [] {
+            const char* v = std::getenv("MNTQ_MMVQ_IL_ROWS");
+            const int e = v ? std::atoi(v) : 0;
+            return e >= 1 && e <= 4;
+        }();
+        if (!env_set && il86_table_active() && il86_rows(ggml_type, ncols, n_out) == 0) return false;
+    }
+    return true;
 }
 
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y,
@@ -1774,12 +1851,12 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
     validate_stream(stream);
     const auto s = static_cast<cudaStream_t>(stream);
     switch (ggml_type) {
-        case 10: validate_shape(n_in, ncols, Q2KTraits::DIV); launch_il<IlQ2K>(weights, x_il, y, n_in, n_out, ncols, s); break;
-        case 11: validate_shape(n_in, ncols, Q3KTraits::DIV); launch_il<IlQ3K>(weights, x_il, y, n_in, n_out, ncols, s); break;
-        case 12: validate_shape(n_in, ncols, Q4KTraits::DIV); launch_il<IlQ4K>(weights, x_il, y, n_in, n_out, ncols, s); break;
-        case 13: validate_shape(n_in, ncols, Q5KTraits::DIV); launch_il<IlQ5K>(weights, x_il, y, n_in, n_out, ncols, s); break;
-        case 14: validate_shape(n_in, ncols, Q6KTraits::DIV); launch_il<IlQ6K>(weights, x_il, y, n_in, n_out, ncols, s); break;
-        case 23: validate_shape(n_in, ncols, IQ4XSTraits::DIV); launch_il<IlIQ4XS>(weights, x_il, y, n_in, n_out, ncols, s); break;
+        case 10: validate_shape(n_in, ncols, Q2KTraits::DIV); launch_il<IlQ2K>(ggml_type, weights, x_il, y, n_in, n_out, ncols, s); break;
+        case 11: validate_shape(n_in, ncols, Q3KTraits::DIV); launch_il<IlQ3K>(ggml_type, weights, x_il, y, n_in, n_out, ncols, s); break;
+        case 12: validate_shape(n_in, ncols, Q4KTraits::DIV); launch_il<IlQ4K>(ggml_type, weights, x_il, y, n_in, n_out, ncols, s); break;
+        case 13: validate_shape(n_in, ncols, Q5KTraits::DIV); launch_il<IlQ5K>(ggml_type, weights, x_il, y, n_in, n_out, ncols, s); break;
+        case 14: validate_shape(n_in, ncols, Q6KTraits::DIV); launch_il<IlQ6K>(ggml_type, weights, x_il, y, n_in, n_out, ncols, s); break;
+        case 23: validate_shape(n_in, ncols, IQ4XSTraits::DIV); launch_il<IlIQ4XS>(ggml_type, weights, x_il, y, n_in, n_out, ncols, s); break;
         default: throw std::invalid_argument("native_mmvq_il: unsupported format");
     }
 }

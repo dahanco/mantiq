@@ -51,6 +51,7 @@
 #include "strata/prefill/prefill.hpp"
 #include "strata/prefill/qwen35moe_prefill.hpp"
 #include "strata/core/rtx30_q4.hpp"       // Tier-1 sm_86 gate (upstream Strata, MIT): STRATA_RTX30_Q4=1 fast mode
+#include "strata/core/rtx30_q4_draft.hpp" // Tier-2 port: upstream PR10 EV spec-width selector (linear part)
 #include "strata/core/defaults_026.hpp"   // qwen_defaults_026(): the v0.2.6-defaults master switch
 #include "strata/prefill/failure.hpp"
 #include "strata/core/native_dense.hpp"
@@ -1256,6 +1257,17 @@ static int adapt_lag() {
     static const int v = [] {
         const char* e = std::getenv("STRATA_ADAPT_LAG");
         return e ? std::max(1, std::atoi(e)) : 1;
+    }();
+    return v;
+}
+
+// STRATA_RTX30_EV=1 (Tier-2 port, upstream PR10): the EV selector sizes MTP/DF2 verify windows by
+// calibrated expected tokens per ms instead of the static confidence cuts. Opt-in (upstream gates its
+// serve use on STRATA_RTX30_Q4 too); DraftPolicy's MTP-vs-lookup choice is unchanged and still applies.
+static bool rtx30_ev_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_RTX30_EV");
+        return e != nullptr && e[0] == '1' && e[1] == '\0' && strata::core::rtx30_q4_active();
     }();
     return v;
 }
@@ -8412,6 +8424,8 @@ int main(int argc, char** argv) {
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         policy.set_sizes(lookup_size_mask(o));  // --lookup-max-t: MTP sizes plus the lookup-only widths
+        strata::core::Rtx30SpecSelector evsel(!strata::core::rtx30_q4_resident_card());   // STRATA_RTX30_EV (Tier-2)
+        evsel.reset_calibration(use_df2pak);   // the mode's calibration prior until the first begin_request
         // PolyStrata's timing choice of whole vs split-halves verify windows (strata/spec/window_split.hpp);
         // `--spec-split` / `--no-spec-split` force one mode instead.
         strata::spec::WindowSplitPolicy wsplit;
@@ -8873,6 +8887,9 @@ int main(int argc, char** argv) {
                 ids32.reserve(cur.size());
                 for (int64_t t : cur) ids32.push_back((int32_t) t);
                 bool cold = false;
+                if (rtx30_ev_on())
+                    evsel.begin_request((int64_t) ids32.size(), use_df2pak,
+                                        !strata::core::rtx30_q4_resident_card());
                 if (!df2pak.begin_request(ids32.data(), (int64_t) ids32.size(), reread_to > 0 ? 0 : resume, &cold)) {
                     std::fprintf(stderr, "mntq serve: --draft dflash2: begin_request failed (%s); ring reset\n",
                                  err.c_str());
@@ -9301,6 +9318,15 @@ int main(int argc, char** argv) {
                     T = 1 + keep;
                 }
 #endif
+                // Tier-2 (STRATA_RTX30_EV=1): the EV selector sizes this window from the drafts' confidences
+                // by calibrated expected tokens per ms, in place of the static cuts above. Lookup may still
+                // replace it below; greedy MTP stays T=1 (only the pack still speculates when greedy).
+                if (rtx30_ev_on() && !first_window && !force_end && !use_dflash &&
+                    (use_df2pak || !req_sp.greedy)) {
+                    evsel.set_context(p);
+                    const int cap = use_df2pak ? 1 + df2pak_ndraft : S_mtp;
+                    T = evsel.choose_linear_T(dprob.data(), cap);
+                }
                 // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
                 // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
                 bool from_sfx = false;
@@ -9459,6 +9485,8 @@ int main(int argc, char** argv) {
                 if (timed_round && !eos)
                     policy.observe(from_sfx, T, a, sfx_match,
                                    std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                if (rtx30_ev_on() && timed_round && !eos && !from_sfx)
+                    evsel.observe(T, std::chrono::duration<double, std::milli>(Clock::now() - round0).count(), a);
                 if (eos) { finish = "stop"; break; }
                 if (stop_req.load()) { finish = "cancel"; break; }
                 x = outv[(size_t) a];
@@ -10452,6 +10480,8 @@ int main(int argc, char** argv) {
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
         policy.set_sizes(lookup_size_mask(o));      // --lookup-max-t: MTP sizes plus the lookup-only widths
+        strata::core::Rtx30SpecSelector evsel(!strata::core::rtx30_q4_resident_card());   // STRATA_RTX30_EV (Tier-2)
+        evsel.reset_calibration(use_df2pak);   // the mode's calibration prior until the first begin_request
         // PolyStrata's timing choice of whole vs split-halves verify windows (strata/spec/window_split.hpp).
         strata::spec::WindowSplitPolicy wsplit;
         std::vector<int32_t> sbuf((size_t) o.spec, 0);
@@ -10515,6 +10545,12 @@ int main(int argc, char** argv) {
                 dfl_this = true;
             }
 #endif
+            // Tier-2 (STRATA_RTX30_EV=1): EV sizing of the MTP/DF2 window (see the serve loop's site).
+            if (rtx30_ev_on() && !first_window && !use_dflash && (use_df2pak || !sp.greedy)) {
+                evsel.set_context(p);
+                const int cap = use_df2pak ? 1 + df2pak_ndraft : S_mtp;
+                T = evsel.choose_linear_T(dprob.data(), cap);
+            }
             bool from_sfx = false;
             int sfx_match = 0;
             int sfx_k = 0;
@@ -10624,6 +10660,7 @@ int main(int argc, char** argv) {
                 const double rm = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 total_ms += rm;
                 if (timed_round) policy.observe(from_sfx, T, a, sfx_match, rm);
+                if (rtx30_ev_on() && timed_round && !from_sfx) evsel.observe(T, rm, a);
                 prompt_answer_stopped = eos;
                 break;   // the REPL block answers the rest of the conversation
             }
@@ -10672,6 +10709,7 @@ int main(int argc, char** argv) {
             const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             total_ms += round_ms;
             if (timed_round) policy.observe(from_sfx, T, a, sfx_match, round_ms);
+            if (rtx30_ev_on() && timed_round && !from_sfx) evsel.observe(T, round_ms, a);
             if (rounds % 64 == 0)
                 std::fprintf(stderr, "mntq generate: position %lld, %lld tokens, %lld rounds\n", (long long) p,
                              (long long) produced.size(), (long long) rounds);
@@ -12437,6 +12475,9 @@ int main(int argc, char** argv) {
                     for (int64_t t : hist) full.push_back((int32_t) t);
                     for (int64_t t : turn) full.push_back((int32_t) t);
                     bool cold = false;
+                    if (rtx30_ev_on())
+                        evsel.begin_request((int64_t) full.size(), use_df2pak,
+                                            !strata::core::rtx30_q4_resident_card());
                     if (!df2pak.begin_request(full.data(), (int64_t) full.size(), p, &cold)) {
                         std::fprintf(stderr, "mntq repl: --draft dflash2: begin_request failed (%s); ring reset\n",
                                      e.c_str());
@@ -12638,6 +12679,13 @@ int main(int argc, char** argv) {
                         dfl_this = true;
                     }
 #endif
+                    // Tier-2 (STRATA_RTX30_EV=1): EV sizing of the MTP/DF2 window (see the serve loop's site).
+                    if (rtx30_ev_on() && !fw && !force_end && !use_dflash && !from_sfx &&
+                        (use_df2pak || !req_greedy)) {
+                        evsel.set_context(p);
+                        const int cap = use_df2pak ? 1 + df2pak_ndraft : T;
+                        T = evsel.choose_linear_T(dprob.data(), cap);
+                    }
                     if (p + T > o.max_context) break;
                     const bool win_force = force_end;   // this window's output is replaced by the think-end token: no pack draft from it
                     window[0] = x;
@@ -12742,6 +12790,7 @@ int main(int argc, char** argv) {
                     if (n_out >= cap) break;
                     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                     if (timed) policy.observe(from_sfx, T, a, sfx_match, round_ms);
+                    if (rtx30_ev_on() && timed && !from_sfx) evsel.observe(T, round_ms, a);
                     // DFlash2: the next round's block draft runs at the top of the loop (the commit above
                     // injected the accepted rows into the drafter's ring), so there is nothing to draft here.
                     // The pack drafter instead drafts here, from this window's tap rows (emit committed).

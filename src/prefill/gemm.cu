@@ -35,6 +35,11 @@
 #include <tuple>
 #endif
 
+#if !defined(__HIPCC__)
+// Tier-3 port: sm_86 cuBLASLt INT8 / FP16-accum dense prefill (upstream Strata PR5, MIT).
+#include "gemm_ampere_i8.cuh"
+#endif
+
 namespace strata::prefill {
 namespace {
 
@@ -321,9 +326,24 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
 
 }  // namespace
 
+#if !defined(__HIPCC__)
+// Lazily create the Ampere INT8 state in the caller's slot and init it against the workspace; nullptr = stay stock.
+static strata::prefill::ampere_i8::State* ampere_i8_state_for(void** slot, void* ws, size_t ws_bytes) {
+    auto* as = static_cast<strata::prefill::ampere_i8::State*>(*slot);
+    if (as == nullptr) {
+        as = new strata::prefill::ampere_i8::State();
+        *slot = as;
+    }
+    return as->init(ws, ws_bytes) ? as : nullptr;
+}
+#endif
+
 Gemm::~Gemm() {
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     delete static_cast<HipLtState*>(hipblaslt_state_);
+#endif
+#if !defined(__HIPCC__)
+    delete static_cast<strata::prefill::ampere_i8::State*>(ampere_i8_state_);
 #endif
     if (handle_) cublasDestroy((cublasHandle_t) handle_);
     if (!external_) {
@@ -341,6 +361,7 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     external_ = true;
     cublasSetStream(h, (cudaStream_t) stream);
     workspace_ = workspace;
+    ws_bytes_ = ws_bytes;
     cublasSetWorkspace(h, workspace_, ws_bytes);
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
     scratch_ = scratch;
@@ -351,11 +372,25 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     return true;
 }
 
+void Gemm::invalidate_x_cache() {
+    ++x_epoch_;
+#if !defined(__HIPCC__)
+    if (ampere_i8_state_)
+        static_cast<strata::prefill::ampere_i8::State*>(ampere_i8_state_)->invalidate_x();
+#endif
+}
+
 void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes) {
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;
     workspace_ = workspace;
+    ws_bytes_ = ws_bytes;
+    invalidate_x_cache();
     cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes);
+#if !defined(__HIPCC__)
+    if (ampere_i8_state_)
+        static_cast<strata::prefill::ampere_i8::State*>(ampere_i8_state_)->rebind_ws(workspace_, ws_bytes);
+#endif
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     if (hipblaslt_state_) {
         auto* state = static_cast<HipLtState*>(hipblaslt_state_);
@@ -374,6 +409,7 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
     // A fixed workspace so the handle never allocates on the way (and graphs could capture it later).
     const size_t ws = 32u << 20;
     if (cudaMalloc(&workspace_, ws) != cudaSuccess) { err = "prefill gemm: workspace"; return false; }
+    ws_bytes_ = ws;
     cublasSetWorkspace(h, workspace_, ws);
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
@@ -398,6 +434,27 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         return;
     }
 #endif
+#if !defined(__HIPCC__)
+    // Tier-3 port: sm_86 INT8-TC / FP16-accum dense path when STRATA_RTX30_Q4=1 + PF_EXP (lossy; falls
+    // through to the stock GEMM on any refusal).
+    if (T >= 64 && N >= 64 && K >= 128) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && strata::prefill::ampere_i8::enabled_for_device(dev)) {
+            if (auto* as = ampere_i8_state_for(&ampere_i8_state_, workspace_, ws_bytes_)) {
+                const auto dm = strata::prefill::ampere_i8::parse_dense_mode();
+                bool ok = false;
+                if (dm == strata::prefill::ampere_i8::DenseMode::Int8)
+                    ok = as->run_i8(X, true, x_epoch_, nullptr, W, true, Y, T, N, K, ldy, beta,
+                                    (cudaStream_t) stream_);
+                else if (dm == strata::prefill::ampere_i8::DenseMode::F16Acc ||
+                         dm == strata::prefill::ampere_i8::DenseMode::Hybrid)
+                    ok = as->run_f16acc((cublasHandle_t) handle_, X, true, W, true, Y, T, N, K, ldy, beta,
+                                        (cudaStream_t) stream_);
+                if (ok) return;
+            }
+        }
+    }
+#endif
     // Column-major view: Y^T[N, T] = W[N, K] (stored K x N col-major, transposed) . X^T[K, T].
     ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
                     CUDA_R_16BF, (int) K, X, CUDA_R_16BF, (int) K, &beta, Y, CUDA_R_32F, (int) ldy,
@@ -416,6 +473,26 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
         return;
     }
 #endif
+#if !defined(__HIPCC__)
+    // Tier-3 port: same sm_86 INT8/16F dense path for FP16 operands (see bf16()).
+    if (T >= 64 && N >= 64 && K >= 128) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && strata::prefill::ampere_i8::enabled_for_device(dev)) {
+            if (auto* as = ampere_i8_state_for(&ampere_i8_state_, workspace_, ws_bytes_)) {
+                const auto dm = strata::prefill::ampere_i8::parse_dense_mode();
+                bool ok = false;
+                if (dm == strata::prefill::ampere_i8::DenseMode::Int8)
+                    ok = as->run_i8(X, false, x_epoch_, nullptr, W, false, Y, T, N, K, ldy, beta,
+                                    (cudaStream_t) stream_);
+                else if (dm == strata::prefill::ampere_i8::DenseMode::F16Acc ||
+                         dm == strata::prefill::ampere_i8::DenseMode::Hybrid)
+                    ok = as->run_f16acc((cublasHandle_t) handle_, X, false, W, false, Y, T, N, K, ldy, beta,
+                                        (cudaStream_t) stream_);
+                if (ok) return;
+            }
+        }
+    }
+#endif
     ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
                     CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &beta, Y, CUDA_R_32F, (int) ldy,
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
@@ -424,6 +501,36 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta) {
+#if !defined(__HIPCC__)
+    // Tier-3 port: sm_86 INT8 path - direct Q8_0 (type 8) weights, or dequantize into the scratch and
+    // quantize from there (upstream's native() hook minus its block32 mode, whose kernel family Mantiq
+    // does not have). Any refusal falls through to the stock dequant + GEMM below.
+    if (T >= 64 && N >= 64 && K >= 128) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && strata::prefill::ampere_i8::enabled_for_device(dev)) {
+            if (auto* as = ampere_i8_state_for(&ampere_i8_state_, workspace_, ws_bytes_)) {
+                const auto dm = strata::prefill::ampere_i8::parse_dense_mode();
+                bool ok = false;
+                if (dm == strata::prefill::ampere_i8::DenseMode::Int8 ||
+                    dm == strata::prefill::ampere_i8::DenseMode::Hybrid) {
+                    if (ggml_type == 8 && (K & 31) == 0) {
+                        ok = as->run_i8(X, false, x_epoch_, W_blocks, nullptr, false, Y, T, N, K, ldy, beta,
+                                        (cudaStream_t) stream_);
+                    } else if (N * K <= scratch_elems_) {
+                        strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
+                        ok = as->run_i8(X, false, x_epoch_, nullptr, scratch_, false, Y, T, N, K, ldy, beta,
+                                        (cudaStream_t) stream_);
+                    }
+                } else if (dm == strata::prefill::ampere_i8::DenseMode::F16Acc && N * K <= scratch_elems_) {
+                    strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
+                    ok = as->run_f16acc((cublasHandle_t) handle_, X, false, scratch_, false, Y, T, N, K, ldy,
+                                        beta, (cudaStream_t) stream_);
+                }
+                if (ok) return;
+            }
+        }
+    }
+#endif
     if (N * K > scratch_elems_) {
         // Too large for the scratch at once: in row slices.
         const int64_t rows = scratch_elems_ / K;

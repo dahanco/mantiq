@@ -52,6 +52,11 @@ public:
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
 
+    /// Invalidate the INT8 path's cached quantized activation (Tier-3 port): bump the HC epoch so a reused
+    /// activation buffer is never served stale quantized bytes. Call at every hyper-connection step boundary
+    /// (and anywhere else an X buffer is rewritten) - see prefill.cpp's sites.
+    void invalidate_x_cache();
+
     uint16_t* scratch() const { return scratch_; }
     int64_t scratch_elems() const { return scratch_elems_; }
     void* stream() const { return stream_; }
@@ -64,6 +69,9 @@ private:
     void* workspace_ = nullptr;
     bool external_ = false;
     void* hipblaslt_state_ = nullptr;
+    void* ampere_i8_state_ = nullptr;   // CUDA sm_86 INT8/16F dense state (Tier-3 port, lazy)
+    uint64_t x_epoch_ = 1;              // bumped at every HC step boundary (invalidate_x_cache)
+    size_t ws_bytes_ = 0;
 };
 
 

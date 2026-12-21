@@ -958,18 +958,23 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         }
         rms_rows(emb, w_ne, nb, Nn, Nn, EPS, m.cs);
         if (!q8) to_f16(emb, en16, nb * Nn, m.cs);
+        m.gemm.invalidate_x_cache();   // Tier-3: en16 rewritten above (INT8 X-cache epoch)
         proj(emb, en16, w_fe, e2, nb, Nn, Nn, 0);
         cudaMemcpyAsync(hn, R_rows + (size_t) b0 * HCN, (size_t) nb * HCN * 4, cudaMemcpyDeviceToDevice, m.cs);
         rms_rows(hn, w_nh, nb, HCN, HCN, EPS, m.cs);
         if (!q8) to_f16(hn, hn16, nb * HCN, m.cs);
+        m.gemm.invalidate_x_cache();   // Tier-3: hn16 rewritten above
         proj(hn, hn16, w_fh, h2, nb * g.hc, Nn, Nn, 1);   // every stream through fc_hidden
         strata::kernels::add_streams_broadcast(h2, e2, Rm, Nn, (int) g.hc, (int) nb, m.cs);
         // the attention hyper-connection's read (its mixed input only: this pass writes nothing back)
         gr_norm_rs(Rm, w_hn, EPS, grs, xn16, nb, m.cs);
+        m.gemm.invalidate_x_cache();   // Tier-3: xn16 rewritten above
         m.gemm.bf16(xn16, w_dn, lo, nb, LR, HCN);
         gr_silu(lo, lo16, nb, m.cs);
+        m.gemm.invalidate_x_cache();   // Tier-3: lo16 rewritten above
         m.gemm.bf16(lo16, w_up, gated, nb, HCN, LR);
         gr_mix_r(Rm, grs, w_hn, gated, mixed, nullptr, nb, m.cs, mixed_h);
+        m.gemm.invalidate_x_cache();   // Tier-3: mixed_h rewritten above
         // K and V into the drafter's cache, as the prompt path's QSA layers append theirs
         proj(mixed, mixed_h, w_k, Kc, nb, KV, Nn, 0);
         proj(mixed, mixed_h, w_v, Vc, nb, KV, Nn, 0);
@@ -1535,6 +1540,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     float* gate = carve_f((size_t) nb * 4);
                     uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * N / 2);
                     const float* emb = m.ple_emb + s0 * N;
+                    m.gemm.invalidate_x_cache();   // Tier-3: e16 rewritten per sub-batch below
                     if (pw.key_bf16 != nullptr) {
                         to_bf16(emb, e16, nb * N, m.cs);
                         m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
@@ -1577,10 +1583,12 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 if (gr_unfused() || prefill_fp32()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs);
                 else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs);
                 normed = false;
+                m.gemm.invalidate_x_cache();   // Tier-3: new HC step's xn16 (never share quantized X across steps)
                 if (fp32_hc_on() && m.xn) {
                     if (!bf16_proj32(m.gemm, wd, m.xn, m.lo, T, sd, err)) return false;
                 } else if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
                 gr_silu(m.lo, m.lo16, T, m.cs);
+                m.gemm.invalidate_x_cache();   // Tier-3: lo16 rewritten above
                 if (fp32_hc_on() && m.xn) {
                     h2f(m.lo16, m.lo, T * LR, m.cs);   // FP32 silu output, back in m.lo (dead after gr_silu)
                     if (!bf16_proj32(m.gemm, wu, m.lo, m.gated, T, su, err)) return false;
@@ -1590,6 +1598,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 } else if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
                 if (gr_unfused() || prefill_fp32()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
                 else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
+                m.gemm.invalidate_x_cache();   // Tier-3: this half's mixed/mixed_h/mixed_bf rewritten above
 #if defined(STRATA_HAVE_DFLASH2)
                 // DFlash2 block-input tap: the tensor this layer's attention reads (after the HC mix, before
                 // attention) - the same point the verifier's block-input tap reads.
@@ -1631,6 +1640,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     pt.mark(kPfGdnRec, cs);
                     gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
                                    g.arch == core::ModelArch::Qwen35Moe);
+                    m.gemm.invalidate_x_cache();   // Tier-3: y_h rewritten above (the ssm_out projection reads it)
                     pt.mark(kPfGdnOut, cs);
                     if (fp32_native_on()) {
                         if (!native_proj32(m.gemm, wo, m.y, m.bo, T, v.name("ssm_out.weight"), err)) return false;
@@ -2158,8 +2168,10 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                         if (slot >= 0) cudaEventRecord(m.used[slot], m.cs);
                         const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
                         pt.mark(kPfGemmGU, cs);
+                        m.gemm.invalidate_x_cache();   // Tier-3: Xs entries rewritten per layer above
                         m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * (2 * FF), ne, (2 * FF), N);
                         swiglu_interleaved(m.GU + o0 * (2 * FF), m.Hh + o0 * FF, ne, m.cs);
+                        m.gemm.invalidate_x_cache();   // Tier-3: Hh rewritten above
                         pt.mark(kPfGemmD, cs);
                         m.gemm.f16(m.Hh + o0 * FF, m.dq_d[q], m.Dm + o0 * N, ne, N, FF);
                         return true;

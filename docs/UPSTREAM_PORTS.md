@@ -675,3 +675,68 @@ The `plan_lend` serve-site retry is compiled but was not A/B'd through `--serve`
 - **`STRATA_GU_SWIGLU`**: upstream's fused kernel only replaces its 16-lane `native_gu_multi_kernel` path
   (n_embd 2560 split formats / sub64 IQ). Mantiq has no multi-kernel family to fuse into - its grouped path
   is the 256-thread `native_gu_kernel` - so this needs that family first.
+
+## Tier-2 sm_86 ports (2026-12-21, RTX 3070 A/Bs)
+
+Three further upstream sm_86 items, each ported behind its upstream gate and measured before any default
+decision. Harnesses: `C:\tmp3\tier1_bench.py` (modes `il86`, `ev`), `C:\tmp3\tier2_df2_bench.py`; logs
+`C:\tmp3\tier1_*.log` / `tier2_*.log`.
+
+### 1. IL rows tables for sm_86 - `STRATA_RTX30_Q4=1` (opt-in, upstream gate kept)
+
+Upstream `kIlRows_86_rtx30` / `kIlRows58_86` (PR9, measured on a 3090 Ti) ported into `native_mmvq.cu`:
+per-(type, n_out class, columns) rows-a-warp replacing the `ncols<=4 && n_out>=1024 ? 2 : 1` heuristic,
+0 cells decline the interleaved kernel, 4 rows instantiate at <=4 columns (2 at 5..8, upstream's rule).
+The pf-variant tables (Q6_K hoisted-load kernels) are not ported - Mantiq's IL kernel has no pf bodies.
+A/B (seeded non-greedy MTP, 4K prompt, 4 reps/arm): **output 256/256 identical in all arms**; decode median
+63.3 -> 64.1 tok/s (**+1.3%**, one outlier rep), prefill neutral. The table was measured on an 84-SM 3090 Ti;
+on this 46-SM 3070 the edge is within noise, so it stays behind upstream's `STRATA_RTX30_Q4=1` gate
+(`STRATA_RTX30_Q4_MMVQ_IL58=0` opts out) rather than joining the sm_86 defaults.
+
+### 2. EV spec-width selector (PR10) - `STRATA_RTX30_EV=1` + `STRATA_RTX30_Q4=1` (opt-in)
+
+Upstream `rtx30_q4_draft.hpp` ported (`include/strata/core/`; Tree16 sizing dropped - no tree verification
+here) and wired into all three decode loops: it sizes MTP/DF2 windows by calibrated expected tokens per ms
+(per-depth calibration, context-bucketed round costs, hysteresis) in place of the static confidence cuts.
+`DraftPolicy`'s MTP-vs-lookup choice is untouched and still applies after it. Lossless by construction
+(widths only); verify rounds are observed back into it (lookup rounds excluded).
+
+| Path | Off | EV on | Output |
+|---|---:|---:|---|
+| MTP, 4K prompt, adapt off | 63.9 / 64.3 tok/s, 420 offered / 115 accepted | **83.6 / 83.9**, 114 offered / 112 accepted | 256/256 identical |
+| MTP, 8K prompt, adapt off | 57.2 | **77.4** | identical |
+| MTP, 8K prompt, adapt on (shipping) | 65.3 | **87.0** | diverges at token 56 (residency-timing rounding, the known class; adapt-off twin identical) |
+| DF2 pack, 2K prompt, `--draft-conf 0.7` | 97.6 / 97.7, 80 offered / 78 accepted | 89.7 / 88.3, 138 offered / 87 accepted | identical |
+| DF2 pack, 512 tok | 85.4, 258 offered | 83.3, 568 offered | identical |
+
+MTP decode **+30..35%**: the selector stops verifying rows that will not be accepted (this prompt's deep MTP
+drafts almost never hold, and each row costs spilled expert traffic). DF2 at the tuned `--draft-conf 0.7` is
+already near-optimal on this prompt and the selector's 3090 Ti cost priors *widen* past it (**-2..-9%**, still
+slower at 512 tokens - not converged). Recommendation: enable for MTP configs; leave DF2 on `--draft-conf`.
+Stays opt-in: the priors are another card's, and the gain is workload-shaped (low deep-acceptance drafters).
+
+### 3. INT8-TC / FP16-accum dense prefill (PR5) - `STRATA_RTX30_Q4=1` + `STRATA_RTX30_Q4_PF_EXP=1` (opt-in, lossy)
+
+Upstream `gemm_ampere_i8.cuh` ported into `src/prefill/` with `Gemm` hooks in `bf16()`/`f16()`/`native()`
+(Q8_0 direct or dequant-then-quantize; block32 mode skipped - its kernel family is absent here), plus
+`Gemm::invalidate_x_cache()` epoch bumps at every activation rewrite in `prefill.cpp` (PLE sub-batches, HC
+norm/silu/mix, GDN recurrence, MoE experts, draft-KV builder) so the shared quantized-X cache can never serve
+stale bytes. Qwen4exp prefill only (the QM path has its own GEMMs). This path is reduced-precision by design
+(upstream's `PF_EXP` gate; excluded under `STRATA_RTX30_Q4_EXACT=1`), so the gate is output divergence at a
+fixed cache, greedy:
+
+| Arm | Prefill | Output vs stock |
+|---|---:|---|
+| stock, 2048 chunks | 1626 tok/s | - |
+| INT8, 2048 chunks | 1622 (neutral) | 20/128 tokens differ, first at 27 |
+| F16Acc, 2048 chunks | 1643 (+1%) | 2/128 differ (tokens 35, 78 - the known near-ties) |
+| stock, 4608 single chunk | 1839 tok/s | identical to 2048 stock |
+| INT8, 4608 chunk | 1869 (+1.7% over its chunk-mate) | 2/128 differ (35, 78) |
+| F16Acc, 4608 chunk | 1875 (+1.9%) | 1/128 differs (78) |
+
+Dense projections are a small slice of this prefill (expert streaming dominates), so even the best shape buys
+**<=2% prefill** - and INT8 at small chunks pays 20/128 divergent tokens for nothing. Verdict: ported and
+available behind upstream's exact opt-in (`STRATA_RTX30_Q4_PF_EXP=1`, or `..._PF_DENSE_MODE=f16acc|i8|hybrid`),
+**not recommended as a default** on this machine; F16Acc is the least-lossy of the three if a dense-heavy
+workload appears. Quality beyond token-divergence (KL/perplexity) was not measured - the divergence counts
+above are the gate used here.
