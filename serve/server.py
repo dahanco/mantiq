@@ -4681,7 +4681,8 @@ class Service:
             # Keep the head stable: the template writes the effort flag into the system prompt's first
             # line, so setting enable_thinking=False here flipped it ("off" vs the session's effort) and
             # the engine diverged at token ~9, pinned its restore at the root checkpoint and re-read the
-            # whole conversation every turn. The forced prefill itself closes the reasoning.
+            # whole conversation every turn. The forced prefill closes the reasoning instead (its think-close
+            # prefix below, in the prefill text the client never re-sends).
             kwargs.pop("enable_thinking", None)
             if kwargs.get("reasoning_effort") == "off":
                 kwargs.pop("reasoning_effort", None)
@@ -4728,12 +4729,24 @@ class Service:
                 # already in the prompt and the model only writes parameters.
                 name = next((t.get("name") or (t.get("function") or {}).get("name") for t in tools
                              if isinstance(t, dict) and (t.get("name") or (t.get("function") or {}).get("name"))), "")
+            # The head-stable force above pops enable_thinking instead of setting it false, so the rendered
+            # generation prompt still ends inside an OPEN <think>: the prefill must close it (in the template's
+            # own words) or the whole call parses as reasoning - empty content, the call text in
+            # reasoning_content, no tool_calls (the OpenCode ping_workspace failure, tool_choice=required).
+            # The close rides in the prefill text itself, so the prompt prefix is untouched either way.
             if getattr(self.template, "deepseek", False):
-                prefill = "\n\n<｜DSML｜ calls>\n" + (f'<｜DSML｜ invoke name="{name}">\n' if name else "")
+                _opts = deepseek_effort_kwargs(kwargs.get("reasoning_effort"))
+                _open = kwargs.get("enable_thinking") is not False and _opts.get("enable_thinking") is not False
+                prefill = ("</think>" if _open else "") + "\n\n<｜DSML｜ calls>\n" + \
+                    (f'<｜DSML｜ invoke name="{name}">\n' if name else "")
             elif getattr(self.template, "minimax", False):
-                prefill = MINIMAX_NS + "<tool_call>\n" + (MINIMAX_NS + f'<invoke name="{name}">' if name else "")
+                _open = kwargs.get("enable_thinking") is not False
+                prefill = ("</mm:think>" if _open else "") + MINIMAX_NS + "<tool_call>\n" + \
+                    (MINIMAX_NS + f'<invoke name="{name}">' if name else "")
             else:
-                prefill = CALL_START + (name if glm_calls else "\n" + (f"<function={name}>\n" if name else ""))
+                _open = kwargs.get("enable_thinking") is not False
+                prefill = ("</think>\n\n" if _open else "") + CALL_START + \
+                    (name if glm_calls else "\n" + (f"<function={name}>\n" if name else ""))
         given["_prefill"] = prefill
         given["_blocked"] = self._block_suffixes(blocked, tools, kwargs) if blocked and force is None else None
         if looping and tools and force is None:

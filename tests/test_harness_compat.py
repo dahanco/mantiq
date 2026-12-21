@@ -248,17 +248,19 @@ class PrepareForceTest(unittest.TestCase):
         kwargs = {}
         ids, thinking, _ = svc.prepare(self.loop_msgs, self.tools, kwargs, 8192)
         self.assertEqual(ids, [1, 2, 3])
-        self.assertFalse(thinking)
-        self.assertEqual(seen["kwargs"].get("enable_thinking"), False)
+        # head-stable (428d118): the flag is dropped, not set false - thinking stays on in the render and
+        # the prefill's own </think> close ends it before the call, so the call parses as a call, not reasoning
+        self.assertTrue(thinking)
+        self.assertIsNone(seen["kwargs"].get("enable_thinking"))
         # required opens with the first declared tool's name (self.tools[0] is "read"): a valid name is in the
         # prompt, so the model cannot invent a garbage one
-        self.assertEqual(kwargs.get("_prefill"), "<tool_call>\n<function=read>\n")
+        self.assertEqual(kwargs.get("_prefill"), "</think>\n\n<tool_call>\n<function=read>\n")
 
     def test_named_forced_must_be_declared(self):
         svc, seen = self.make_svc("edit")
         kwargs = {}
         svc.prepare(self.loop_msgs, self.tools, kwargs, 8192)
-        self.assertEqual(kwargs.get("_prefill"), "<tool_call>\n<function=edit>\n")
+        self.assertEqual(kwargs.get("_prefill"), "</think>\n\n<tool_call>\n<function=edit>\n")
         svc, seen = self.make_svc("exec")
         kwargs = {}
         svc.prepare(self.loop_msgs, self.tools, kwargs, 8192)
@@ -302,7 +304,7 @@ class PrepareForceTest(unittest.TestCase):
         svc, seen = self.make_svc("required")
         kwargs = {"_force_tool": "read"}
         svc.prepare(self.msgs, self.tools, kwargs, 8192)
-        self.assertEqual(kwargs.get("_prefill"), "<tool_call>\n<function=read>\n")
+        self.assertEqual(kwargs.get("_prefill"), "</think>\n\n<tool_call>\n<function=read>\n")
         # tool_choice="none" arrives as tools=None from every frontend: nothing is forced
         svc, seen = self.make_svc("required")
         kwargs = {}
@@ -558,13 +560,16 @@ class HarnessThinkCapTest(unittest.TestCase):
             self.assertIn("Reasoning effort is set to off.", out)      # thinking off carries no effort
             out = tpl.render([{"role": "user", "content": "hi"}], reasoning_effort="low")
             self.assertIn("Reasoning effort is set to low.", out)      # thinking on keeps the client's effort
-        # what produces the pair: a forced tool call (thinking off) with the client's effort still set
+        # what produces the pair: a forced tool call with the client's effort still set. The head keeps the
+        # effort (flag dropped, 428d118) and the prefill's </think> close ends the reasoning before the call.
         svc, seen = self.make_svc()
+        kwargs = {"_force_tool": "", "reasoning_effort": "low"}
         _, thinking, _ = svc.prepare([{"role": "user", "content": "fix it"}], [{"name": "edit", "parameters": {}}],
-                                     {"_force_tool": "", "reasoning_effort": "low"}, 8192, api="openai")
-        self.assertFalse(thinking)
-        self.assertIs(seen["kwargs"].get("enable_thinking"), False)
+                                     kwargs, 8192, api="openai")
+        self.assertTrue(thinking)
+        self.assertIsNone(seen["kwargs"].get("enable_thinking"))
         self.assertEqual(seen["kwargs"].get("reasoning_effort"), "low")
+        self.assertTrue(kwargs.get("_prefill", "").startswith("</think>\n\n<tool_call>\n<function=edit>\n"))
 
     def test_tool_continuation_detection(self):
         call = {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "bash"}}]}
@@ -677,7 +682,7 @@ class HarnessThinkCapTest(unittest.TestCase):
         kwargs = {"_force_tool": ""}
         svc.prepare([{"role": "user", "content": "run it"}],
                     [{"name": "bash", "parameters": {}}, {"name": "read", "parameters": {}}], kwargs, 8192, api="openai")
-        self.assertEqual(kwargs.get("_prefill"), "<tool_call>\n<function=bash>\n")
+        self.assertEqual(kwargs.get("_prefill"), "</think>\n\n<tool_call>\n<function=bash>\n")
 
     def test_overflowing_max_tokens_is_clamped_for_api_requests(self):
         # OpenCode log 2026-12-15: prompt ~17-21K + max_tokens 16384 in a 32768 context got a 400 every minute

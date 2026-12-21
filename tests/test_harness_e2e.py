@@ -307,7 +307,7 @@ class AntiLoopE2ETest(unittest.TestCase):
         svc, seen = self.svc()
         kwargs = {}
         svc.prepare(hist, self.TOOLS, kwargs, 8192, api="openai")
-        self.assertEqual(kwargs.get("_prefill"), "<tool_call>\n<function=edit>\n")
+        self.assertEqual(kwargs.get("_prefill"), "</think>\n\n<tool_call>\n<function=edit>\n")
         self.assertEqual(seen["messages"], hist)          # no note appended: the prefix is rebuilt as sent
 
     def test_three_probes_nudge_appended_at_tail_only(self):
