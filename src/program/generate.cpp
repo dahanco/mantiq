@@ -11159,7 +11159,7 @@ int main(int argc, char** argv) {
                             return true;
                         };
                         qpf->should_stop = [&] { return stop_req.load(); };
-                        const bool ran = qpf->run(t.data(), (int64_t) t.size() - 1, base0, e);
+                        const bool ran = guarded([&] { return qpf->run(t.data(), (int64_t) t.size() - 1, base0, e); }, e);
                         refill_lent();   // the prompt is read: the cache gets its slots back
                         if (ran) {
                             if (native_serve)
@@ -11396,7 +11396,9 @@ int main(int argc, char** argv) {
                             };
                         }
 #endif
-                        const bool ran = tail_ok && q4pf->run(t.data(), chunk_n, base0, e);
+                        // guarded: a Failure thrown from the MMQ scratch pool (a full card at a long
+                        // prompt) must end in the verify-window fallback below, not terminate the engine.
+                        const bool ran = tail_ok && guarded([&] { return q4pf->run(t.data(), chunk_n, base0, e); }, e);
 #if defined(STRATA_HAVE_DFLASH2)
                         if (use_df2pak) q4pf->clear_taps();
 #endif
@@ -11470,13 +11472,13 @@ int main(int argc, char** argv) {
                     }();
 #define DTR_REPL(...) do { if (dfl_tr) { std::fprintf(stderr, "mntq dflash: " __VA_ARGS__); std::fflush(stderr); } } while (0)
                     DTR_REPL("repl prompt: T=%d pos0=%lld -> run\n", T, (long long) (base + i));
-                    if (!ver.run(T, rin.data(), base + i, &drive_pool_multi, &drive, rout.data(), e) || drive.d.failed) {
+                    if (!guarded([&] { return ver.run(T, rin.data(), base + i, &drive_pool_multi, &drive, rout.data(), e); }, e) || drive.d.failed) {
                         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
                         ver.set_head_sampling(true);
                         return false;
                     }
                     DTR_REPL("repl prompt: T=%d pos0=%lld -> commit\n", T, (long long) (base + i));
-                    if (!ver.commit(T, e)) {
+                    if (!guarded([&] { return ver.commit(T, e); }, e)) {
                         ver.set_head_sampling(true);
                         return false;
                     }
@@ -11486,8 +11488,10 @@ int main(int argc, char** argv) {
                     // Running mtp.prefill under DFlash here is the crash the portable log died on
                     // (T=14 pos0=0 -> dump/mtp, no -> done): the MTP device-input prefill graph faults once the
                     // verify graphs are captured between segments.
-                    if (!dump_window(base + i, T) ||
-                        (use_mtp && !use_dflash && !use_df2pak && !mtp.prefill(ver.final_R_all(), rnxt.data(), T, base + i, e))) {
+                    if (!guarded([&] {
+                            return dump_window(base + i, T) &&
+                                   (!use_mtp || use_dflash || use_df2pak || mtp.prefill(ver.final_R_all(), rnxt.data(), T, base + i, e));
+                        }, e)) {
                         ver.set_head_sampling(true);
                         return false;
                     }
