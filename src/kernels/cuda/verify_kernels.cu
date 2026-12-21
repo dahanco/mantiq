@@ -718,7 +718,14 @@ __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
     int32_t* start2 = pl + ptr_off + 4 * capx;
 
     const unsigned active = (n == 32) ? 0xffffffffu : ((1u << n) - 1u);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    unsigned match = 0;  // pre-Volta has no __match_any_sync: gather the same-eid lanes by shuffle
+    for (int j = 0; j < 32; ++j)
+        if ((n == 32 || j < n) && __shfl_sync(0xffffffffu, eid, j) == eid) match |= (1u << j);
+    match &= active;
+#else
     const unsigned match = __match_any_sync(0xffffffffu, eid) & active;
+#endif
     const int first_j = (lane < n) ? (__ffs(match) - 1) : lane;
     const bool is_first = (lane < n) && (first_j == lane);
     const int rank_in_group = (lane < n) ? __popc(match & ((1u << lane) - 1u)) : 0;
