@@ -4678,7 +4678,13 @@ class Service:
             given["_think_req"] = HARNESS_OFF_THINK if not isinstance(prev, int) or isinstance(prev, bool) \
                 or prev <= 0 else min(prev, HARNESS_OFF_THINK)
         if force is not None and tools:
-            kwargs["enable_thinking"] = False
+            # Keep the head stable: the template writes the effort flag into the system prompt's first
+            # line, so setting enable_thinking=False here flipped it ("off" vs the session's effort) and
+            # the engine diverged at token ~9, pinned its restore at the root checkpoint and re-read the
+            # whole conversation every turn. The forced prefill itself closes the reasoning.
+            kwargs.pop("enable_thinking", None)
+            if kwargs.get("reasoning_effort") == "off":
+                kwargs.pop("reasoning_effort", None)
         if self._looks_like_compaction(messages) and "enable_thinking" not in kwargs and \
                 "reasoning_effort" not in kwargs:
             # a compaction summary is written, not thought out: with the run config's thinking level
