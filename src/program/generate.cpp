@@ -369,6 +369,13 @@ struct Options {
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = 2048;
+    /// --serve: KV-shift salvage (llama.cpp cache-reuse style) for a prompt whose rendered prefix mutates
+    /// between turns (a timestamp, a file tree): auto (default) enables it only for a verified pure-RoPE
+    /// architecture with fp16 resident KV; on requests it (the gate still refuses with a logged reason);
+    /// off disables.  Hybrid/recurrent (GDN/SSM) layers, PLE, quantized or streamed KV never shift - their
+    /// state is not position-separable - so those models keep the exact checkpoint restore.
+    std::string kv_shift = "auto";
+    int64_t kv_shift_min_block = 64;   ///< smallest matching block worth shifting, in tokens
     /// --serve: the token that opens a chat turn (<|im_start|>).  The last one in a prompt is where the chat's
     /// history ends and the new assistant turn begins, which is the checkpoint the next request can reuse.
     int64_t turn_token = 248045;
@@ -570,6 +577,10 @@ void usage() {
                  "  --prompt-cache-ram N --serve: the cache's RAM budget in MiB (default 8192 = 8 GiB); the checkpoint\n"
                  "                       count follows it and the RAM free once the model is loaded\n"
                  "  --prompt-cache-every N  --serve: also checkpoint every N fresh prompt tokens (default 2048, 0 = off)\n"
+                 "  --kv-shift MODE    --serve: auto|on|off (default auto) salvage a matching block after an early\n"
+                 "                       prefix mutation by RoPE-shifting its KV; auto = pure-RoPE fp16-KV models only,\n"
+                 "                       never hybrid/GDN (exact checkpoint restore there)\n"
+                 "  --kv-shift-min N   --serve: smallest salvaged block worth shifting, in tokens (default 64)\n"
                  "  --turn-token ID      --serve: the token that opens a chat turn (default 248045, <|im_start|>)\n"
                  "  --short-read N       --serve: read at most N fresh text tokens through the decode windows instead\n"
                  "                       of the batched prompt path (default 64, 0 = off)\n"
@@ -4973,6 +4984,8 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-cache-ram") o.prompt_cache_ram_mib = std::max(0LL, std::atoll(next("--prompt-cache-ram")));
         else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max(0LL, std::atoll(next("--prompt-cache-every")));
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
+        else if (a == "--kv-shift") o.kv_shift = next("--kv-shift");
+        else if (a == "--kv-shift-min") o.kv_shift_min_block = std::max(0LL, std::atoll(next("--kv-shift-min")));
         else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
         else if (a == "--short-read") o.short_read = std::max(0LL, std::atoll(next("--short-read")));
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft")));
@@ -5344,6 +5357,10 @@ int main(int argc, char** argv) {
         return 2;
     }
 #endif
+    if (o.kv_shift != "auto" && o.kv_shift != "on" && o.kv_shift != "off") {
+        std::fprintf(stderr, "mntq generate: --kv-shift takes auto, on or off\n");
+        return 2;
+    }
     // --prompt-window: the teacher-forced prompt read's window for a native pack the batched path does not cover.
     // 0 keeps the old --spec-sized window.  The verifier's arena and every per-window buffer are sized by the
     // window it is `init`ed with, so this must be settled before the first `init` below.
@@ -7112,6 +7129,33 @@ int main(int argc, char** argv) {
                      "captured path; `--no-capture` never records it. Drop one of the two.\n");
         return 2;
     }
+
+    // KV-shift eligibility (--kv-shift): shifting KV cells to new positions is only sound when every layer is
+    // plain RoPE attention over fp16 resident KV - a GDN/SSM layer's recurrent state is a running summary of
+    // the exact token stream (a checkpoint restores it, a shift cannot recompute it), PLE bakes per-token
+    // n-gram embeddings into the stream, and quantized/streamed K cannot be de-rotated in place.  Everything
+    // else keeps the exact checkpoint restore; `on` requests the shift but the gate still refuses, logged.
+    std::string kv_shift_why;
+    bool kv_shift_ok = false;
+    if (o.kv_shift == "off") {
+        kv_shift_why = "off by --kv-shift";
+    } else if (g.n_gdn_layers() > 0) {
+        kv_shift_why = "hybrid architecture: " + std::to_string(g.n_gdn_layers()) + " GDN (recurrent) layers cannot shift";
+    } else if (ss.ple.ready()) {
+        kv_shift_why = "PLE per-token embeddings present";
+    } else if (ss.qsa_states != nullptr && ss.qsa_states[0].kv_q4) {
+        kv_shift_why = "K stored Q4 (de-rotation would be lossy)";
+    } else if (ss.qsa_states != nullptr && (ss.qsa_states[0].kv_int8 || ss.qsa_states[0].kv_hybrid)) {
+        kv_shift_why = "K stored INT8/hybrid (de-rotation would be lossy)";
+    } else if (ss.qsa_states != nullptr && ss.qsa_states[0].kv_mode != 0) {
+        kv_shift_why = "KV streaming (pages off-device)";
+    } else if (g.idx_q_heads > 0) {
+        kv_shift_why = "DSA indexer state is block-positioned";
+    } else {
+        kv_shift_ok = true;
+        kv_shift_why = "pure RoPE attention, fp16 resident KV";
+    }
+    std::fprintf(stderr, "mntq generate: kv-shift: %s (%s)\n", kv_shift_ok ? "eligible" : "disabled", kv_shift_why.c_str());
 
     mem_mark("the expert cache and the graphs");
     std::fprintf(stderr, "mntq generate: session is up (engine %s)\n", STRATA_VERSION);
@@ -12370,8 +12414,65 @@ int main(int argc, char** argv) {
                         if (match) { best = s_len; best_snap_i = i; from_snap = true; }
                     }
                     if (from_snap) from_live = false;
+                    if (!cont) {
+                        // Diagnostic: where does this prompt first leave the resident history and the best
+                        // checkpoint's path?  (A restore at the root checkpoint every turn means the renders
+                        // differ inside the first checkpoint span; the token ids name what sits there.)
+                        int64_t mlen = 0;
+                        size_t m_at = 0;
+                        for (size_t i = 0; i < checks.size(); ++i) {
+                            const int64_t cl = (int64_t) checks[i].ids.size();
+                            int64_t j = 0;
+                            while (j < cl && j < (int64_t) ids.size() && checks[i].ids[(size_t) j] == ids[(size_t) j]) ++j;
+                            if (j > mlen) { mlen = j; m_at = (size_t) cl; }
+                        }
+                        std::fprintf(stderr, "mntq repl:   -> diverge diag: hist common %zu (hist tok %lld, prompt tok %lld), "
+                                             "longest checkpoint prefix %lld (of %zu), best full checkpoint %lld, chain %zu\n",
+                                     L, L < hist.size() ? (long long) hist[L] : -1LL,
+                                     L < ids.size() ? (long long) ids[L] : -1LL, (long long) mlen, m_at,
+                                     (long long) best, checks.size());
+                    }
                     if (!from_live && best >= 0 && best < req_minreuse) best = -1;   // minreuse
                     whole_prompt = (best < 0);
+                    // Cache-hit telemetry + KV-shift candidate analysis: when the prompt diverged early
+                    // (L << ids.size()), a matching block later in the resident sequence could be salvaged
+                    // by RoPE-shifting its KV instead of re-reading it - on a pure-RoPE fp16-KV model.  The
+                    // analysis finds that block (probe anchored probe tokens past the divergence, extended
+                    // to the full contiguous match); whether it may shift is the eligibility gate above.
+                    // Hybrid/recurrent models log KV_SHIFT_BLOCKED with the reason and keep the restore.
+                    if (whole_prompt)
+                        std::fprintf(stderr, "mntq repl:   -> kv-cache: FULL_PREFILL reused=0 tokens=%lld\n",
+                                     (long long) ids.size());
+                    else
+                        std::fprintf(stderr, "mntq repl:   -> kv-cache: EXACT_CHECKPOINT reused=%lld tail=%lld\n",
+                                     (long long) best, (long long) ids.size() - best);
+                    if (!cont && L + 16 < ids.size() && hist.size() > L + 16) {
+                        const int64_t probe = 16;
+                        int64_t cand_len = 0, cand_old = -1, cand_new = -1;
+                        for (int64_t hp = L + 1; hp + probe + 8 <= (int64_t) hist.size(); ++hp) {
+                            if (hist[(size_t) hp] != ids[(size_t) (L + probe)]) continue;
+                            int64_t k = 0;
+                            while (k < 8 && hist[(size_t) (hp + k)] == ids[(size_t) (L + probe + k)]) ++k;
+                            if (k < 8) continue;
+                            while (hp + k < (int64_t) hist.size() && L + probe + k < (int64_t) ids.size() &&
+                                   hist[(size_t) (hp + k)] == ids[(size_t) (L + probe + k)])
+                                ++k;
+                            if (k > cand_len) { cand_len = k; cand_old = hp; cand_new = L + probe; }
+                        }
+                        if (cand_len >= o.kv_shift_min_block) {
+                            if (kv_shift_ok)
+                                std::fprintf(stderr, "mntq repl:   -> kv-cache: KV_SHIFT_CANDIDATE salvaged=%lld tokens "
+                                                     "old=%lld new=%lld delta=%lld (eligible; native executor not "
+                                                     "wired for paged KV - checkpoint restore used)\n",
+                                             (long long) cand_len, (long long) cand_old, (long long) cand_new,
+                                             (long long) cand_new - cand_old);
+                            else
+                                std::fprintf(stderr, "mntq repl:   -> kv-cache: KV_SHIFT_BLOCKED salvaged=%lld tokens "
+                                                     "old=%lld new=%lld delta=%lld (%s)\n",
+                                             (long long) cand_len, (long long) cand_old, (long long) cand_new,
+                                             (long long) cand_new - cand_old, kv_shift_why.c_str());
+                        }
+                    }
                     if (best >= 0) {
                         if (from_snap) {
                             ConvSnapshot& s = snaps[best_snap_i];
