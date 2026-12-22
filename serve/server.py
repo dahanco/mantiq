@@ -561,6 +561,21 @@ def harness_step_think(env=None) -> int | None:
 # to close the reasoning promptly, not to reason.
 HARNESS_OFF_THINK = 256
 
+# The effort LEVEL normalized out of the head (below) still has to mean something: it is carried strictly
+# through the decode-time budget instead of the prompt text - low thinks briefly, max thinks to the
+# configured/harness caps.  Canonical levels are serve/frontend.py's EFFORT values (low / high / max);
+# the client's own word (effort_name) is accepted too.  An explicit numeric client budget
+# (budget_tokens -> _think_req) is more specific and is never overridden by this mapping.
+EFFORT_BUDGET_TOKENS = {"low": 1024, "medium": 2048, "high": 4096, "xhigh": 8192, "max": 8192}
+
+
+def effort_budget(value) -> int | None:
+    """A client reasoning-effort level -> its decode-time thinking budget in tokens (None: no mapping -
+    auto/none/off/odd spellings keep the configured budget and caps as before)."""
+    if value is None or isinstance(value, bool):
+        return None
+    return EFFORT_BUDGET_TOKENS.get(str(value).strip().lower())
+
 
 def harness_stable_head(env=None) -> bool:
     """Whether a harness request's thinking settings are expressed through the engine's decode-time budget
@@ -4791,8 +4806,15 @@ class Service:
             # The level is dropped from the render on harness requests: the head always renders the run
             # config's effort (filled in below) or the template default, and how long the model actually
             # thinks is governed by the decode-time budgets (_think_req / the harness caps), which a numeric
-            # client budget still sets.  Only where the template actually renders that line (DeepSeek and
-            # MiniMax encode effort outside this template path and keep theirs).
+            # client budget still sets.  The requested LEVEL is mapped onto that same budget channel below,
+            # so switching high/low still changes how long the model thinks - never what the prompt says.
+            # Only where the template actually renders that line (DeepSeek and MiniMax encode effort outside
+            # this template path and keep theirs).
+            budget = effort_budget(kwargs.get("reasoning_effort")) or effort_budget(kwargs.get("effort_name"))
+            if budget and kwargs.get("enable_thinking") is not False:
+                prev = given.get("_think_req")
+                if not isinstance(prev, int) or isinstance(prev, bool) or prev <= 0:
+                    given["_think_req"] = budget
             kwargs.pop("reasoning_effort", None)
             kwargs.pop("effort_name", None)
         if force is None and tools and not self._looks_like_compaction(messages):

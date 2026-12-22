@@ -536,7 +536,7 @@ class HarnessThinkCapTest(unittest.TestCase):
         # run config's effort, or the template default, renders instead; budgets still govern thinking).
         from unittest.mock import patch
         tools = [{"name": "edit", "parameters": {}}]
-        seen_efforts = []
+        seen_efforts, budgets = [], []
         for effort in ("low", "high"):
             svc, seen = self.make_svc()
             svc.template.source = "Reasoning effort is set to ... (template marker)"
@@ -544,7 +544,15 @@ class HarnessThinkCapTest(unittest.TestCase):
             svc.prepare([{"role": "user", "content": "fix it"}], tools, kwargs, 8192, api="openai")
             self.assertNotIn("reasoning_effort", seen["kwargs"])
             seen_efforts.append(seen["kwargs"].get("reasoning_effort"))
-        self.assertEqual(seen_efforts[0], seen_efforts[1])
+            budgets.append(kwargs.get("_think_req"))
+        self.assertEqual(seen_efforts[0], seen_efforts[1])     # head identical for both levels...
+        self.assertEqual(budgets, [1024, 4096])                # ...the level rides the decode budget instead
+        # an explicit numeric client budget is more specific and is not overridden by the level mapping
+        svc, seen = self.make_svc()
+        svc.template.source = "Reasoning effort is set to ... (template marker)"
+        kwargs = {"reasoning_effort": "low", "_think_budget_req": 16000}
+        svc.prepare([{"role": "user", "content": "fix it"}], tools, kwargs, 8192, api="openai")
+        self.assertEqual(kwargs.get("_think_req"), 16000)
         # with a run-config effort, that stable level renders for every client level
         filled = []
         for effort in ("low", "high"):
