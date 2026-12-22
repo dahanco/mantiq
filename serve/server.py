@@ -2690,6 +2690,17 @@ class LlamaServerEngine:
         s = sampling or {}
         body = {"prompt": [], "n_predict": int(max_new), "stream": True, "return_tokens": True,
                 "return_progress": True, "cache_prompt": True}
+        # KV-shift salvage (the engine's --kv-shift; here executed by llama.cpp itself as cache-reuse): when a
+        # harness prompt diverges early (a timestamp, a file tree) but a long block after it is unchanged,
+        # llama-server shifts that block's KV by RoPE instead of re-reading it.  Eligibility is upstream's:
+        # pure-attention models shift, hybrid/recurrent ones reuse only from context checkpoints.  The native
+        # engine applies its own stricter gate (--kv-shift auto|on|off); MNTQ_KV_SHIFT=off disables both lanes'
+        # salvage, MNTQ_KV_SHIFT_MIN sets the smallest block worth shifting (default 64 tokens).
+        if (os.environ.get("MNTQ_KV_SHIFT") or "auto").strip().lower() != "off":
+            try:
+                body["cache_reuse"] = max(0, int(os.environ.get("MNTQ_KV_SHIFT_MIN") or 64))
+            except ValueError:
+                body["cache_reuse"] = 64
         # no temperature in the merged sampling: leave llama-server's own default (its GGUF generation
         # config / built-in 0.8) in place, exactly as a direct llama-server start would - forcing greedy
         # here made the llama lane sample differently from llama.cpp on the same fields-off request

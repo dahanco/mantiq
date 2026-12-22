@@ -6,10 +6,12 @@ mid-stream cancellation.  No GPU, no network.
     python -m unittest tests.test_harness_e2e -v     (from the repo root)
 """
 import json
+import os
 import sys
 import threading
 import types
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -467,6 +469,25 @@ class ThreadLifecycleTest(unittest.TestCase):
         while time.time() < deadline and threading.active_count() > baseline:
             time.sleep(0.02)
         self.assertLessEqual(threading.active_count(), baseline)
+
+
+class KvShiftLaneTest(unittest.TestCase):
+    """The llama.cpp lane's KV-shift salvage (llama-server's cache_reuse): on by default (auto), off only on
+    request.  The native engine's eligibility gate is C++ (hybrid/GDN never shifts); here the env is the
+    operator's switch, upstream applies its own architecture guard."""
+
+    def test_cache_reuse_default_on_and_off(self):
+        from serve.server import LlamaServerEngine
+        with unittest.mock.patch.dict("os.environ", {}, clear=False):
+            os.environ.pop("MNTQ_KV_SHIFT", None)
+            os.environ.pop("MNTQ_KV_SHIFT_MIN", None)
+            self.assertEqual(LlamaServerEngine._sampling({}, 16)["cache_reuse"], 64)
+            os.environ["MNTQ_KV_SHIFT_MIN"] = "128"
+            self.assertEqual(LlamaServerEngine._sampling({}, 16)["cache_reuse"], 128)
+            os.environ["MNTQ_KV_SHIFT"] = "off"
+            self.assertNotIn("cache_reuse", LlamaServerEngine._sampling({}, 16))
+            os.environ["MNTQ_KV_SHIFT"] = "junk"          # any non-off value: salvage stays on
+            self.assertIn("cache_reuse", LlamaServerEngine._sampling({}, 16))
 
 
 if __name__ == "__main__":
