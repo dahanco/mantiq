@@ -578,11 +578,12 @@ def effort_budget(value) -> int | None:
 
 
 def harness_stable_head(env=None) -> bool:
-    """Whether a harness request's thinking settings are expressed through the engine's decode-time budget
-    rather than the template, keeping the prompt's first line (the effort directive) the same every turn: no
+    """Whether a request's thinking settings are expressed through the engine's decode-time budget rather
+    than the template, keeping the prompt's first line (the effort directive) the same every turn: no
     thinking at all, and likewise the effort LEVEL (low vs high flipped the head at token ~9 and pinned the
-    restore at the root checkpoint).  On by default; MNTQ_HARNESS_STABLE_HEAD=0 (STRATA_ likewise) restores
-    the plain behaviour (the client's settings reach the template)."""
+    restore at the root checkpoint).  Applies to harness and web requests alike - interleaving the two
+    sessions flipped the head between their levels.  On by default; MNTQ_HARNESS_STABLE_HEAD=0 (STRATA_
+    likewise) restores the plain behaviour (the client's settings reach the template)."""
     env = os.environ if env is None else env
     return str(env.get("STRATA_HARNESS_STABLE_HEAD", env.get("MNTQ_HARNESS_STABLE_HEAD", "1"))).strip() not in ("", "0")
 
@@ -4800,20 +4801,20 @@ class Service:
         if isinstance(req_budget, int) and not isinstance(req_budget, bool) and req_budget > 0:
             given["_think_req"] = req_budget           # (a client's numeric thinking budget: a cap on the reasoning)
         kwargs = {k: v for k, v in kwargs.items() if k not in ("_force_tool", "_think_req", "_act_suffix")}
-        if harness_request(tools, {"_api": api}) and harness_stable_head() and \
+        if harness_stable_head() and \
                 not getattr(self.template, "deepseek", False) and not getattr(self.template, "minimax", False) and \
                 "Reasoning effort is set to" in (getattr(self.template, "source", "") or ""):
             # the head-stabiliser, effort-level half: the template writes the client's effort LEVEL into the
-            # system prompt's first line ("...set to high/low."), so two consecutive harness requests at
-            # different levels (this session low, another high - or a harness flipping mid-session) diverged
+            # system prompt's first line ("...set to high/low."), so two consecutive requests at different
+            # levels (a harness session low, the web chat high - or a harness flipping mid-session) diverged
             # at token ~9 every turn and the engine re-read the whole conversation from the root checkpoint.
-            # The level is dropped from the render on harness requests: the head always renders the run
+            # The level is dropped from the render on every request: the head always renders the run
             # config's effort (filled in below) or the template default, and how long the model actually
             # thinks is governed by the decode-time budgets (_think_req / the harness caps), which a numeric
             # client budget still sets.  The requested LEVEL is mapped onto that same budget channel below,
-            # so switching high/low still changes how long the model thinks - never what the prompt says.
-            # Only where the template actually renders that line (DeepSeek and MiniMax encode effort outside
-            # this template path and keep theirs).
+            # so switching high/low (UI picker included) still changes how long the model thinks - never
+            # what the prompt says.  Only where the template actually renders that line (DeepSeek and
+            # MiniMax encode effort outside this template path and keep theirs).
             budget = effort_budget(kwargs.get("reasoning_effort")) or effort_budget(kwargs.get("effort_name"))
             if budget and kwargs.get("enable_thinking") is not False:
                 prev = given.get("_think_req")

@@ -571,12 +571,14 @@ class HarnessThinkCapTest(unittest.TestCase):
             kwargs = {"reasoning_effort": "low"}
             svc.prepare([{"role": "user", "content": "fix it"}], tools, kwargs, 8192, api="openai")
             self.assertEqual(seen["kwargs"].get("reasoning_effort"), "low")
-        # the web chat keeps its own effort level
+        # the web chat is normalized too: its picker level rides the decode budget, never the head -
+        # interleaving web (low) and harness (high) sessions must not flip the prefix either way
         svc, seen = self.make_svc()
         svc.template.source = "Reasoning effort is set to ... (template marker)"
         kwargs = {"reasoning_effort": "low"}
         svc.prepare([{"role": "user", "content": "fix it"}], tools, kwargs, 8192, api="web")
-        self.assertEqual(seen["kwargs"].get("reasoning_effort"), "low")
+        self.assertNotIn("reasoning_effort", seen["kwargs"])
+        self.assertEqual(kwargs.get("_think_req"), 1024)
 
     def test_conflicting_thinking_settings_never_reach_the_template(self):
         # Qwen4's template raises on enable_thinking=false together with any other reasoning_effort ("Conflicting
