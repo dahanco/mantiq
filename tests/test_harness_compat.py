@@ -580,6 +580,25 @@ class HarnessThinkCapTest(unittest.TestCase):
         self.assertNotIn("reasoning_effort", seen["kwargs"])
         self.assertEqual(kwargs.get("_think_req"), 1024)
 
+    def test_compaction_keeps_the_stable_head(self):
+        # a compaction turn used to set enable_thinking=False, which the template renders as "off" in the
+        # head's effort line: divergence at token ~9 against every checkpoint, so the whole (large)
+        # compaction prompt full-prefilled from zero.  With the stable head the brief thinking rides the
+        # decode budget and the flag never reaches the render.
+        tools = [{"name": "edit", "parameters": {}}]
+        msgs = [{"role": "user", "content": "fix it"},
+                {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "bash"}}]},
+                {"role": "tool", "content": "done"},
+                {"role": "user", "content":
+                    "Update the existing checkpoint in the conversation above into one consolidated summary."}]
+        svc, seen = self.make_svc()
+        svc.template.source = "Reasoning effort is set to ... (template marker)"
+        kwargs = {}
+        _, thinking, _ = svc.prepare(msgs, tools, kwargs, 8192, api="openai")
+        self.assertTrue(thinking)
+        self.assertNotEqual(seen["kwargs"].get("enable_thinking"), False)
+        self.assertEqual(kwargs.get("_think_req"), HARNESS_OFF_THINK)
+
     def test_conflicting_thinking_settings_never_reach_the_template(self):
         # Qwen4's template raises on enable_thinking=false together with any other reasoning_effort ("Conflicting
         # thinking settings", seen live 2026-12-20).  A server policy that forces thinking off - a required tool

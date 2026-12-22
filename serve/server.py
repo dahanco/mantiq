@@ -4880,8 +4880,19 @@ class Service:
             # (xhigh here - OpenCode sends no effort on these requests) the model can burn the whole
             # output cap inside <think> and the summary never starts ("Compaction summary reached the
             # output token limit", seen repeatedly 2026-12-13). Thinking off unless the client
-            # explicitly asked for an effort.
-            kwargs["enable_thinking"] = False
+            # explicitly asked for an effort.  Written as the flag, that renders "off" into the head's
+            # effort line and diverges at token ~9 from every checkpoint - a 62,800-token compaction
+            # prompt then full-prefills from zero (seen live 2026-12-22).  Where the stable head applies,
+            # carry the brief thinking through the decode budget instead and keep the head (and the
+            # whole prefix cache) intact.
+            if harness_stable_head() and not getattr(self.template, "deepseek", False) and \
+                    not getattr(self.template, "minimax", False) and \
+                    "Reasoning effort is set to" in (getattr(self.template, "source", "") or ""):
+                prev = given.get("_think_req")
+                given["_think_req"] = HARNESS_OFF_THINK if not isinstance(prev, int) or isinstance(prev, bool) \
+                    or prev <= 0 else min(prev, HARNESS_OFF_THINK)
+            else:
+                kwargs["enable_thinking"] = False
         if harness_request(tools, {"_api": api}) and tool_continuation(asked) and \
                 not self._compaction_turn(asked):
             # The thinking allowance belongs to the task, not to every tool step: a harness sends each tool result
