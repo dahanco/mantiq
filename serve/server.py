@@ -809,7 +809,11 @@ def _progress_text(phase, generated, max_tokens, think_budget, max_context, rate
         limit = f"{think_budget} cap" if think_budget else f"{max_tokens} max"
         ctx = f" (ctx {max_context})" if max_context else ""
         return f"thinking: {generated} / {limit}{ctx}, {rate:.1f} tok/s, {elapsed:.0f} s"
-    return f"{phase}: {generated} of max {max_tokens} tokens, {rate:.1f} tok/s, {elapsed:.0f} s"
+    # a generation whose tokens are still held by the tool-call parser (a forced call's parameters) never
+    # produced a classified event, so the status phase is still the request-start "reading the prompt" -
+    # the prompt read is over by the time this branch runs; call it what it is
+    label = "generating" if phase == "reading the prompt" else phase
+    return f"{label}: {generated} of max {max_tokens} tokens, {rate:.1f} tok/s, {elapsed:.0f} s"
 
 
 def think_stop_tables(tok) -> str:

@@ -73,6 +73,10 @@ class ProgressLineTest(unittest.TestCase):
         from serve.server import _progress_text
         self.assertEqual(_progress_text("answering", 500, 16384, 5999, 49152, 87.7, 23),
                          "answering: 500 of max 16384 tokens, 87.7 tok/s, 23 s")
+        # generation tokens held by the tool-call parser never reclassified the phase from its
+        # request-start value: the line must not claim the prompt is still being read
+        self.assertEqual(_progress_text("reading the prompt", 69, 120652, 0, 131072, 66.4, 1),
+                         "generating: 69 of max 120652 tokens, 66.4 tok/s, 1 s")
 
     def test_prompt_reading_follows_the_pp_position_not_generated_tokens(self):
         # a resumed call re-reads its prompt (read < total) while the request already has generated tokens:
