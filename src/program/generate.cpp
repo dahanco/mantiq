@@ -367,7 +367,7 @@ struct Options {
     int64_t prompt_cache_ram_mib = 8192;
     bool prompt_cache_given = false;
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
-    int64_t prompt_cache_every = 2048;
+    int64_t prompt_cache_every = 1024;   ///< --checkpoint-stride: min new tokens between rolling checkpoints
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = 2048;
@@ -578,7 +578,13 @@ void usage() {
                  "                       of RAM each; 0 = read every prompt from the start)\n"
                  "  --prompt-cache-ram N --serve: the cache's RAM budget in MiB (default 8192 = 8 GiB); the checkpoint\n"
                  "                       count follows it and the RAM free once the model is loaded\n"
-                 "  --prompt-cache-every N  --serve: also checkpoint every N fresh prompt tokens (default 2048, 0 = off)\n"
+                 "  --prompt-cache-every N  --serve: also checkpoint every N fresh prompt tokens (default 1024, 0 = off)\n"
+                 "  --max-checkpoints N  --serve: rolling checkpoint pool size (default: RAM-derived, 0 = off,\n"
+                 "                       1 = legacy root-only); alias of --prompt-cache\n"
+                 "  --checkpoint-stride N  --serve: min new tokens before a new rolling checkpoint (default 1024);\n"
+                 "                       alias of --prompt-cache-every\n"
+                 "  --checkpoint-ram-mib N  --serve: host-RAM cap for checkpoint snapshots in MiB (default 8192);\n"
+                 "                       alias of --prompt-cache-ram\n"
                  "  --kv-shift MODE    --serve: auto|on|off (default auto) salvage a matching block after an early\n"
                  "                       prefix mutation by RoPE-shifting its KV; auto = pure-RoPE fp16-KV models only,\n"
                  "                       never hybrid/GDN (exact checkpoint restore there)\n"
@@ -1055,6 +1061,7 @@ struct ConvCheckpoint {
     std::vector<ImgKey> imgs;     ///< the images among them
     std::vector<uint8_t> gdn, ple, tails;
     uint64_t used = 0;            ///< last-use stamp for the retention policy (conv_cache.hpp)
+    uint64_t hits = 0;            ///< restores served: eviction prefers never-restored checkpoints (LFU tiebreak)
     uint64_t hash = 0;            ///< token_hash(ids): the identity the serve layer's keep= protects
     std::vector<ConvCheckpoint> stage_parts;   ///< a layer split's later stages: their sessions' running state
 };
@@ -4985,6 +4992,13 @@ int main(int argc, char** argv) {
         }
         else if (a == "--prompt-cache-ram") o.prompt_cache_ram_mib = std::max(0LL, std::atoll(next("--prompt-cache-ram")));
         else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max(0LL, std::atoll(next("--prompt-cache-every")));
+        else if (a == "--max-checkpoints") {
+            o.prompt_cache = std::max(0, std::atoi(next("--max-checkpoints")));
+            o.prompt_cache_given = true;
+            if (o.prompt_cache == 0) o.prompt_cache_ram_mib = 0;   // 0 disables the pool, snapshots included
+        }
+        else if (a == "--checkpoint-stride") o.prompt_cache_every = std::atoll(next("--checkpoint-stride"));
+        else if (a == "--checkpoint-ram-mib") o.prompt_cache_ram_mib = std::atoll(next("--checkpoint-ram-mib"));
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
         else if (a == "--kv-shift") o.kv_shift = next("--kv-shift");
         else if (a == "--kv-shift-min") o.kv_shift_min_block = std::max(0LL, std::atoll(next("--kv-shift-min")));
@@ -5361,6 +5375,10 @@ int main(int argc, char** argv) {
 #endif
     if (o.kv_shift != "auto" && o.kv_shift != "on" && o.kv_shift != "off") {
         std::fprintf(stderr, "mntq generate: --kv-shift takes auto, on or off\n");
+        return 2;
+    }
+    if (o.prompt_cache_every < 0 || o.prompt_cache_ram_mib < 0) {
+        std::fprintf(stderr, "mntq generate: --checkpoint-stride and --checkpoint-ram-mib must be 0 or more\n");
         return 2;
     }
     // --prompt-window: the teacher-forced prompt read's window for a native pack the batched path does not cover.
@@ -10920,6 +10938,7 @@ int main(int argc, char** argv) {
                 int32_t ple_token = -1;
                 int32_t x = 0;
                 uint64_t used = 0;
+                uint64_t hits = 0;   // restores served (eviction prefers never-restored snapshots)
             };
             std::vector<ConvSnapshot> snaps;
             uint64_t snap_clock = 0;
@@ -11022,6 +11041,24 @@ int main(int argc, char** argv) {
                         c.used = ++check_clock;
                         return;
                     }
+                // Placement: a save too close to the deepest checkpoint on this branch buys almost no
+                // shorter re-read for a full running-state copy (~118 MiB + a device sync).  Chunk saves
+                // stride by --checkpoint-stride new tokens; turn/generation saves need >= 512.  The first
+                // checkpoint on a branch (the root) always saves.
+                {
+                    int64_t prev_len = 0;
+                    for (const auto& q : checks) {
+                        const int64_t ql = (int64_t) q.ids.size();
+                        if (ql >= at_pos || ql <= prev_len) continue;
+                        bool pref = true;
+                        for (int64_t j = 0; j < ql; ++j)
+                            if (q.ids[(size_t) j] != (int32_t) ids_all[(size_t) j]) { pref = false; break; }
+                        if (pref) prev_len = ql;
+                    }
+                    const int64_t min_delta = why != nullptr && std::strcmp(why, "generation") == 0
+                        ? 512 : o.prompt_cache_every;
+                    if (prev_len > 0 && at_pos - prev_len < min_delta) return;
+                }
                 ConvCheckpoint c;
                 if (cudaDeviceSynchronize() != cudaSuccess || !checkpoint_save(c, ss, g)) {
                     std::fprintf(stderr, "mntq repl: checkpoint at %lld NOT saved\n", (long long) at_pos);
@@ -11061,7 +11098,11 @@ int main(int argc, char** argv) {
                         bool kept = false;
                         for (uint64_t kh : req_keep)
                             if (hashes[i] == kh) kept = true;
-                        if (!shortest && !kept && (victim == checks.size() || stamps[i] < stamps[victim]))
+                        if (shortest || kept) continue;
+                        // LFU-aware LRU: a checkpoint that has served a restore outranks a never-used one.
+                        if (victim == checks.size() ||
+                            (checks[i].hits == 0 && checks[victim].hits > 0) ||
+                            ((checks[i].hits == 0) == (checks[victim].hits == 0) && stamps[i] < stamps[victim]))
                             victim = i;
                     }
                     if (victim == checks.size())
@@ -11072,6 +11113,20 @@ int main(int argc, char** argv) {
                 }
                 std::fprintf(stderr, "mntq repl:   -> checkpoint at %lld (%s), %zu in chain\n",
                              (long long) at_pos, why, checks.size());
+                {
+                    size_t slot = checks.size();
+                    int64_t ram = 0;
+                    for (size_t i = 0; i < checks.size(); ++i) {
+                        ram += (int64_t) (checks[i].gdn.size() + checks[i].ple.size() + checks[i].tails.size() +
+                                          checks[i].ids.size() * sizeof(int32_t));
+                        if ((int64_t) checks[i].ids.size() == at_pos && checks[i].hash == hh) slot = i;
+                    }
+                    for (const auto& s : snaps)
+                        ram += (int64_t) (s.base.gdn.size() + s.base.ple.size() + s.base.tails.size() + s.kv.size() +
+                                          s.pooled.size());
+                    std::fprintf(stderr, "mntq repl:   -> CHECKPOINT_SAVED slot=%zu pos=%lld ram_used=%.1f MiB\n",
+                                 slot, (long long) at_pos, (double) ram / 1048576.0);
+                }
             };
             auto save_check = [&](const char* why) {
                 if (p < 1 || (size_t) p != hist.size()) return;
@@ -11113,6 +11168,15 @@ int main(int argc, char** argv) {
                         kv_bytes += pages * qsnap.n_head_kv * qsnap.page_size * w;
                 const int64_t pooled_bytes = (L / qsnap.idx_block) * qsnap.idx_dim * 4 * g.n_qsa_layers();
                 const int64_t new_bytes = check_bytes + kv_bytes + pooled_bytes;
+                // The RAM cap is strict: a snapshot that alone exceeds it is skipped (logged), never
+                // allocated over budget and never allowed to fail the turn.
+                if (new_bytes > snap_budget) {
+                    std::fprintf(stderr, "mntq repl: conversation snapshot at %lld skipped (%.1f MiB over the "
+                                         "%.1f MiB checkpoint RAM cap)\n",
+                                 (long long) p, (double) new_bytes / 1048576.0,
+                                 (double) snap_budget / 1048576.0);
+                    return;
+                }
                 // Make room BEFORE allocating: the peak must stay inside the budget.
                 while (!snaps.empty()) {
                     int64_t total = new_bytes;
@@ -11135,7 +11199,11 @@ int main(int argc, char** argv) {
                             if (j != i && root_hash(snaps[j]) == root_hash(snaps[i]) &&
                                 snaps[j].ids.size() < snaps[i].ids.size())
                                 shortest = false;
-                        if (!shortest && (v == snaps.size() || snaps[i].used < snaps[v].used)) v = i;
+                        if (shortest) continue;
+                        if (v == snaps.size() ||
+                            (snaps[i].hits == 0 && snaps[v].hits > 0) ||
+                            ((snaps[i].hits == 0) == (snaps[v].hits == 0) && snaps[i].used < snaps[v].used))
+                            v = i;
                     }
                     if (v == snaps.size()) {
                         v = 0;
@@ -11190,6 +11258,14 @@ int main(int argc, char** argv) {
                 snaps.push_back(std::move(s));
                 std::fprintf(stderr, "mntq repl:   -> conversation snapshot at %lld (%s), %zu in RAM, %.1f MiB\n",
                              (long long) p, why, snaps.size(), (double) new_bytes / 1048576.0);
+                {
+                    int64_t ram = 0;
+                    for (const auto& q : snaps)
+                        ram += (int64_t) (q.base.gdn.size() + q.base.ple.size() + q.base.tails.size() + q.kv.size() +
+                                          q.pooled.size());
+                    std::fprintf(stderr, "mntq repl:   -> CHECKPOINT_SAVED slot=%zu pos=%lld ram_used=%.1f MiB\n",
+                                 snaps.size() - 1, (long long) p, (double) ram / 1048576.0);
+                }
             };
             // Read a turn's tokens.  `t[0]` is the token pending at the current position `p` (the last one the
             // engine emitted), the rest follow it; every token but the last is committed and the last becomes the
@@ -12624,6 +12700,11 @@ int main(int argc, char** argv) {
                                 if (o.suffix_draft > 0) sfx.reset();
                                 ver.reset();
                                 checks[best_i].used = ++check_clock;
+                                checks[best_i].hits++;
+                                std::fprintf(stderr, "mntq repl:   -> CHECKPOINT_RESTORE slot=%zu matched=%lld/%lld "
+                                                     "prefill_delta=%lld state=KV+GDN\n",
+                                             best_i, (long long) best, (long long) ids.size(),
+                                             (long long) ids.size() - best);
                                 checks.erase(std::remove_if(checks.begin(), checks.end(),
                                                             [&](const ConvCheckpoint& q) {
                                                                 if ((int64_t) q.ids.size() > best) return true;
@@ -12718,6 +12799,11 @@ int main(int argc, char** argv) {
                             reused = p;
                             turn.assign(ids.begin() + (ptrdiff_t) p, ids.end());
                             s.used = ++snap_clock;
+                            s.hits++;
+                            std::fprintf(stderr, "mntq repl:   -> CHECKPOINT_RESTORE slot=%zu matched=%lld/%lld "
+                                                 "prefill_delta=%lld state=KV+GDN\n",
+                                         best_snap_i, (long long) L, (long long) ids.size(),
+                                         (long long) turn.size());
                             // Checkpoint chain retained (see ctx_reset): prefix-verified restores stay
                             // safe after a snapshot restore overwrote the pool with the same prefix's KV.
                             std::fprintf(stderr, "mntq repl:   -> conversation snapshot restore at pp=%lld, "
@@ -12736,6 +12822,11 @@ int main(int argc, char** argv) {
                             }
                             if (use_mtp) mtp.kv_restore(best);
                             checks[best_i].used = ++check_clock;
+                            checks[best_i].hits++;
+                            std::fprintf(stderr, "mntq repl:   -> CHECKPOINT_RESTORE slot=%zu matched=%lld/%lld "
+                                                 "prefill_delta=%lld state=KV+GDN\n",
+                                         best_i, (long long) best, (long long) ids.size(),
+                                         (long long) ids.size() - best);
                             hist.resize((size_t) best);
                             p = best;
                             x = 0;   // read_turn sets it from the turn's own last token
