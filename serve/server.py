@@ -776,6 +776,14 @@ def think_budget_plan(configured, max_new, tools, sampling, in_think):
     return budget, soft, harness
 
 
+def _prompt_reading(pr) -> bool:
+    """True while the engine is still reading a prompt, from its PP progress tuple (read, total, reuse, ms):
+    read < total.  A resumed engine call (the answer after a thinking-budget close, a retried segment) re-reads
+    its prompt while the request already has generated tokens, so "has generated anything" is not the phase -
+    the PP position is: below the total the engine is prefilling, at the total it is decoding."""
+    return bool(pr and len(pr) >= 2 and pr[1] and pr[0] < pr[1])
+
+
 def _progress_text(phase, generated, max_tokens, think_budget, max_context, rate, elapsed) -> str:
     """One progress line's text (without the [mntq] prefix).  While thinking, the figure that matters is
     the active thinking cap/budget (the harness cap, else the config's budget) against the model's
@@ -2970,6 +2978,7 @@ class Service:
         self._task_seq = itertools.count(1)              # llama.cpp's `task N` for the slot log lines
         self.log_style = (os.environ.get("MNTQ_LOG_STYLE") or "mntq").strip().lower()
         self.config_path = None                          # the run config (a context change is saved into it)
+        self._pending_vision = None                      # a vision-encoder change to apply at the next engine start
         self.savings = None                              # serve/savings.py's Ledger: what the API would have charged
         self.model_dir = None                            # the model's folder (free disk on the dashboard)
         self.weights_file = None                         # the GGUF the engine loads (--native): About's path, see model_path()
@@ -3155,6 +3164,128 @@ class Service:
             except Exception as e:  # noqa: BLE001 - ending anyway
                 print(f"[mntq] stopping {type(part).__name__}: {e}", flush=True)
 
+    # ---- the vision encoder follows the run config across an engine restart ----
+    # The encoder is built once in main() from the config as it was at server start.  A setup that adds (or
+    # removes) "vision" while the server runs therefore took effect only at the next FULL server restart:
+    # an engine restart respawned the stored spawn (no --vision arg, no lend room) and Service.vision stayed
+    # None, so picture requests were refused.  The two syncs below re-read the run config around an engine
+    # restart (ensure_engine / a context reload): before it, the spawn gains --vision and the lend room the
+    # encoder was measured to need; after it, the encoder is built and wired exactly as main() wires it.
+    # Nothing here may fail the restart: a vision problem is logged and pictures stay refused, as before.
+    def _vision_keys(self, vcfg):
+        return (str(vcfg.get("exe")), str(vcfg.get("mmproj")), str(vcfg.get("model"))) if vcfg else None
+
+    def _running_vision_key(self):
+        args = getattr(self.vision, "args", []) or []
+        def flag(name):
+            return str(args[args.index(name) + 1]) if name in args[:-1] else ""
+        return (str(args[0]), flag("--mmproj"), flag("--model")) if args else None
+
+    def _spawn_vision(self, want, lend_mb=None):
+        """--vision (and the lend room) in/out of the StrataEngine's stored spawn, so the coming start carries
+        them: restart() respawns spawn verbatim, the same reason the MTP switch refreshes the spawn env."""
+        eng = self.engine
+        if not isinstance(eng, StrataEngine) or not getattr(eng, "spawn", None):
+            return
+        exe, args, cwd, log, env = eng.spawn
+        args, env = list(args), dict(env or {})
+        if want and "--vision" not in args:
+            args.append("--vision")
+        elif not want:
+            args = [a for a in args if a != "--vision"]
+        if lend_mb is not None:
+            env["STRATA_GLM_VISION_LEND_MB"] = str(int(lend_mb))
+        else:
+            env.pop("STRATA_GLM_VISION_LEND_MB", None)
+        eng.spawn = (exe, args, cwd, log, env)
+
+    def _vision_sync_before_restart(self):
+        self._pending_vision = None
+        if not self.config_path or not isinstance(self.engine, StrataEngine):
+            return
+        try:
+            cfg = mntq_names.env_in(models.read(Path(self.config_path)))
+        except Exception as e:  # noqa: BLE001 - an unreadable config keeps the running encoder as it is
+            print(f"[mntq] images: could not re-read the run config for the vision encoder: {e}", flush=True)
+            return
+        vcfg = cfg.get("vision") or None
+        if self._vision_keys(vcfg) == self._running_vision_key():
+            return                                   # already running the configured encoder (or none wanted)
+        venv = child_env(cfg)
+        gpus = gpu_list(cfg)
+        if vcfg and vcfg.get("gpu") and gpus:
+            venv["CUDA_VISIBLE_DEVICES"] = str(gpus[0])
+        vlog = None
+        if vcfg and cfg.get("log"):
+            try:
+                vlog = open(cfg["log"], "a", encoding="utf-8")
+            except OSError:
+                vlog = None
+        backend = cfg.get("backend")
+        on_demand = bool(vcfg) and bool(vcfg.get("gpu")) and not vcfg.get("resident") \
+            and backend not in ("metal", "cpu", "vulkan")
+        lend_mb, mode, vcfg2 = None, "cpu", vcfg
+        if on_demand:
+            alive = hasattr(self.engine, "alive") and self.engine.alive()
+            fp = None
+            if not alive:                            # measuring beside a loaded model would read its memory too
+                fp = vision_footprint(vcfg, venv, Path(self.config_path).resolve().with_name("vision-memory.json"),
+                                      (gpus or [0])[0])
+            if fp is not None:
+                vcfg2, mode, lend_mb = dict(vcfg, max_tokens=fp[0]), "ondemand", (fp[1] >> 20) + 1
+                print(f"[mntq] images: the vision encoder needs {fp[1] / 2**30:.2f} GB on this GPU at up to "
+                      f"{fp[0]} image tokens", flush=True)
+            else:
+                print("[mntq] images: the vision encoder runs on the CPU for now (its GPU footprint is measured "
+                      "when the model is not loaded; a full server start does that)", flush=True)
+        elif vcfg and vcfg.get("gpu") and not vcfg.get("resident"):
+            mode = "resident"
+        self._spawn_vision(bool(vcfg), lend_mb)
+        self._pending_vision = (vcfg2, mode, venv, vlog)
+
+    def _vision_sync_after_restart(self):
+        pending, self._pending_vision = self._pending_vision, None
+        if pending is None:
+            return
+        vcfg, mode, venv, vlog = pending
+        if self.vision is not None:
+            try:
+                self.vision.close()
+            except Exception:  # noqa: BLE001 - ending it anyway; the new state replaces it below
+                pass
+            self.vision = None
+        if not vcfg:
+            print("[mntq] images: the vision encoder is off (the run config has no \"vision\" entry)", flush=True)
+            return
+        vision = None
+        try:
+            if mode == "ondemand":
+                lent = int((getattr(self.engine, "info", {}) or {}).get("vision_lend") or 0)
+                if lent > 0:
+                    vision = Vision(vcfg, log=vlog, env=venv, start=False)
+                    vision.lend = lambda: self.engine.command("VLEND", "VLENT")
+                    vision.reclaim = lambda: self.engine.command("VRECLAIM", "VRECLAIMED")
+                    print(f"[mntq] images: the vision encoder starts when a picture arrives, in {lent / 2**30:.2f} GB "
+                          "the model lends it", flush=True)
+                else:   # the model's GPU memory is too small to lend that much (or an engine without lending)
+                    print("[mntq] images: the model cannot lend the vision encoder its GPU memory here - the encoder "
+                          "runs on the CPU", flush=True)
+                    vision = Vision(dict(vcfg, gpu=False), log=vlog, env=venv)
+            elif mode == "resident":
+                vision = Vision(vcfg, log=vlog, env=venv)
+            else:
+                vision = Vision(dict(vcfg, gpu=False), log=vlog, env=venv)
+        except Exception as e:  # noqa: BLE001 - a GPU encoder that cannot start (a tight card) retries on the CPU
+            print(f"[mntq] images: the vision encoder did not start on the GPU ({e}); trying the CPU", flush=True)
+            try:
+                vision = Vision(dict(vcfg, gpu=False), log=vlog, env=venv)
+            except Exception as e2:  # noqa: BLE001
+                print(f"[mntq] images: the vision encoder did not start ({e2}) - pictures are refused until it does",
+                      flush=True)
+                vision = None
+        with self.status_lock:
+            self.vision = vision
+
     def ensure_engine(self):
         """The engine running (the caller holds the FIFO): started again after an idle unload, or after it died in an
         earlier request (issue #27) instead of failing every request.  With --parallel several requests hold a place
@@ -3170,8 +3301,10 @@ class Service:
                 code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
                 print(f"[mntq] the engine had stopped (exit code {code}); starting it again "
                       "(a minute or two) ...", flush=True)
+            self._vision_sync_before_restart()
             self.engine.restart()
             self.unloaded = False
+            self._vision_sync_after_restart()
             # the FIFO's places are the conversations the restarted engine reports: a start that came back with other
             # numbers (a different --parallel, no multi= at all) queued or over-admitted every request from here on
             places = max(1, int(getattr(self.engine, "multi", 0) or 1))
@@ -3297,6 +3430,7 @@ class Service:
             print(f"[mntq] reloading the model with a {n}-token context (was {old}) ...", flush=True)
             err = None
             t0 = time.time()
+            self._vision_sync_before_restart()
             try:
                 self._restart_with(n)
                 self.engine.load_s = round(time.time() - t0, 1)
@@ -3307,6 +3441,7 @@ class Service:
                     self._restart_with(old)
                 except Exception as e2:  # noqa: BLE001
                     err += f"; starting again with {old} failed too ({e2}) - the next request tries once more"
+            self._vision_sync_after_restart()
             places = max(1, int(getattr(self.engine, "multi", 0) or 1))   # the reloaded engine's conversations
             if places != self.fifo.capacity:
                 self.fifo.set_capacity(places)
@@ -5004,8 +5139,12 @@ class Service:
             s = dict(self.status)
             r = self.latest_request if self.latest_request in self.current_requests else None
         el = now - s.get("started", now)
-        if r is None:
-            pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens, reused, ms) from PP
+        pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens, reused, ms) from PP
+        # The phase is what the engine is doing now, not what the request has done so far: a resumed call
+        # (after the thinking budget closed, a forced segment) re-reads its prompt while its earlier tokens
+        # already made it "current", and the old line kept printing that stale count with a decaying
+        # cumulative rate for the whole re-read.  While PP says read < total the engine is prefilling.
+        if r is None or _prompt_reading(pr):
             if pr and pr[1]:
                 total = max(0, int(pr[1]))
                 cached = min(total, max(0, int(pr[2]) if len(pr) > 2 else 0))
@@ -5021,16 +5160,24 @@ class Service:
                 fresh_done = max(0, min(fresh_total, total - cached))
                 done = (f"{fresh_done:,} of {fresh_total:,} tokens ({cached:,} cached)" if fresh_total
                         else f"0 tokens ({cached:,} cached)")
-            print(f"[mntq] reading the prompt: {done}, {el:.0f} s so far", flush=True)
+            # the prompt read's own clock when PP reports one (a resumed call's re-read starts long after the
+            # request did: the request clock would charge the earlier generation to this read)
+            pel = pr[3] / 1000.0 if pr and len(pr) > 3 and pr[3] else el
+            print(f"[mntq] reading the prompt: {done}, {pel:.0f} s so far", flush=True)
         else:
-            rate = s["generated"] / max(1e-6, now - r.first_token)
+            # the live decode rate over the recent window (RequestStat.tok_s, the Monitor's figure), not the
+            # cumulative average since the first token: after a prompt re-read the cumulative figure decays
+            # for tens of seconds while the engine decodes at full speed again.  The elapsed is the decode's
+            # own, so the count, rate and seconds describe the same span.
+            rate = r.tok_s(now) or s["generated"] / max(1e-6, now - r.first_token)
+            gen_el = now - r.first_token
             if self.log_style == "llama":
                 slot_log("I", "print_timing", r.task_id,
                          f"n_gen = {s['generated']:6d}, tg = {rate:6.2f} t/s, tg_3s = {rate:6.2f} t/s")
             else:
                 print("[mntq] " + _progress_text(s["phase"], s["generated"], s.get("max_tokens"),
                                                   s.get("think_budget") or 0,
-                                                  getattr(self.engine, "max_context", 0) or 0, rate, el),
+                                                  getattr(self.engine, "max_context", 0) or 0, rate, gen_el),
                       flush=True)
         return now
 

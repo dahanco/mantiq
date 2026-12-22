@@ -74,6 +74,15 @@ class ProgressLineTest(unittest.TestCase):
         self.assertEqual(_progress_text("answering", 500, 16384, 5999, 49152, 87.7, 23),
                          "answering: 500 of max 16384 tokens, 87.7 tok/s, 23 s")
 
+    def test_prompt_reading_follows_the_pp_position_not_generated_tokens(self):
+        # a resumed call re-reads its prompt (read < total) while the request already has generated tokens:
+        # the progress line must say "reading the prompt", not freeze the stale thinking count
+        from serve.server import _prompt_reading
+        self.assertTrue(_prompt_reading((2048, 22593, 1024, 1200.0)))
+        self.assertFalse(_prompt_reading((22593, 22593, 1024, 25000.0)))   # read complete: decoding
+        self.assertFalse(_prompt_reading(None))                            # no PP yet (restore/queue)
+        self.assertFalse(_prompt_reading((0, 0, 0, 0.0)))
+
 
 class ConnectApiTest(unittest.TestCase):
     @classmethod
