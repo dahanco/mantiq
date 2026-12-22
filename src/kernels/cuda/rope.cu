@@ -22,6 +22,7 @@
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/mrope.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -70,6 +71,55 @@ __global__ void rope_neox_kernel(const float* __restrict__ x, float* __restrict_
     }
 }
 
+// KV-shift salvage (see rope.hpp): one thread per (cell, kv_head) row.  The stage kernel copies the block
+// out of its pages into contiguous scratch; the write kernel copies it back at the new position, rotating
+// each staged K pair by the position delta (R(new) = R(delta) * R(old), the same NEOX pair the rest of the
+// engine uses, so delta = new - old in the table's angles).  V is never rotated.
+__global__ void kv_shift_stage_kernel(const uint16_t* __restrict__ k_pool, const uint16_t* __restrict__ v_pool,
+                                      const int32_t* __restrict__ page_table, int64_t page_size, int64_t n_kv,
+                                      int64_t head_dim, int64_t old_pos, int64_t len, uint16_t* __restrict__ sk,
+                                      uint16_t* __restrict__ sv) {
+    const long long r = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= len * n_kv) return;
+    const int64_t cell = old_pos + r / n_kv, head = r % n_kv;
+    const int64_t page = cell / page_size, off = cell % page_size;
+    const int64_t phys = page_table != nullptr ? page_table[page] : page;
+    const uint16_t* ks = k_pool + ((phys * n_kv + head) * page_size + off) * head_dim;
+    const uint16_t* vs = v_pool + ((phys * n_kv + head) * page_size + off) * head_dim;
+    uint16_t* dk = sk + r * head_dim;
+    uint16_t* dv = sv + r * head_dim;
+    for (int64_t i = 0; i < head_dim; ++i) {
+        dk[i] = ks[i];
+        dv[i] = vs[i];
+    }
+}
+
+__global__ void kv_shift_write_kernel(const uint16_t* __restrict__ sk, const uint16_t* __restrict__ sv,
+                                      uint16_t* __restrict__ k_pool, uint16_t* __restrict__ v_pool,
+                                      const int32_t* __restrict__ page_table, int64_t page_size, int64_t n_kv,
+                                      int64_t head_dim, int64_t n_rot, int64_t new_pos, int64_t len,
+                                      const float* __restrict__ cos_d, const float* __restrict__ sin_d) {
+    const long long r = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= len * n_kv) return;
+    const int64_t cell = new_pos + r / n_kv, head = r % n_kv;
+    const int64_t page = cell / page_size, off = cell % page_size;
+    const int64_t phys = page_table != nullptr ? page_table[page] : page;
+    uint16_t* kd = k_pool + ((phys * n_kv + head) * page_size + off) * head_dim;
+    uint16_t* vd = v_pool + ((phys * n_kv + head) * page_size + off) * head_dim;
+    const uint16_t* sk_r = sk + r * head_dim;
+    const uint16_t* sv_r = sv + r * head_dim;
+    const int64_t half = n_rot / 2;
+    for (int64_t i = 0; i < half; ++i) {
+        float oa, ob;
+        rope_neox_pair(__half2float(__ushort_as_half(sk_r[i])), __half2float(__ushort_as_half(sk_r[half + i])),
+                       cos_d[i], sin_d[i], oa, ob);
+        kd[i] = __half_as_ushort(__float2half_rn(oa));
+        kd[half + i] = __half_as_ushort(__float2half_rn(ob));
+    }
+    for (int64_t i = n_rot; i < head_dim; ++i) kd[i] = sk_r[i];
+    for (int64_t i = 0; i < head_dim; ++i) vd[i] = sv_r[i];
+}
+
 }  // namespace
 
 void rope_neox_apply(const float* x, float* out, int64_t rows, int head_dim, int n_rot, const float* cos_tab,
@@ -89,6 +139,38 @@ void rope_neox_apply(const float* x, float* out, int64_t rows, int head_dim, int
         std::exit(1);
     }
     if (stream == nullptr) cudaDeviceSynchronize();
+}
+
+bool kv_shift_stage_layer(const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table,
+                          int64_t page_size, int64_t n_kv_heads, int64_t head_dim, int64_t old_pos, int64_t len,
+                          uint16_t* scratch_k, uint16_t* scratch_v, void* stream) {
+    if (len <= 0) return true;
+    const int threads = 128;
+    const unsigned grid = (unsigned) ((len * n_kv_heads + threads - 1) / threads);
+    kv_shift_stage_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(k_pool, v_pool, page_table, page_size,
+                                                                        n_kv_heads, head_dim, old_pos, len,
+                                                                        scratch_k, scratch_v);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess)
+        std::fprintf(stderr, "kv_shift_stage_layer launch: %s\n", cudaGetErrorString(e));
+    return e == cudaSuccess;
+}
+
+bool kv_shift_write_layer(const uint16_t* scratch_k, const uint16_t* scratch_v, uint16_t* k_pool,
+                          uint16_t* v_pool, const int32_t* page_table, int64_t page_size, int64_t n_kv_heads,
+                          int64_t head_dim, int64_t n_rot, int64_t new_pos, int64_t len, const float* cos_d,
+                          const float* sin_d, void* stream) {
+    if (len <= 0) return true;
+    const int threads = 128;
+    const unsigned grid = (unsigned) ((len * n_kv_heads + threads - 1) / threads);
+    kv_shift_write_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(scratch_k, scratch_v, k_pool, v_pool,
+                                                                        page_table, page_size, n_kv_heads,
+                                                                        head_dim, n_rot, new_pos, len, cos_d,
+                                                                        sin_d);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess)
+        std::fprintf(stderr, "kv_shift_write_layer launch: %s\n", cudaGetErrorString(e));
+    return e == cudaSuccess;
 }
 
 }  // namespace strata::kernels

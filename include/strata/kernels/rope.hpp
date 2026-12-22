@@ -47,4 +47,19 @@ void build_rope_table(int n_rot, double theta, int max_pos, float* cos_tab, floa
 void rope_neox_apply(const float* x, float* out, int64_t rows, int head_dim, int n_rot, const float* cos_tab,
                      const float* sin_tab, const int* pos, void* stream);
 
+/// KV-shift salvage staging, one attention layer at a time.  The pools are paged fp16
+/// ([page][kv_head][page_size][head_dim], `page_table` null = identity) and `scratch_k`/`scratch_v` each hold
+/// `len * n_kv_heads` rows of `head_dim` fp16.  Stage copies cells [old_pos, old_pos+len) out (so a pool reset
+/// between the two calls, or an overlapping move, cannot clobber the source); write puts them at new_pos,
+/// de-rotating K's NEOX pairs by (new_pos - old_pos) positions (`cos_d`/`sin_d` are that delta's per-pair
+/// table, n_rot/2 floats on the device) and copying V plain.  False on a launch error (the caller falls back
+/// or fails the turn, never continues on a half-moved block).
+bool kv_shift_stage_layer(const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table,
+                          int64_t page_size, int64_t n_kv_heads, int64_t head_dim, int64_t old_pos, int64_t len,
+                          uint16_t* scratch_k, uint16_t* scratch_v, void* stream);
+bool kv_shift_write_layer(const uint16_t* scratch_k, const uint16_t* scratch_v, uint16_t* k_pool,
+                          uint16_t* v_pool, const int32_t* page_table, int64_t page_size, int64_t n_kv_heads,
+                          int64_t head_dim, int64_t n_rot, int64_t new_pos, int64_t len, const float* cos_d,
+                          const float* sin_d, void* stream);
+
 }  // namespace strata::kernels

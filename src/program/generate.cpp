@@ -42,6 +42,7 @@
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/mrope.hpp"
+#include "strata/kernels/rope.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
@@ -96,6 +97,7 @@
 #include <thread>
 #include <atomic>
 #include <condition_variable>
+#include <unordered_map>
 #include <deque>
 #include <functional>
 #include <map>
@@ -12377,6 +12379,9 @@ int main(int argc, char** argv) {
                 std::vector<int64_t> turn;
                 int64_t reused = 0;
                 bool whole_prompt = fresh;
+                bool salvage_done = false;   // a KV-shift salvage ran for this request (native_serve block below)
+                int64_t salvage_len = 0, salvage_new = -1, salvage_R = 0;
+                Clock::time_point salvage_t0 = Clock::now();
                 if (native_serve) {
                     // The resident state holds `hist` (positions 0..p-1) and the pending `x` at p.  A request is
                     // a continuation when its tokens extend exactly that prefix with `x` at the split - then only
@@ -12434,36 +12439,62 @@ int main(int argc, char** argv) {
                     }
                     if (!from_live && best >= 0 && best < req_minreuse) best = -1;   // minreuse
                     whole_prompt = (best < 0);
-                    // Cache-hit telemetry + KV-shift candidate analysis: when the prompt diverged early
-                    // (L << ids.size()), a matching block later in the resident sequence could be salvaged
-                    // by RoPE-shifting its KV instead of re-reading it - on a pure-RoPE fp16-KV model.  The
-                    // analysis finds that block (probe anchored probe tokens past the divergence, extended
-                    // to the full contiguous match); whether it may shift is the eligibility gate above.
-                    // Hybrid/recurrent models log KV_SHIFT_BLOCKED with the reason and keep the restore.
+                    // Cache-hit telemetry + KV-shift candidate analysis: when the prompt diverged early, a
+                    // matching block later in the resident sequence could be salvaged by RoPE-shifting its
+                    // KV instead of re-reading it - on a pure-RoPE fp16-KV model (the gate above).  The
+                    // finder below locates the longest such block; the executor branch after it shifts it
+                    // when eligible, hybrid/recurrent models log KV_SHIFT_BLOCKED and keep the restore.
                     if (whole_prompt)
                         std::fprintf(stderr, "mntq repl:   -> kv-cache: FULL_PREFILL reused=0 tokens=%lld\n",
                                      (long long) ids.size());
                     else
                         std::fprintf(stderr, "mntq repl:   -> kv-cache: EXACT_CHECKPOINT reused=%lld tail=%lld\n",
                                      (long long) best, (long long) ids.size() - best);
-                    if (!cont && L + 16 < ids.size() && hist.size() > L + 16) {
-                        const int64_t probe = 16;
-                        int64_t cand_len = 0, cand_old = -1, cand_new = -1;
-                        for (int64_t hp = L + 1; hp + probe + 8 <= (int64_t) hist.size(); ++hp) {
-                            if (hist[(size_t) hp] != ids[(size_t) (L + probe)]) continue;
-                            int64_t k = 0;
-                            while (k < 8 && hist[(size_t) (hp + k)] == ids[(size_t) (L + probe + k)]) ++k;
-                            if (k < 8) continue;
-                            while (hp + k < (int64_t) hist.size() && L + probe + k < (int64_t) ids.size() &&
-                                   hist[(size_t) (hp + k)] == ids[(size_t) (L + probe + k)])
-                                ++k;
-                            if (k > cand_len) { cand_len = k; cand_old = hp; cand_new = L + probe; }
+                    int64_t cand_len = 0, cand_old = -1, cand_new = -1;
+                    if (!cont && L + 8 < ids.size() && hist.size() > L + 8) {
+                        // Longest block common to the resident suffix and the prompt suffix past the
+                        // divergence, seeded by 8-token hashes (the extension verifies token by token, so a
+                        // hash collision costs time, never correctness).  Bucket positions are capped so a
+                        // highly repetitive prompt stays near-linear.
+                        const int64_t W = 8;
+                        auto whash = [&](const std::vector<int64_t>& v, int64_t at) -> uint64_t {
+                            uint64_t h = 1469598103934665603ull;
+                            for (int64_t k = 0; k < W; ++k) {
+                                const uint64_t t = (uint64_t) v[(size_t) (at + k)];
+                                for (int b = 0; b < 8; ++b) { h ^= (t >> (8 * b)) & 0xff; h *= 1099511628211ull; }
+                            }
+                            return h;
+                        };
+                        std::unordered_map<uint64_t, std::vector<int64_t>> hpos;
+                        hpos.reserve(hist.size() - L);
+                        for (int64_t hp = (int64_t) L + 1; hp + W <= (int64_t) hist.size(); ++hp) {
+                            auto& bucket = hpos[whash(hist, hp)];
+                            if (bucket.size() < 16) bucket.push_back(hp);
+                        }
+                        for (int64_t np = (int64_t) L + 1; np + W <= (int64_t) ids.size(); ++np) {
+                            auto it = hpos.find(whash(ids, np));
+                            if (it == hpos.end()) continue;
+                            for (int64_t hp : it->second) {
+                                int64_t f = 0;
+                                while (np + f < (int64_t) ids.size() && hp + f < (int64_t) hist.size() &&
+                                       ids[(size_t) (np + f)] == hist[(size_t) (hp + f)])
+                                    ++f;
+                                if (f < W) continue;
+                                int64_t b = 0;
+                                while (hp - b - 1 >= (int64_t) L + 1 && np - b - 1 >= (int64_t) L + 1 &&
+                                       hist[(size_t) (hp - b - 1)] == ids[(size_t) (np - b - 1)])
+                                    ++b;
+                                if (f + b > cand_len) {
+                                    cand_len = f + b;
+                                    cand_old = hp - b;
+                                    cand_new = np - b;
+                                }
+                            }
                         }
                         if (cand_len >= o.kv_shift_min_block) {
                             if (kv_shift_ok)
                                 std::fprintf(stderr, "mntq repl:   -> kv-cache: KV_SHIFT_CANDIDATE salvaged=%lld tokens "
-                                                     "old=%lld new=%lld delta=%lld (eligible; native executor not "
-                                                     "wired for paged KV - checkpoint restore used)\n",
+                                                     "old=%lld new=%lld delta=%lld (eligible)\n",
                                              (long long) cand_len, (long long) cand_old, (long long) cand_new,
                                              (long long) cand_new - cand_old);
                             else
@@ -12473,7 +12504,178 @@ int main(int argc, char** argv) {
                                              (long long) cand_new - cand_old, kv_shift_why.c_str());
                         }
                     }
-                    if (best >= 0) {
+                    // KV-shift executor (pure-RoPE fp16-KV models only - the gate above): stage the salvaged
+                    // block out of the pools, restore the checkpoint at or before it, write the block back at
+                    // its new position de-rotated by delta, read the segment before it, then skip over it
+                    // (hist/p/x advance past the salvaged cells; the generic read below takes the tail).
+                    // R = best is the exact checkpoint the normal path would restore; R = 0 stages the block
+                    // to host RAM first because ctx_reset's session_zero memsets the pools.  A failure before
+                    // the first pool write falls through to the normal restore untouched; after it, the turn
+                    // fails rather than decode on a half-moved block.
+                    if (kv_shift_ok && !cont && !from_live && !from_snap && !geni_req && req_imgs.empty() &&
+                        live_imgs.empty() && stages.empty() && !qm_prompt && !use_dflash && !use_df2pak &&
+                        cand_len >= std::max<int64_t>(o.kv_shift_min_block, 1) && cand_old >= 0 &&
+                        (best < 0 || best <= cand_new)) {
+                        const int64_t R = best >= 0 ? best : 0;
+                        auto kv_shift_move = [&]() -> int {
+                            const strata::kernels::QsaShapes sh = strata::core::qsa_shapes(g);
+                            const int64_t ps = sh.page_size, nkv = g.n_head_kv, hd = g.head_dim, nrot = sh.n_rot;
+                            const int64_t nl = g.n_qsa_layers();
+                            if (ps <= 0 || nkv <= 0 || hd <= 0 || nrot <= 0 || nrot > hd || nrot % 2 != 0)
+                                return 1;
+                            const int64_t half = nrot / 2;
+                            const double delta = (double) (cand_new - cand_old);
+                            std::vector<float> hc((size_t) half), hs((size_t) half);
+                            for (int64_t i = 0; i < half; ++i) {
+                                const double ang = delta * std::pow(strata::kernels::qsa_freq_base(),
+                                                                     -2.0 * (double) i / (double) nrot);
+                                hc[(size_t) i] = (float) std::cos(ang);
+                                hs[(size_t) i] = (float) std::sin(ang);
+                            }
+                            float *dcos = nullptr, *dsin = nullptr;
+                            uint16_t *sk = nullptr, *sv = nullptr;
+                            const size_t layer_bytes = (size_t) cand_len * (size_t) nkv * (size_t) hd * 2;
+                            auto cleanup = [&] {
+                                if (dcos) cudaFree(dcos);
+                                if (dsin) cudaFree(dsin);
+                                if (sk) cudaFree(sk);
+                                if (sv) cudaFree(sv);
+                            };
+                            if (cudaMalloc(&dcos, (size_t) half * sizeof(float)) != cudaSuccess ||
+                                cudaMalloc(&dsin, (size_t) half * sizeof(float)) != cudaSuccess ||
+                                cudaMalloc(&sk, layer_bytes) != cudaSuccess ||
+                                cudaMalloc(&sv, layer_bytes) != cudaSuccess ||
+                                cudaMemcpy(dcos, hc.data(), (size_t) half * sizeof(float),
+                                           cudaMemcpyHostToDevice) != cudaSuccess ||
+                                cudaMemcpy(dsin, hs.data(), (size_t) half * sizeof(float),
+                                           cudaMemcpyHostToDevice) != cudaSuccess) {
+                                cudaGetLastError();
+                                cleanup();
+                                return 1;
+                            }
+                            auto stage_layer = [&](int64_t li) -> bool {
+                                const auto& st = ss.qsa_states[li];
+                                return st.k_pool != nullptr && st.v_pool != nullptr &&
+                                       strata::kernels::kv_shift_stage_layer(
+                                           st.k_pool, st.v_pool, st.page_table, ps, nkv, hd, cand_old, cand_len,
+                                           sk, sv, main_cs);
+                            };
+                            auto write_layer = [&](int64_t li) -> bool {
+                                auto& st = ss.qsa_states[li];
+                                return strata::kernels::kv_shift_write_layer(sk, sv, st.k_pool, st.v_pool,
+                                                                              st.page_table, ps, nkv, hd, nrot,
+                                                                              cand_new, cand_len, dcos, dsin,
+                                                                              main_cs);
+                            };
+                            if (R == 0) {
+                                // per layer the host slot holds K then V (2 * layer_bytes); ctx_reset between
+                                // staging and writing memsets the pools, hence the host round-trip.
+                                const size_t slot = 2 * layer_bytes;
+                                const size_t total = slot * (size_t) nl;
+                                if (total > (2ull << 30)) { cleanup(); return 1; }
+                                std::vector<uint8_t> hostbuf(total);
+                                for (int64_t li = 0; li < nl; ++li) {
+                                    if (!stage_layer(li) || cudaStreamSynchronize(main_stream) != cudaSuccess ||
+                                        cudaMemcpy(hostbuf.data() + (size_t) li * slot, sk, layer_bytes,
+                                                   cudaMemcpyDeviceToHost) != cudaSuccess ||
+                                        cudaMemcpy(hostbuf.data() + (size_t) li * slot + layer_bytes, sv,
+                                                   layer_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                                        cudaGetLastError();
+                                        cleanup();
+                                        return 1;   // nothing written to the pools yet
+                                    }
+                                }
+                                if (!ctx_reset()) { cleanup(); return 2; }
+                                for (int64_t li = 0; li < nl; ++li) {
+                                    if (cudaMemcpy(sk, hostbuf.data() + (size_t) li * slot, layer_bytes,
+                                                   cudaMemcpyHostToDevice) != cudaSuccess ||
+                                        cudaMemcpy(sv, hostbuf.data() + (size_t) li * slot + layer_bytes,
+                                                   layer_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+                                        !write_layer(li)) {
+                                        cudaGetLastError();
+                                        cleanup();
+                                        return 2;
+                                    }
+                                }
+                            } else {
+                                bool mutated = false;
+                                for (int64_t li = 0; li < nl; ++li) {
+                                    if (!stage_layer(li)) { cleanup(); return mutated ? 2 : 1; }
+                                    if (!write_layer(li)) { cleanup(); return 2; }
+                                    mutated = true;
+                                }
+                            }
+                            cleanup();
+                            return 0;
+                        };
+                        const int mv = kv_shift_move();
+                        if (mv == 2) {
+                            turn_failed("the kv-shift salvage failed part-way (see the log)");
+                            continue;
+                        }
+                        if (mv == 0) {
+                            if (R > 0) {
+                                if (cudaDeviceSynchronize() != cudaSuccess ||
+                                    !checkpoint_restore(checks[best_i], ss, g)) {
+                                    turn_failed("the context restore failed");
+                                    continue;
+                                }
+                                if (use_mtp) mtp.reset();
+                                if (o.suffix_draft > 0) sfx.reset();
+                                ver.reset();
+                                checks[best_i].used = ++check_clock;
+                                checks.erase(std::remove_if(checks.begin(), checks.end(),
+                                                            [&](const ConvCheckpoint& q) {
+                                                                if ((int64_t) q.ids.size() > best) return true;
+                                                                for (size_t j = 0; j < q.ids.size(); ++j)
+                                                                    if (q.ids[j] != ids[j]) return true;
+                                                                return false;
+                                                            }),
+                                               checks.end());
+                            }
+                            hist.assign(ids.begin(), ids.begin() + (ptrdiff_t) R);
+                            p = R;
+                            x = 0;
+                            read_fresh = (p == 0);
+                            chunk_ok = !use_dflash && !(use_df2pak && qm_prompt);
+                            salvage_t0 = Clock::now();
+                            pp_total = (int64_t) ids.size();
+                            pp_from = R;
+                            pp_t0 = salvage_t0;
+                            std::vector<int64_t> segA(ids.begin() + (ptrdiff_t) R,
+                                                      ids.begin() + (ptrdiff_t) (cand_new + 1));
+                            std::string se;
+                            if (!read_turn(segA, se)) {
+                                turn_failed(se);
+                                continue;
+                            }
+                            const int64_t E = cand_new + cand_len;
+                            for (int64_t q = cand_new; q < E; ++q) hist.push_back(ids[(size_t) q]);
+                            if (E < (int64_t) ids.size()) {
+                                p = E;
+                                x = (int32_t) ids[(size_t) E];
+                                turn.assign(ids.begin() + (ptrdiff_t) E, ids.end());
+                            } else {
+                                hist.pop_back();
+                                p = E - 1;
+                                x = (int32_t) ids.back();
+                                turn.assign(ids.begin() + (ptrdiff_t) p, ids.end());
+                            }
+                            reused = E;
+                            pp_from = reused;
+                            salvage_done = true;
+                            salvage_len = cand_len;
+                            salvage_new = cand_new;
+                            salvage_R = R;
+                            std::fprintf(stderr, "mntq repl:   -> kv-cache: KV_SHIFT_SALVAGED salvaged=%lld tokens "
+                                                 "old=%lld new=%lld delta=%lld restored=%lld\n",
+                                         (long long) cand_len, (long long) cand_old, (long long) cand_new,
+                                         (long long) (cand_new - cand_old), (long long) R);
+                        }
+                    }
+                    if (salvage_done) {
+                        // the tail read below takes `turn` (the segments after the salvaged block)
+                    } else if (best >= 0) {
                         if (from_snap) {
                             ConvSnapshot& s = snaps[best_snap_i];
                             const int64_t L = (int64_t) s.ids.size();
@@ -12664,7 +12866,19 @@ int main(int argc, char** argv) {
                     strata::core::progress_at("reading the prompt (native qwen), done up to token", done);
                     std::fflush(stdout);
                 }
-                const double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - read_t0).count();
+                double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - read_t0).count();
+                if (salvage_done) {
+                    // the salvaged read began before read_t0 (segment A): charge the whole salvage read, and
+                    // report the prefills the shift skipped at this read's own fresh-token rate
+                    prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - salvage_t0).count();
+                    const int64_t fresh_read = (salvage_new - salvage_R) +
+                        std::max<int64_t>(0, (int64_t) ids.size() - (salvage_new + salvage_len));
+                    const double saved_ms = fresh_read > 0
+                        ? prompt_ms * (double) salvage_len / (double) fresh_read : 0.0;
+                    std::fprintf(stderr, "mntq repl:   -> kv-cache: KV_SHIFT_SALVAGED saved ~%.0f ms "
+                                         "(%lld tokens not re-read, prompt %.0f ms)\n",
+                                 saved_ms, (long long) salvage_len, prompt_ms);
+                }
                 // ALWAYS keep one snapshot at the generation start, not only when the chain is empty: a client
                 // that re-sends the same conversation (a retry, or a turn whose answer was dropped) resumes here
                 // and re-reads one token instead of falling back to the last periodic chunk - measured at 80 to
