@@ -12827,7 +12827,12 @@ int main(int argc, char** argv) {
                                                  "prefill_delta=%lld state=KV+GDN\n",
                                          best_i, (long long) best, (long long) ids.size(),
                                          (long long) ids.size() - best);
-                            hist.resize((size_t) best);
+                            // the checkpoint's own ids, not a resize of the resident history: after a
+                            // cross-branch restore the resident vector disagrees with this prompt past the
+                            // divergence point, and every checkpoint saved from it afterwards would record
+                            // those wrong tokens and never match a real prompt again (the snapshot branch
+                            // above already assigns; the KV-shift branch assigns from the prompt)
+                            hist.assign(checks[best_i].ids.begin(), checks[best_i].ids.end());
                             p = best;
                             x = 0;   // read_turn sets it from the turn's own last token
                             reused = best;
