@@ -11088,8 +11088,14 @@ int main(int argc, char** argv) {
                         const size_t m = std::min<size_t>(q.ids.size(), 64);
                         return fnv1a(q.ids.data(), m * sizeof(int32_t));
                     };
+                    // LRU by last-use stamp (the just-inserted checkpoint is never its own victim: with a
+                    // hits-first preference it self-evicts whenever it is the only never-restored entry -
+                    // seen live 2026-12-22, every chunk save logging slot=<size> and vanishing, restores
+                    // pinned at an old checkpoint).  hits stays telemetry/future policy, not eviction order.
+                    const uint64_t fresh_stamp = stamps.empty() ? 0 : *std::max_element(stamps.begin(), stamps.end());
                     size_t victim = checks.size();
                     for (size_t i = 0; i < checks.size(); ++i) {
+                        if (stamps[i] == fresh_stamp) continue;   // the entry this save just inserted
                         bool shortest = true;
                         for (size_t j = 0; j < checks.size() && shortest; ++j)
                             if (j != i && root_hash(checks[j]) == root_hash(checks[i]) &&
@@ -11099,10 +11105,7 @@ int main(int argc, char** argv) {
                         for (uint64_t kh : req_keep)
                             if (hashes[i] == kh) kept = true;
                         if (shortest || kept) continue;
-                        // LFU-aware LRU: a checkpoint that has served a restore outranks a never-used one.
-                        if (victim == checks.size() ||
-                            (checks[i].hits == 0 && checks[victim].hits > 0) ||
-                            ((checks[i].hits == 0) == (checks[victim].hits == 0) && stamps[i] < stamps[victim]))
+                        if (victim == checks.size() || stamps[i] < stamps[victim])
                             victim = i;
                     }
                     if (victim == checks.size())
@@ -11200,10 +11203,7 @@ int main(int argc, char** argv) {
                                 snaps[j].ids.size() < snaps[i].ids.size())
                                 shortest = false;
                         if (shortest) continue;
-                        if (v == snaps.size() ||
-                            (snaps[i].hits == 0 && snaps[v].hits > 0) ||
-                            ((snaps[i].hits == 0) == (snaps[v].hits == 0) && snaps[i].used < snaps[v].used))
-                            v = i;
+                        if (v == snaps.size() || snaps[i].used < snaps[v].used) v = i;
                     }
                     if (v == snaps.size()) {
                         v = 0;
