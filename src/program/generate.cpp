@@ -6488,7 +6488,16 @@ int main(int argc, char** argv) {
         // prompt path's own, they come out of the cache's share, down to the floor the load line asks (STRATA_
         // SERVE_FREE_FLOOR_MIB, default 500 MiB free once everything is loaded).  A card that can lend (or has the
         // room) is untouched: the floor only binds when the cache would eat into it.
-        if (borrow && o.serve && !multi_gpu && o.prefill_chunk > 0 && slots > 0) {
+        //
+        // The qwen4 serve path never borrows (the repl's can_borrow is false - over borrowed slots later reads
+        // degenerate), so for q4_own the cache-lends arithmetic below must not skip this floor even when a
+        // profile makes borrowing look possible at sizing time: the arena is an OWN allocation on top of the
+        // cache, and what loads after the cache (the verify window, the DFlash2 pack and its head) comes out of
+        // the same free VRAM.  Measured on a --draft dflash2 GSQ IQ3_XXS serve (8 GB): the cache kept the arena
+        // reserve on paper, the drafter's ~1.2 GiB ate it, the prompt arena halved itself at init and the MMQ
+        // scratch pool then ran the card dry mid-prompt ("prefill mmq: iota: out of memory"), leaving the
+        // 16-token verify-window read (~80 tok/s) for a 6,613-token harness prompt.
+        if ((borrow || q4_own) && o.serve && !multi_gpu && o.prefill_chunk > 0 && slots > 0) {
             const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
             auto k_for = [&](int64_t c) { return ((int64_t) strata::prefill::Prefill::bytes_needed(g, ss, c) + blob - 1) / blob; };
             auto can_lend = [&](int64_t sl) {
@@ -6501,12 +6510,15 @@ int main(int argc, char** argv) {
                     if (k_for(c) + 128 <= sl) return true;
                 return false;
             };
-            if (!can_lend(slots)) {
+            if (q4_own || !can_lend(slots)) {
                 const int64_t own_mib = (int64_t) (strata::prefill::Prefill::bytes_needed(g, ss, o.prefill_auto ? 1024 : o.prefill_chunk) >> 20);
                 // (measured on an 8 GB card at --prefill 512 --spec 4: the prompt path took its bytes_needed + ~180 MiB of
                 // cuBLAS and staging state, the verify window ~90 MiB, the host-registered expert tiers' tables ~110 MiB)
                 const int64_t verify_mib = 16 * ((int64_t) o.spec + 2);
-                const int64_t other_mib = 192 + 112;
+                // --draft dflash2 loads AFTER the cache (serve setup: pack, buffers, K/V ring, draft head -
+                // "~1.2 GiB of VRAM in all", see the dflash2 bind failure note below); it comes out of the same
+                // free VRAM, so at sizing time it is charged here automatically.
+                const int64_t other_mib = 192 + 112 + (o.draft == "dflash2" ? 1229 : 0);
                 const int64_t floor_mib = serve_floor_mib;
                 const int64_t post_mib = own_mib + verify_mib + other_mib;
                 const int64_t by_floor = ((int64_t) (free_b >> 20) - post_mib - floor_mib) * (1ll << 20) / blob;
@@ -11446,6 +11458,24 @@ int main(int argc, char** argv) {
                             if (m->init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                                         host_res.empty() ? nullptr : host_res.data(), c_try, main_cs, ie,
                                         qk > 0 ? xcache.device_slot(qfirst) : nullptr, bbytes)) {
+                                // Automatic headroom preflight (init stage only, before any run, so no position
+                                // or state has been written yet): the arena fitting is not enough - run() still
+                                // allocates the MMQ scratch pool and cuBLAS state lazily, and on a card the
+                                // expert cache has filled to ~100 MiB free those allocations fail mid-run
+                                // ("prefill mmq: iota: out of memory") and the prompt drops to the 16-token
+                                // verify windows.  Below the serve LOW threshold (256 MiB free with everything
+                                // loaded), free this arena and halve the chunk instead: the smaller arena and
+                                // its smaller MMQ tiles fit beside what is already resident, with no user
+                                // config change.  At the 256 floor the module is accepted as-is.
+                                size_t free_b = 0, total_b = 0;
+                                cudaMemGetInfo(&free_b, &total_b);
+                                if (c_try > 256 && (int64_t) (free_b >> 20) < 256) {
+                                    std::fprintf(stderr, "mntq repl: qwen4 prompt path: %lld MiB of VRAM free after "
+                                                         "a %lld-token arena; halving the chunk so the prompt's own "
+                                                         "allocations fit\n",
+                                                 (long long) (free_b >> 20), (long long) c_try);
+                                    continue;
+                                }
                                 std::fprintf(stderr, "mntq repl: qwen4 prompt path: %lld-token chunks%s\n",
                                              (long long) m->chunk(),
                                              qk > 0 ? " (borrowed from the expert cache)" : " (own buffers)");
