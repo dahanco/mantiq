@@ -471,6 +471,51 @@ class ThreadLifecycleTest(unittest.TestCase):
         self.assertLessEqual(threading.active_count(), baseline)
 
 
+class RepeatGuardTest(unittest.TestCase):
+    """_RepeatGuard: a first content block that verbatim repeats the reasoning just sent (the resumed
+    model restating its plan after a budget close) is suppressed; divergent content passes unchanged."""
+
+    def test_full_repeat_suppressed_then_real_content_flows(self):
+        from serve.server import _RepeatGuard
+        g = _RepeatGuard()
+        self.assertEqual([e.text for e in g.feed([Event("reasoning", "Plan A. Plan B.")])],
+                         ["Plan A. Plan B."])
+        self.assertEqual(g.feed([Event("content", "Plan A. ")]), [])          # held: still a prefix
+        self.assertEqual(g.feed([Event("content", "Plan B.")]), [])           # full match: dropped, disarmed
+        self.assertEqual([(e.kind, e.text) for e in g.feed([Event("content", "Done.")])],
+                         [("content", "Done.")])
+
+    def test_repeat_with_excess_keeps_only_excess(self):
+        from serve.server import _RepeatGuard
+        g = _RepeatGuard()
+        g.feed([Event("reasoning", "Plan A. Plan B.")])
+        out = g.feed([Event("content", "Plan A. Plan B.Done")])
+        self.assertEqual([(e.kind, e.text) for e in out], [("content", "Done")])
+
+    def test_divergent_content_passes_unchanged(self):
+        from serve.server import _RepeatGuard
+        g = _RepeatGuard()
+        g.feed([Event("reasoning", "Plan A.")])
+        out = g.feed([Event("content", "Other.")])
+        self.assertEqual([(e.kind, e.text) for e in out], [("content", "Other.")])
+
+    def test_tool_call_after_held_repeat_drops_prefix(self):
+        from serve.server import _RepeatGuard
+        g = _RepeatGuard()
+        call = ToolCall(name="bash", arguments={"command": "echo ok"})
+        g.feed([Event("reasoning", "Plan A. Plan B.")])
+        self.assertEqual(g.feed([Event("content", "Plan A. ")]), [])
+        out = g.feed([Event("tool_start", call=call)])
+        self.assertEqual([e.kind for e in out], ["tool_start"])
+
+    def test_flush_drops_unfinished_repeat(self):
+        from serve.server import _RepeatGuard
+        g = _RepeatGuard()
+        g.feed([Event("reasoning", "Plan A. Plan B.")])
+        g.feed([Event("content", "Plan A. ")])
+        self.assertEqual(g.flush(), [])
+
+
 class KvShiftLaneTest(unittest.TestCase):
     """The llama.cpp lane's KV-shift salvage (llama-server's cache_reuse): on by default (auto), off only on
     request.  The native engine's eligibility gate is C++ (hybrid/GDN never shifts); here the env is the

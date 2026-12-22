@@ -569,6 +569,60 @@ HARNESS_OFF_THINK = 256
 EFFORT_BUDGET_TOKENS = {"low": 1024, "medium": 2048, "high": 4096, "xhigh": 8192, "max": 8192}
 
 
+class _RepeatGuard:
+    """Suppress a first content block that verbatim repeats the reasoning just sent.  After a budget
+    close (soft or hard) the resumed model not infrequently restates its just-sent thinking as the
+    answer's opening (seen live 2026-12-22 on IQ2_S: the whole plan repeated as content, then the tool
+    call).  feed() holds the first content while it is still a prefix of the reasoning text; on a full
+    match it drops it (keeping any excess past the match), on divergence it flushes it unchanged, and a
+    tool call after a held prefix drops the prefix.  Disarmed by the first real content."""
+
+    def __init__(self):
+        self.reason = ""
+        self.hold = []
+        self.text = ""
+        self.armed = True
+
+    def feed(self, evs):
+        if not self.armed:
+            return evs
+        out = []
+        for ev in evs:
+            if ev.kind == "reasoning":
+                self.reason += ev.text or ""
+                out.append(ev)
+            elif ev.kind == "content":
+                self.hold.append(ev)
+                self.text += ev.text or ""
+                if len(self.text) < len(self.reason) and self.reason.startswith(self.text):
+                    continue                    # still possibly a verbatim repeat: hold
+                self.armed = False
+                if self.reason and self.text.startswith(self.reason):
+                    excess = self.text[len(self.reason):]
+                    self.hold, self.text = [], ""
+                    if excess:
+                        out.append(Event("content", excess))
+                else:
+                    out.extend(self.hold)
+                    self.hold, self.text = [], ""
+            elif ev.kind.startswith("tool"):
+                self.armed = False
+                if self.hold and not (self.reason and self.reason.startswith(self.text)):
+                    out.extend(self.hold)
+                self.hold, self.text = [], ""
+                out.append(ev)
+            else:
+                out.append(ev)
+        return out
+
+    def flush(self):
+        held, self.hold = self.hold, []
+        text, self.text = self.text, ""
+        if held and not (self.reason and self.reason.startswith(text)):
+            return held
+        return []
+
+
 def effort_budget(value) -> int | None:
     """A client reasoning-effort level -> its decode-time thinking budget in tokens (None: no mapping -
     auto/none/off/odd spellings keep the configured budget and caps as before)."""
@@ -5724,6 +5778,7 @@ class Service:
         act_tries = 0                               # times the harness was told to act after an empty end
         think_restarts = 0                          # times the thinking was resumed in this answer
         said = []                                   # this engine call's text for the user (stops_short)
+        rep_guard = _RepeatGuard()                  # first content may not repeat the reasoning verbatim
         kept = 0                                    # times it was kept going in this answer
         called = False                              # it wrote a tool call (then its turn does not end here)
         pending, tries, sent_call = [], {}, False
@@ -6079,6 +6134,8 @@ class Service:
                         was = parser.state
                         evs = with_lp(parser.close_reasoning() if end_think and parser.token_only_end
                                       else parser.feed(text), was)
+                        if not blocked:
+                            evs = rep_guard.feed(evs)
                         self._say_malformed(parser)
                         self._note(n, evs, stat)
                         last_print = self._progress(last_print)
@@ -6098,6 +6155,8 @@ class Service:
                         if stopped:
                             finish = "stop"
                             break
+                    for ev in rep_guard.flush():   # a held repeat never matched: drop it (see _RepeatGuard)
+                        yield "event", ev
                     yield from flush()
                     if held:                    # the run ended on what only looked like a marker's start
                         was = parser.state
