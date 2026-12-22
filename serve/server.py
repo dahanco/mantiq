@@ -578,10 +578,16 @@ class _RepeatGuard:
     tool call after a held prefix drops the prefix.  Disarmed by the first real content."""
 
     def __init__(self):
-        self.reason = ""
+        self.parts = []          # reasoning fragments (joined once, on first content: linear overall)
+        self.reason = None
         self.hold = []
         self.text = ""
         self.armed = True
+
+    def _reason(self) -> str:
+        if self.reason is None:
+            self.reason = "".join(self.parts)
+        return self.reason
 
     def feed(self, evs):
         if not self.armed:
@@ -589,16 +595,18 @@ class _RepeatGuard:
         out = []
         for ev in evs:
             if ev.kind == "reasoning":
-                self.reason += ev.text or ""
+                if ev.text:
+                    self.parts.append(ev.text)
                 out.append(ev)
             elif ev.kind == "content":
                 self.hold.append(ev)
                 self.text += ev.text or ""
-                if len(self.text) < len(self.reason) and self.reason.startswith(self.text):
+                reason = self._reason()
+                if len(self.text) < len(reason) and reason.startswith(self.text):
                     continue                    # still possibly a verbatim repeat: hold
                 self.armed = False
-                if self.reason and self.text.startswith(self.reason):
-                    excess = self.text[len(self.reason):]
+                if reason and self.text.startswith(reason):
+                    excess = self.text[len(reason):]
                     self.hold, self.text = [], ""
                     if excess:
                         out.append(Event("content", excess))
@@ -607,7 +615,8 @@ class _RepeatGuard:
                     self.hold, self.text = [], ""
             elif ev.kind.startswith("tool"):
                 self.armed = False
-                if self.hold and not (self.reason and self.reason.startswith(self.text)):
+                reason = self._reason()
+                if self.hold and not (reason and reason.startswith(self.text)):
                     out.extend(self.hold)
                 self.hold, self.text = [], ""
                 out.append(ev)
@@ -618,7 +627,8 @@ class _RepeatGuard:
     def flush(self):
         held, self.hold = self.hold, []
         text, self.text = self.text, ""
-        if held and not (self.reason and self.reason.startswith(text)):
+        reason = self._reason()
+        if held and not (reason and reason.startswith(text)):
             return held
         return []
 
