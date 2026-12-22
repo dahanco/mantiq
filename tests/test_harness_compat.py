@@ -529,6 +529,47 @@ class HarnessThinkCapTest(unittest.TestCase):
         self.assertFalse(thinking)
         self.assertIs(seen["kwargs"].get("enable_thinking"), False)
 
+    def test_client_effort_level_never_reaches_the_head(self):
+        # the template writes the effort LEVEL into the system prompt's first line, so a low->high flip
+        # between requests diverged the prompt at token ~9 every turn and the engine re-read the whole
+        # conversation from the root checkpoint.  On harness requests the level is normalized away (the
+        # run config's effort, or the template default, renders instead; budgets still govern thinking).
+        from unittest.mock import patch
+        tools = [{"name": "edit", "parameters": {}}]
+        seen_efforts = []
+        for effort in ("low", "high"):
+            svc, seen = self.make_svc()
+            svc.template.source = "Reasoning effort is set to ... (template marker)"
+            kwargs = {"reasoning_effort": effort}
+            svc.prepare([{"role": "user", "content": "fix it"}], tools, kwargs, 8192, api="openai")
+            self.assertNotIn("reasoning_effort", seen["kwargs"])
+            seen_efforts.append(seen["kwargs"].get("reasoning_effort"))
+        self.assertEqual(seen_efforts[0], seen_efforts[1])
+        # with a run-config effort, that stable level renders for every client level
+        filled = []
+        for effort in ("low", "high"):
+            svc, seen = self.make_svc()
+            svc.template.source = "Reasoning effort is set to ... (template marker)"
+            svc.default_effort = "xhigh"
+            kwargs = {"reasoning_effort": effort}
+            svc.prepare([{"role": "user", "content": "fix it"}], tools, kwargs, 8192, api="openai")
+            filled.append(seen["kwargs"].get("reasoning_effort"))
+        self.assertEqual(filled[0], filled[1])
+        self.assertIsNotNone(filled[0])
+        # MNTQ_HARNESS_STABLE_HEAD=0: the client's level reaches the template again
+        with patch.dict("os.environ", {"MNTQ_HARNESS_STABLE_HEAD": "0"}):
+            svc, seen = self.make_svc()
+            svc.template.source = "Reasoning effort is set to ... (template marker)"
+            kwargs = {"reasoning_effort": "low"}
+            svc.prepare([{"role": "user", "content": "fix it"}], tools, kwargs, 8192, api="openai")
+            self.assertEqual(seen["kwargs"].get("reasoning_effort"), "low")
+        # the web chat keeps its own effort level
+        svc, seen = self.make_svc()
+        svc.template.source = "Reasoning effort is set to ... (template marker)"
+        kwargs = {"reasoning_effort": "low"}
+        svc.prepare([{"role": "user", "content": "fix it"}], tools, kwargs, 8192, api="web")
+        self.assertEqual(seen["kwargs"].get("reasoning_effort"), "low")
+
     def test_conflicting_thinking_settings_never_reach_the_template(self):
         # Qwen4's template raises on enable_thinking=false together with any other reasoning_effort ("Conflicting
         # thinking settings", seen live 2026-12-20).  A server policy that forces thinking off - a required tool
