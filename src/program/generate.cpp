@@ -6539,8 +6539,8 @@ int main(int argc, char** argv) {
             auto k_for = [&](int64_t c) { return ((int64_t) strata::prefill::Prefill::bytes_needed(g, ss, c) + blob - 1) / blob; };
             auto can_lend = [&](int64_t sl) {
                 if (o.prefill_auto) {
-                    for (const int64_t c : {8192, 6144, 4096, 3072, 2048, 1024, 512, 256})
-                        if (k_for(c) + 128 <= sl && k_for(c) * 100 <= 85 * sl) return true;
+                    for (const int64_t c : {8192, 4096, 3072, 2048, 1024, 512, 256})
+                        if (k_for(c) + 128 <= sl && k_for(c) * 100 <= 92 * sl) return true;
                     return false;
                 }
                 for (int64_t c = o.prefill_chunk; c >= 256; c /= 2)
@@ -7738,14 +7738,15 @@ int main(int argc, char** argv) {
     // prompt: 4096 791 tok/s, 6144 878, 8192 973 with 69% of the slots lent).  A request lends only what its own
     // prompt needs (Prefill::relayout), so a big chunk costs short prompts nothing.  0 = none fits.
     auto plan_lend = [&](int64_t& chunk) -> int64_t {
-        static constexpr int64_t kAutoChunks[] = {8192, 6144, 4096, 3072, 2048, 1024, 512, 256};
-        // at 8192-token chunks nearly every expert streams anyway, so a lent slot costs little: 90% when the
-        // copies are DMA from pinned RAM (Q2_0 8192 + a 384-slot ring: 1283 tok/s), 85% when host copies are the
-        // limit (lending more only streams more through them).  STRATA_PREFILL_LEND_PCT overrides (tuning).
+        static constexpr int64_t kAutoChunks[] = {8192, 4096, 3072, 2048, 1024, 512, 256};   // no 6144: slower than both neighbours here
+        // at 8192-token chunks nearly every expert streams anyway, so a lent slot costs little: 92% default
+        // (Q2_0 8192 + a 384-slot ring: 1283 tok/s at 90% lent). The old 85% tier rejected the 8192 chunk on
+        // this 8 GB card (needs 90.8% of a 5077-slot cache) and auto fell back to a slower 6144; at 92% auto
+        // picks 8192 and measured +11% prefill there, refill included, decode unchanged.
+        // STRATA_PREFILL_LEND_PCT overrides (tuning).
         const int64_t kAutoLendPct = [] {
             const char* v = std::getenv("STRATA_PREFILL_LEND_PCT");
-            return v ? (int64_t) std::atoi(v)
-                     : (int64_t) (strata::prefill::Prefill::pinned_share() >= 0.9 ? 90 : 85);
+            return v ? (int64_t) std::atoi(v) : (int64_t) 92;
         }();
         auto slots_for = lend_slots;
         if (o.prefill_auto) {
@@ -8070,6 +8071,7 @@ int main(int argc, char** argv) {
             if (st > 0) {
                 stage_ver(st).set_split(o.spec_split > 0);
                 stage_ver(st).set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
+                stage_ver(st).set_pcie_active(stages[(size_t) st - 1]->pcie_frac > 0.0);
             }
         }
         // the pool the verify windows call: with a layer split, the wrapper that routes each layer to its stage
@@ -8082,6 +8084,7 @@ int main(int argc, char** argv) {
         // issue #31's thread dumps show the host stuck in that cudaMemcpyAsync on a driver lock for good.  The copy
         // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
+        ver.set_pcie_active(o.pcie_frac > 0.0);
         std::vector<int64_t> cur;
         // ---- the conversation cache (see ConvCheckpoint).  `live` is what the session holds right now: the tokens
         // it has consumed, so a request that starts with exactly them continues without any copy.  `checks` are the
@@ -9153,6 +9156,11 @@ int main(int argc, char** argv) {
             for (int st = 0; st < split_drive.n; ++st)
                 split_drive.pcie_num[st] = (st == 0 || split_same || req_pcie_frac != o.pcie_frac)
                                                ? drive.d.pcie_num : pcie_num_of(stages[(size_t) st - 1]->pcie_frac);
+            // a capture taken with no PCIe share (--pcie-frac 0) has no flag-B wait or PCIe group in its graph:
+            // a request asking for a share against it keeps the CPU's share instead (see Verifier::set_pcie_active)
+            if (drive.d.pcie_num > 0 && !ver.pcie_active()) drive.d.pcie_num = 0;
+            for (int st = 0; st < split_drive.n; ++st)
+                if (split_drive.pcie_num[st] > 0 && !stage_ver(st).pcie_active()) split_drive.pcie_num[st] = 0;
             const int hist_n = std::min(req_sp.penalty_last_n, kPenaltyWindowCap);
             ver.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
             bool cancelled = false;
@@ -10330,6 +10338,7 @@ int main(int argc, char** argv) {
         // issue #31's thread dumps show the host stuck in that cudaMemcpyAsync on a driver lock for good.  The copy
         // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
+        ver.set_pcie_active(o.pcie_frac > 0.0);
         drive.d.plan = ver.plan_sink();
         drive.d.pcie_num = (int) (o.pcie_frac * 256.0 + 0.5);
         if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;
@@ -12012,6 +12021,7 @@ int main(int argc, char** argv) {
                 }
                 for (int i = 0; i < n_rows; ++i) {
                     rows.verifier(i).set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
+                    rows.verifier(i).set_pcie_active(o.pcie_frac > 0.0);
                     rows.verifier(i).set_split(o.spec_split > 0);
                 }
                 struct RowReq {
