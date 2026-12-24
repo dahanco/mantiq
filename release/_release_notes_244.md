@@ -4,7 +4,7 @@ Two self-contained builds. Extract, then run `START-MNTQ.bat`.
 
 | Build | Engine | Runs on |
 | --- | --- | --- |
-| `Mantiq-Portable-CUDA.zip` | `build/mntq.exe` (q4_lite: Qwen4-35B-A3B and qwen35moe/Qwopus, sm_75/86/90 SASS + PTX for Blackwell) + shipped `build-vision/mntq-vision.exe` image encoder + bundled trimmed `llama-server.exe` (b13171) | NVIDIA, compute capability 7.5+ |
+| `Mantiq-Portable-CUDA.zip` | `build/mntq.exe` (q4_lite: Qwen4-35B-A3B and qwen35moe/Qwopus, sm_75/86/90/120 SASS - native Blackwell code, no PTX fallback) + shipped `build-vision/mntq-vision.exe` image encoder + bundled trimmed `llama-server.exe` (b13171) | NVIDIA, compute capability 7.5+ (Blackwell consumer cards sm_120) |
 | `Mantiq-Portable-CPU.zip` | `build-cpu/mntq-cpu.exe` (native qwen4exp, MTP drafting, pictures through the CPU image encoder `mntq-vision`) + `llama/llama-server.exe` lane | any x86-64 PC with AVX2 (BMI2 disabled), static CRT |
 
 ## What changed since 2.4.3
@@ -19,4 +19,4 @@ Everything else is 2.4.3 unchanged. Several further candidates (speculation paus
 | File | SHA-256 |
 | --- | --- |
 | `Mantiq-Portable-CPU.zip` | `A721F8907BB735C9ABDEFD597ED714F7512FC41AB483274E6855CC09B6F2E7BE` |
-| `Mantiq-Portable-CUDA.zip` | `54A29EB5B85E9C5E23B971A794729DA5FA62448163F23834E8CE9B8C653E7C96` |
+| `Mantiq-Portable-CUDA.zip` | `509BA673548D28B7451ED7DCCBF1250A7F2E51E9E23DD9DC62A71F95D8782B3C` |
