@@ -168,6 +168,12 @@ class CancelLoadTest(unittest.TestCase):
 
 
 class MegaBytesTest(unittest.TestCase):
+    def test_mapped_experts_line_starts_the_experts_stage(self):
+        # (the from-GGUF path has no PLE/arena line: without this the label sat on "weights"
+        # while the whole file was already being faulted in)
+        p = new_load_progress()
+        load_progress_apply(p, "mntq generate: experts read from the model file (1 mapped), a staging ring of 520")
+        self.assertEqual(p["stage"], "experts")
     def test_total_from_pack_and_native_files(self):
         with tempfile.TemporaryDirectory() as d:
             pack = Path(d) / "pack"; pack.mkdir()
@@ -185,7 +191,9 @@ class MegaBytesTest(unittest.TestCase):
         p = new_load_progress()
         p.update(stage="experts", mb_done=500, mb_total=1000)
         self.assertEqual(load_snapshot(p)["pct"], 50)
-        p["mb_done"] = 1000                                # (all read, still loading: capped below 100)
+        p["mb_done"] = 1000                                # (all read, still loading: capped below 100 -
+        self.assertEqual(load_snapshot(p)["pct"], 58)     #  and by the stage until an anchor confirms it)
+        p["_anchored"] = True
         self.assertEqual(load_snapshot(p)["pct"], 97)
         p2 = new_load_progress()
         p2.update(stage="experts")                         # (no reading yet: the stage share stands)
@@ -231,9 +239,9 @@ class MegaBytesTest(unittest.TestCase):
                  _seg_from_mb=450, _seg_t0=1000.0)
         self.assertEqual(load_snapshot(p, now=1000.0)["pct"], 45)
         mid = load_snapshot(p, now=1018.0)
-        self.assertTrue(45 < mid["pct"] < 97, mid)
+        self.assertTrue(45 < mid["pct"] <= 88, mid)        # (the cache stage's ceiling, pre-anchor)
         self.assertGreater(mid["mb_done"], 450)
-        self.assertEqual(load_snapshot(p, now=1000.0 + 3600)["pct"], 97)
+        self.assertEqual(load_snapshot(p, now=1000.0 + 3600)["pct"], 88)
 
     def test_pct_never_goes_backwards_at_the_seam(self):
         p = new_load_progress()
