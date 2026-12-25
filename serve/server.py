@@ -1322,6 +1322,13 @@ def _gguf_group_bytes(p: Path) -> int:
     return sum(sizes) if sizes else os.path.getsize(p)
 
 
+def _mb_delta(rss_delta: int, read_delta: int | None) -> int:
+    """Megabytes the load has read in, from the engine process's own counters: its memory growth (the
+    arena path) or its disk reads (the from-GGUF path, whose RAM-tier copy trims the mapped source pages
+    as it pins new ones, so memory alone would sit still while gigabytes are copied)."""
+    return max(rss_delta or 0, read_delta or 0) // (1024 * 1024)
+
+
 def _mb_set(p: dict, mib: int) -> None:
     """Loaded megabytes, monotonic and capped at the total (the engine's own reported anchors)."""
     total = p.get("mb_total")
@@ -1440,14 +1447,14 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
     total_mb = total_b // (1024 * 1024) if total_b else None
     if progress is not None and progress.get("state") == "loading" and total_mb:
         progress["mb_total"] = total_mb
-    base_rss = None
+    base_rss = base_read = None
     try:
         import psutil as _psutil
     except Exception:  # noqa: BLE001 - no psutil: the bar keeps its stage shares
         _psutil = None
 
     def sample_mb():
-        nonlocal base_rss
+        nonlocal base_rss, base_read
         if _psutil is None or not total_mb or proc_pid is None or progress is None \
                 or progress.get("state") != "loading":
             return
@@ -1455,13 +1462,19 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
             pid = proc_pid()
             if not pid:
                 return
-            rss = _psutil.Process(pid).memory_info().rss
+            proc = _psutil.Process(pid)
+            rss = proc.memory_info().rss
+            try:
+                read_b = proc.io_counters().read_bytes
+            except Exception:  # noqa: BLE001 - no IO counters here: memory growth only
+                read_b = None
         except Exception:  # noqa: BLE001 - the engine went away mid-sample: the last reading stands
             return
         if base_rss is None:
-            base_rss = rss
+            base_rss, base_read = rss, read_b
             return
-        _mb_set(progress, max(0, rss - base_rss) // (1024 * 1024))
+        _mb_set(progress, _mb_delta(rss - base_rss, None if read_b is None or base_read is None
+                                    else read_b - base_read))
 
     t0 = last = time.time()
     said = set()
@@ -2954,7 +2967,7 @@ class LlamaServerEngine:
         total_b = load_total_bytes(args)               # (the bar's megabytes, as in the native lane)
         if total_b:
             self.load_progress["mb_total"] = total_b // (1024 * 1024)
-        base_rss = None
+        base_rss = base_read = None
         try:
             import psutil as _psutil
         except Exception:  # noqa: BLE001 - no psutil: stage shares only
@@ -2964,11 +2977,17 @@ class LlamaServerEngine:
                 raise RuntimeError(f"llama-server exited before it was ready (see {log or 'its output'})")
             if _psutil is not None and total_b:
                 try:
-                    rss = _psutil.Process(self.proc.pid).memory_info().rss
+                    proc = _psutil.Process(self.proc.pid)
+                    rss = proc.memory_info().rss
+                    try:
+                        read_b = proc.io_counters().read_bytes
+                    except Exception:  # noqa: BLE001 - memory growth only
+                        read_b = None
                     if base_rss is None:
-                        base_rss = rss
+                        base_rss, base_read = rss, read_b
                     else:
-                        _mb_set(self.load_progress, max(0, rss - base_rss) // (1024 * 1024))
+                        _mb_set(self.load_progress, _mb_delta(rss - base_rss,
+                                        None if read_b is None or base_read is None else read_b - base_read))
                 except Exception:  # noqa: BLE001 - the last reading stands
                     pass
             try:

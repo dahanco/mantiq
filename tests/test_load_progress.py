@@ -20,8 +20,9 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from serve.server import (LlamaServerEngine, Service, StrataEngine, _placeholder_engine, load_progress_apply,
-                          load_snapshot, load_total_bytes, narrate_start, new_load_progress)
+from serve.server import (LlamaServerEngine, Service, StrataEngine, _mb_delta, _placeholder_engine,
+                          load_progress_apply, load_snapshot, load_total_bytes, narrate_start,
+                          new_load_progress)
 
 # a real engine start's lines, in order (the Qwen native lane's log)
 LINES = [
@@ -205,6 +206,13 @@ class MegaBytesTest(unittest.TestCase):
         p = new_load_progress()
         p.update(stage="cache", done=8, total=8, unit="experts", mb_done=450, mb_total=1000)
         self.assertEqual(load_snapshot(p)["pct"], 45)
+
+    def test_mb_delta_takes_reads_when_memory_stays_flat(self):
+        # (the from-GGUF RAM-tier copy: pinned pages grow as mapped source pages are trimmed, so
+        # memory alone sits still while gigabytes are read)
+        self.assertEqual(_mb_delta(0, 14 * 1024 * 1024 * 1024), 14 * 1024)
+        self.assertEqual(_mb_delta(500 * 1024 * 1024, 10 * 1024 * 1024), 500)
+        self.assertEqual(_mb_delta(-1024, None), 0)
 
     def test_resident_line_anchors_megabytes(self):
         p = new_load_progress()
