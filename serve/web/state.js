@@ -147,7 +147,7 @@ export function setScheme(c) {
 // adaptive mode (the model decides whether to think).  The page before v1.0.18 saved Qwen-era names, where its
 // "Medium" was GLM's High and its "High" GLM's Max: they are translated once (thinking_v 2)
 // (the penalties: blank, none sent - no model has any as a standard; its user may set them)
-export const DEFAULTS = {thinking: "high", temperature: 0.6, top_p: 0.95, top_k: 20, min_p: 0, max: "", seed: "", show: true,
+export const DEFAULTS = {thinking: "none", temperature: 0.6, top_p: 0.95, top_k: 20, min_p: 0, max: "", seed: "", show: true,
                          mcp: true, system: "", sys_default: false, thinking_v: 2,
                          repetition_penalty: "", frequency_penalty: "", presence_penalty: ""};
 export const PENALTIES = ["repetition_penalty", "frequency_penalty", "presence_penalty"];
@@ -155,7 +155,7 @@ export const PENALTIES = ["repetition_penalty", "frequency_penalty", "presence_p
 // thinking off - frontend.ChatTemplate) and its three reasoning efforts, low / medium / xhigh
 const THINK_LEVELS = {glm: ["none", "low", "high", "max"], deepseek: ["none", "low", "high", "max"],
                       minimax: ["none", "auto", "low", "medium", "high", "xhigh", "max"], qwen: ["none", "low", "medium", "xhigh"]};
-const THINK_DEFAULT = {glm: "max", deepseek: "high", minimax: "auto", qwen: "xhigh"};   // (the run config's level wins: loadHealth)
+const THINK_DEFAULT = {glm: "none", deepseek: "none", minimax: "none", qwen: "none"};   // (effort off by default: loadHealth does not take the run config's level)
 const LEVEL = {none: ["Off", "Answers right away"], auto: ["Auto", "It decides whether to think"], low: ["Low", "A short think"],
                medium: ["Medium", "A moderate think"], high: ["High", "Thinks it through"], xhigh: ["XHigh", "Thinks hard"],
                max: ["Max", "The most thorough, and the longest"]};

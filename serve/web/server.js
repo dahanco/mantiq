@@ -21,7 +21,8 @@ export async function loadHealth() {
     // chat uses until its user picks settings of their own
     const d = h.defaults || {};
     setFamily(h.model);                            // (its thinking levels: MiniMax's are not GLM's)
-    if (THINKING.includes(d.reasoning_effort)) DEFAULTS.thinking = d.reasoning_effort;   // (the run config's level)
+    // (effort stays Off by default: the run config's reasoning_effort no longer becomes the chat
+    // default - a level the user picks in Settings still sticks per model, via loadPrefs below)
     if (d.temperature !== undefined) DEFAULTS.temperature = d.temperature;
     if (d.top_p !== undefined) DEFAULTS.top_p = d.top_p;
     if (d.temperature !== undefined || d.top_k !== undefined) DEFAULTS.top_k = d.top_k !== undefined ? d.top_k : 0;
