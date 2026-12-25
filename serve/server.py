@@ -1441,12 +1441,22 @@ def load_snapshot(p: dict | None, now: float | None = None) -> dict | None:
             if seg_mb > out["mb_done"]:
                 out["mb_done"] = int(seg_mb)
                 out["pct"] = min(97, round(100 * out["mb_done"] / out["mb_total"]))
-        if not (out.get("_mb_accurate") or out.get("_anchored")):
-            # (no arena anchor yet on the mapped-file path: the whole file can be faulted in during
-            # weights/layout while most of the load is still ahead, so raw megabytes overstate it -
-            # cap at the stage's ceiling until the arena/resident line confirms the true total)
-            out["pct"] = min(out["pct"], hi)
-            out["mb_done"] = min(out["mb_done"], int(hi / 100 * out["mb_total"]))
+    if out.get("state") == "loading":
+        # (smooth the display toward the measured percent: sampled megabytes can race ahead of the
+        # real work (a mapped file faults in wholesale during weights/layout), and a raw peg at the
+        # total then sits frozen for the rest of the load - chasing with a time constant instead
+        # keeps the bar moving at the load's own pace and never snapping stage to stage)
+        import math
+        now_s = time.time() if now is None else now
+        disp = p.get("_disp_pct")
+        if disp is None:
+            disp = out["pct"]
+        else:
+            dt = max(0.0, now_s - (p.get("_disp_t") or now_s))
+            alpha = 1.0 if dt > 120 else 1.0 - math.exp(-dt / 6.0)
+            disp = disp + (out["pct"] - disp) * alpha
+        p["_disp_pct"], p["_disp_t"] = disp, now_s
+        out["pct"] = round(disp)
     hi = max(int(p.get("_pct_hi") or 0), out["pct"])     # (never backwards: the stage share handed over
     p["_pct_hi"] = hi                                    #  to the megabyte share dips once at the seam)
     out["pct"] = hi

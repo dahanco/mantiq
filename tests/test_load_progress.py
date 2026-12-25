@@ -191,10 +191,8 @@ class MegaBytesTest(unittest.TestCase):
         p = new_load_progress()
         p.update(stage="experts", mb_done=500, mb_total=1000)
         self.assertEqual(load_snapshot(p)["pct"], 50)
-        p["mb_done"] = 1000                                # (all read, still loading: capped below 100 -
-        self.assertEqual(load_snapshot(p)["pct"], 58)     #  and by the stage until an anchor confirms it)
-        p["_anchored"] = True
-        self.assertEqual(load_snapshot(p)["pct"], 97)
+        p["mb_done"] = 1000                                # (all read, still loading: capped below 100;
+        self.assertEqual(load_snapshot(p, now=p["started"] + 30)["pct"], 97)   #  the display catches up)
         p2 = new_load_progress()
         p2.update(stage="experts")                         # (no reading yet: the stage share stands)
         self.assertEqual(load_snapshot(p2)["pct"], 30)
@@ -239,19 +237,20 @@ class MegaBytesTest(unittest.TestCase):
                  _seg_from_mb=450, _seg_t0=1000.0)
         self.assertEqual(load_snapshot(p, now=1000.0)["pct"], 45)
         mid = load_snapshot(p, now=1018.0)
-        self.assertTrue(45 < mid["pct"] <= 88, mid)        # (the cache stage's ceiling, pre-anchor)
+        self.assertTrue(45 < mid["pct"] < 97, mid)
         self.assertGreater(mid["mb_done"], 450)
-        self.assertEqual(load_snapshot(p, now=1000.0 + 3600)["pct"], 88)
+        self.assertEqual(load_snapshot(p, now=1000.0 + 3600)["pct"], 97)
 
     def test_pct_never_goes_backwards_at_the_seam(self):
         p = new_load_progress()
         p.update(stage="weights")
-        self.assertEqual(load_snapshot(p)["pct"], 8)
+        t0 = p["started"]
+        self.assertEqual(load_snapshot(p, now=t0)["pct"], 8)
         p.update(stage="experts", mb_done=0, mb_total=1000)   # (first megabyte reading: 0%)
-        self.assertEqual(load_snapshot(p)["pct"], 8)
+        self.assertEqual(load_snapshot(p, now=t0 + 1)["pct"], 8)
         p["mb_done"] = 500
-        self.assertEqual(load_snapshot(p)["pct"], 50)
-        self.assertNotIn("_pct_hi", load_snapshot(p))
+        self.assertTrue(45 <= load_snapshot(p, now=t0 + 31)["pct"] <= 50)
+        self.assertNotIn("_pct_hi", load_snapshot(p, now=t0 + 32))
 
     def test_engine_anchors_set_megabytes(self):
         p = new_load_progress()
