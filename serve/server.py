@@ -1359,9 +1359,19 @@ def load_progress_apply(p: dict | None, line: str) -> None:
         except (ValueError, IndexError):
             pass
         return
-    m = re.search(r"experts: (\d+) experts .*resident in RAM", line)
+    m = re.search(r"experts: (\d+) experts \(([\d.]+) GiB of ([\d.]+)\) resident in RAM", line)
     if m:
-        p["detail"] = f"{int(m.group(1)):,} experts resident in RAM"; return
+        p["detail"] = f"{int(m.group(1)):,} experts resident in RAM"
+        # (by this line every expert byte has been read in: the sampled megabytes - which undercount
+        # mmap-backed pages - catch up to the arena's total here)
+        try:
+            total_mb = float(m.group(3)) * 1024
+            if total_mb > (p.get("mb_total") or 0):
+                p["mb_total"] = int(total_mb)
+            _mb_set(p, total_mb)
+        except ValueError:
+            pass
+        return
     if "session is up" in line:
         p.update(stage="up", label="Almost ready", done=None, total=None, unit=None, detail=None); return
     m = re.search(r"(\d+) MiB of weights loaded", line)
@@ -1387,11 +1397,10 @@ def load_snapshot(p: dict | None, now: float | None = None) -> dict | None:
     done, total = out.get("done"), out.get("total")
     out["pct"] = round(lo + (hi - lo) * done / total) if done is not None and total else lo
     if out.get("state") == "loading" and out.get("mb_total") and out.get("mb_done") is not None:
-        # (megabytes actually read in: the bar follows the load's own pace instead of jumping stage to
-        # stage; capped below 100 until the engine itself reports ready.  A reported experts count lifts
-        # it further - a finished cache fill is most of the remaining work done, whatever the megabytes say)
-        mb_pct = min(97, round(100 * out["mb_done"] / out["mb_total"]))
-        out["pct"] = min(97, max(mb_pct, out["pct"])) if done is not None and total else mb_pct
+        # (megabytes actually read in: the bar follows the load's own pace until the engine reports ready.
+        # The cache count's stage share must not lift it above the megabytes - after the fill the RAM tier
+        # still copies for a while, and a lifted bar would sit frozen at its top while that happens)
+        out["pct"] = min(97, round(100 * out["mb_done"] / out["mb_total"]))
     hi = max(int(p.get("_pct_hi") or 0), out["pct"])     # (never backwards: the stage share handed over
     p["_pct_hi"] = hi                                    #  to the megabyte share dips once at the seam)
     out["pct"] = hi

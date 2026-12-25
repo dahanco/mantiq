@@ -199,10 +199,19 @@ class MegaBytesTest(unittest.TestCase):
             first = str(Path(d) / "model-00001-of-00002.gguf")
             self.assertEqual(load_total_bytes(["--native", first]), 10 * 1024 * 1024)
 
-    def test_completed_cache_lifts_the_percent(self):
+    def test_completed_cache_keeps_the_megabyte_percent(self):
+        # (after the fill the RAM tier still copies: the bar must keep following megabytes read,
+        # not sit frozen at the cache band's top)
         p = new_load_progress()
         p.update(stage="cache", done=8, total=8, unit="experts", mb_done=450, mb_total=1000)
-        self.assertEqual(load_snapshot(p)["pct"], 88)     # (its band top, not the understated megabytes)
+        self.assertEqual(load_snapshot(p)["pct"], 45)
+
+    def test_resident_line_anchors_megabytes(self):
+        p = new_load_progress()
+        p["mb_total"] = 40000
+        load_progress_apply(p, "mntq generate: experts: 4444 experts (13.83 GiB of 31.88) resident in RAM (8.00 GiB pinned)")
+        self.assertEqual(p["mb_done"], int(31.88 * 1024))
+        self.assertEqual(p["detail"], "4,444 experts resident in RAM")
 
     def test_pct_never_goes_backwards_at_the_seam(self):
         p = new_load_progress()
