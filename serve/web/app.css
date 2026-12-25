@@ -245,6 +245,15 @@
 .send:disabled { background: var(--st-surface-3); color: var(--st-ink-muted); }
 .send svg { width: 20px; height: 20px; }
 .mic-btn.is-recording { color: var(--st-danger); animation: pulse 1s ease-in-out infinite; }
+.mic-prompt { display: inline-flex; align-items: center; gap: 2px; align-self: center; padding: 3px 4px 3px 10px;
+              border: 1px solid var(--st-line-strong); border-radius: var(--st-r-pill); background: var(--st-surface-2);
+              font-size: var(--st-fs-xs); animation: pop 120ms var(--st-ease); }
+.mic-prompt__btn { border: 0; background: none; color: var(--st-accent-text); font: inherit; font-weight: 600;
+                   cursor: pointer; padding: 2px; white-space: nowrap; }
+.mic-prompt__btn:hover { text-decoration: underline; }
+.mic-prompt__x { display: inline-grid; place-items: center; width: 22px; height: 22px; border: 0; background: none;
+                 color: var(--st-ink-muted); cursor: pointer; border-radius: 50%; }
+.mic-dl { font-family: var(--st-font-mono); font-variant-numeric: tabular-nums; color: var(--st-ink-soft); padding-right: 4px; }
 .mic-timer { align-self: center; font-family: var(--st-font-mono); font-size: var(--st-fs-xs); color: var(--st-warn-text); font-variant-numeric: tabular-nums; }
 .composer-note { margin: 0; padding: 2px 0 14px; text-align: center; font-size: var(--st-fs-xs); color: var(--st-ink-muted); min-height: 20px; }
 .composer-note--foot { flex: none; padding: 0 16px 14px; }

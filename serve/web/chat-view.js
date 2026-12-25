@@ -2,7 +2,7 @@
 // (an answer is painted in place while it streams), the message box with its thinking speedometer, and a new chat's
 // greeting: the model that answers it and ideas to start from.
 import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
-import {SPRITE, coarse, ctxfmt, esc, fmt, headers, isPhone, modelName, modelShort, timeStr, tokfmt} from "./lib.js";
+import {SPRITE, api, coarse, ctxfmt, esc, fmt, headers, isPhone, modelName, modelShort, timeStr, tokfmt} from "./lib.js";
 import {LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles, toast} from "./state.js";
 import {mcpOn, speculationView} from "./server.js";
 import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, escapeThinking, focusInput, newChat, painters,
@@ -417,14 +417,51 @@ function Composer({center}) {
   const ta = useRef(null), box = useRef(null), file = useRef(null), plusBtn = useRef(null), thinkBtn = useRef(null);
   const micRef = useRef(null);
   const [tall, setTall] = useState(false), [plus, setPlus] = useState(false), [think, setThink] = useState(false);
-  const [mic, setMic] = useState(null), [micSecs, setMicSecs] = useState(0);   // recording | busy (transcribing)
+  const [mic, setMic] = useState(null), [micSecs, setMicSecs] = useState(0);   // recording | busy | downloading
+  const [micPrompt, setMicPrompt] = useState(false), [micPct, setMicPct] = useState(0);   // the model-missing prompt
   useEffect(() => () => {   // (leaving the chat mid-recording: stop the mic, don't leave it live)
     const r = micRef.current;
     if (r) { try { r.mr.stop(); } catch (e) { /* already stopped */ } r.stream.getTracks().forEach((t) => t.stop()); clearInterval(r.timer); }
   }, []);
+  const downloadWhisper = async () => {
+    setMic("downloading");
+    setMicPct(0);
+    try {
+      await api("api/stt/download", {method: "POST", body: {model: "large-v3-turbo-q5_0"}});
+      for (let i = 0; i < 600; i++) {
+        await new Promise((ok) => setTimeout(ok, 1500));
+        const st = await (await fetch("api/stt/status", {headers: headers()})).json();
+        const dl = st.download || {};
+        if (dl.total) setMicPct(Math.min(100, Math.round(100 * dl.done / dl.total)));
+        if (dl.state === "success") {
+          S.stt = st; emit();
+          setMicPrompt(false);
+          toast("success", "Whisper Large-v3-Turbo downloaded", "The mic button records now.", 8000);
+          return;
+        }
+        if (dl.state === "error") throw new Error(dl.error || "download failed");
+      }
+      throw new Error("download is taking very long; check Models page status later");
+    } catch (e) {
+      toast("error", "Speech model download failed", e.message, 10000);
+    } finally { setMic(null); }
+  };
   const toggleMic = async () => {
     if (mic === "recording") { if (micRef.current) micRef.current.mr.stop(); return; }
-    if (mic === "busy") return;
+    if (mic === "busy" || mic === "downloading") return;
+    if (micPrompt) { setMicPrompt(false); return; }
+    let st;
+    try {
+      const r = await fetch("api/stt/status", {headers: headers()});
+      st = await r.json();
+      if (!r.ok) throw new Error((st.error && st.error.message) || `HTTP ${r.status}`);
+    } catch (e) { toast("error", "Speech-to-text status unavailable", e.message, 8000); return; }
+    S.stt = st; emit();
+    if (!st.cli) { toast("error", "Speech-to-text is not built", "whisper-cli is missing: run tools/build-whisper.ps1.", 10000); return; }
+    if (!st.ready) { setMicPrompt(true); return; }   // (no recording, no download yet: the prompt below offers it)
+    startRecording();
+  };
+  const startRecording = async () => {
     let stream;
     try { stream = await navigator.mediaDevices.getUserMedia({audio: true}); }
     catch (e) { toast("error", "Microphone unavailable", `This browser/device has no usable microphone (${e.message}).`, 8000); return; }
@@ -502,12 +539,19 @@ function Composer({center}) {
             aria-label=${`Thinking: ${lv.name}. Change it`} title="How long the model thinks" onClick=${() => setThink(!think)}>
             <${Gauge} level=${level}/><span>${lv.name}</span></button>
         </span>
+        ${micPrompt ? html`<span class="mic-prompt" role="status">
+          ${mic === "downloading"
+            ? html`<span class="mic-dl" aria-label=${`Downloading Whisper Large-v3-Turbo: ${micPct}%`}>${micPct}%</span>`
+            : html`<button type="button" class="mic-prompt__btn" title="Download the speech model (574 MB, once)"
+                onClick=${downloadWhisper}>Whisper Large-v3-Turbo</button>
+              <button type="button" class="mic-prompt__x" aria-label="Dismiss" onClick=${() => setMicPrompt(false)}><${Icon} name="close" sm/></button>`}
+        </span>` : null}
         <button type="button" class=${`icon-btn icon-btn--round mic-btn${mic === "recording" ? " is-recording" : ""}`}
           aria-label=${mic === "recording" ? "Stop recording" : "Voice input"}
           title=${mic === "recording" ? "Stop recording" : S.stt && S.stt.ready ? "Voice input (record, it types what you say)"
-            : "Voice input (speech-to-text not set up yet: Models > Speech-to-text)"}
-          disabled=${mic === "busy"} onClick=${toggleMic}>
-          ${mic === "busy" ? html`<${Icon} name="refresh" sm cls="loadbar__spin"/>` : html`<${Icon} name="mic"/>`}</button>
+            : "Voice input (click to download Whisper Large-v3-Turbo, 574 MB)"}
+          disabled=${mic === "busy" || mic === "downloading"} onClick=${toggleMic}>
+          ${mic === "busy" || mic === "downloading" ? html`<${Icon} name="refresh" sm cls="loadbar__spin"/>` : html`<${Icon} name="mic"/>`}</button>
         ${mic === "recording" ? html`<span class="mic-timer" role="status">${fmtMicTime(micSecs)}</span>` : null}
         ${mine ? html`<button type="button" class="send send--stop" aria-label="Stop the answer (Esc)" title="Stop (Esc)" onClick=${stopAnswer}>
                    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg></button>`

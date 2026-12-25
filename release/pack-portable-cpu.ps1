@@ -15,6 +15,9 @@ foreach ($f in @('mntq.py','setup.py','START-MNTQ.bat','VERSION','CMakeLists.txt
 foreach ($d in @('mantiq_core','serve','tools','src','include','cmake','assets')) {
     robocopy (Join-Path $src $d) (Join-Path $dst $d) /E /XD __pycache__ /NFL /NDL /NJH /NJS /NP | Out-Null
 }
+# whisper model weights never ship (ggml-*.bin downloads on demand from the mic button): only the
+# lightweight CPU-only whisper-cli binary under tools\whisper\ rides along
+Get-ChildItem $dst -Recurse -Filter 'ggml-*.bin' -ErrorAction SilentlyContinue | Remove-Item -Force
 robocopy (Join-Path $src 'third_party\ggml')      (Join-Path $dst 'third_party\ggml')      /E /NFL /NDL /NJH /NJS /NP | Out-Null
 robocopy (Join-Path $src 'third_party\wheels')    (Join-Path $dst 'third_party\wheels')    /E /NFL /NDL /NJH /NJS /NP | Out-Null
 robocopy (Join-Path $src 'third_party\llama.cpp\gguf-py') (Join-Path $dst 'third_party\llama.cpp\gguf-py') /E /XD __pycache__ /NFL /NDL /NJH /NJS /NP | Out-Null
