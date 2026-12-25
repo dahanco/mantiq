@@ -223,6 +223,18 @@ class MegaBytesTest(unittest.TestCase):
         self.assertEqual(p["mb_done"], int(31.88 * 1024))
         self.assertEqual(p["detail"], "4,444 experts resident in RAM")
 
+    def test_silent_copy_eases_between_anchors(self):
+        # (after the fill completes the RAM-tier copy has no moving counter: the bar eases by elapsed
+        # time from the measured reading toward the cap, never backwards, never past it)
+        p = new_load_progress()
+        p.update(stage="cache", done=8, total=8, unit="experts", mb_done=450, mb_total=1000,
+                 _seg_from_mb=450, _seg_t0=1000.0)
+        self.assertEqual(load_snapshot(p, now=1000.0)["pct"], 45)
+        mid = load_snapshot(p, now=1018.0)
+        self.assertTrue(45 < mid["pct"] < 97, mid)
+        self.assertGreater(mid["mb_done"], 450)
+        self.assertEqual(load_snapshot(p, now=1000.0 + 3600)["pct"], 97)
+
     def test_pct_never_goes_backwards_at_the_seam(self):
         p = new_load_progress()
         p.update(stage="weights")

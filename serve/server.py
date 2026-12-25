@@ -1354,6 +1354,12 @@ def load_progress_apply(p: dict | None, line: str) -> None:
         return
     m = re.search(r"pre-filled (\d+) of (\d+) slots", line)
     if m:
+        if p.get("done") != int(m.group(2)):
+            # (the fill just completed: the RAM-tier copy that follows has no log lines and no counter
+            # that moves - pinned allocations land upfront - so the snapshot eases from here to the
+            # resident anchor by elapsed time instead of freezing, then jumping at the line)
+            p["_seg_from_mb"] = p.get("mb_done") or 0
+            p["_seg_t0"] = time.time()
         p.update(stage="cache", done=int(m.group(1)), total=int(m.group(2)), unit="experts",
                  label="Filling the GPU's expert cache"); return
     m = re.search(r"expert cache (\d+) slots", line)
@@ -1377,6 +1383,7 @@ def load_progress_apply(p: dict | None, line: str) -> None:
         return
     m = re.search(r"experts: (\d+) experts \(([\d.]+) GiB of ([\d.]+)\) resident in RAM", line)
     if m:
+        p["_seg_from_mb"] = None                     # (the copy is done: the anchor below carries it)
         p["detail"] = f"{int(m.group(1)):,} experts resident in RAM"
         # (by this line every expert byte has been read in: the sampled megabytes - which undercount
         # mmap-backed pages - catch up to the arena's total here)
@@ -1389,6 +1396,7 @@ def load_progress_apply(p: dict | None, line: str) -> None:
             pass
         return
     if "session is up" in line:
+        p["_seg_from_mb"] = None
         p.update(stage="up", label="Almost ready", done=None, total=None, unit=None, detail=None); return
     m = re.search(r"(\d+) MiB of weights loaded", line)
     if m:
@@ -1417,6 +1425,19 @@ def load_snapshot(p: dict | None, now: float | None = None) -> dict | None:
         # The cache count's stage share must not lift it above the megabytes - after the fill the RAM tier
         # still copies for a while, and a lifted bar would sit frozen at its top while that happens)
         out["pct"] = min(97, round(100 * out["mb_done"] / out["mb_total"]))
+        seg = out.get("_seg_from_mb")
+        if seg is not None and out.get("stage") == "cache" and done is not None and done >= (total or 0):
+            # (the silent copy after the fill: no counter moves measurably - allocations landed upfront,
+            # the copy is memcpy between mapped and pinned pages - so ease from the measured reading at
+            # the fill's completion toward the cap by elapsed time, between the two measured anchors)
+            import math
+            t0 = out.get("_seg_t0") or out["started"]
+            now_s = time.time() if now is None else now
+            frac = 1.0 - math.exp(-max(0.0, now_s - t0) / 18.0)
+            seg_mb = seg + (0.97 * out["mb_total"] - seg) * frac
+            if seg_mb > out["mb_done"]:
+                out["mb_done"] = int(seg_mb)
+                out["pct"] = min(97, round(100 * out["mb_done"] / out["mb_total"]))
     hi = max(int(p.get("_pct_hi") or 0), out["pct"])     # (never backwards: the stage share handed over
     p["_pct_hi"] = hi                                    #  to the megabyte share dips once at the seam)
     out["pct"] = hi
