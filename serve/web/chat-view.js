@@ -2,8 +2,8 @@
 // (an answer is painted in place while it streams), the message box with its thinking speedometer, and a new chat's
 // greeting: the model that answers it and ideas to start from.
 import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
-import {SPRITE, coarse, ctxfmt, esc, fmt, isPhone, modelName, modelShort, timeStr, tokfmt} from "./lib.js";
-import {LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles} from "./state.js";
+import {SPRITE, coarse, ctxfmt, esc, fmt, headers, isPhone, modelName, modelShort, timeStr, tokfmt} from "./lib.js";
+import {LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles, toast} from "./state.js";
 import {mcpOn, speculationView} from "./server.js";
 import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, escapeThinking, focusInput, newChat, painters,
         regenerate, removeAttachment, scrollDown, send, setThinking, stopAnswer, thinkingOf,
@@ -389,9 +389,75 @@ function PlusMenu({open, close, anchor, pickFiles}) {
   <//>`;
 }
 
+// Voice input: record with MediaRecorder, decode/resample to 16 kHz mono in the browser, encode WAV
+// (16-bit PCM) here - the server only converts what it must and hands the file to whisper-cli (CPU-only).
+async function blobToWav16(blob) {
+  const buf = await blob.arrayBuffer();
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  const ctx = new Ctx({sampleRate: 16000});
+  let audio;
+  try { audio = await ctx.decodeAudioData(buf.slice(0)); }
+  finally { if (ctx.close) ctx.close(); }
+  const data = audio.getChannelData(0);
+  const out = new ArrayBuffer(44 + data.length * 2), v = new DataView(out);
+  const wstr = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  wstr(0, "RIFF"); v.setUint32(4, 36 + data.length * 2, true); wstr(8, "WAVE"); wstr(12, "fmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, 16000, true); v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  wstr(36, "data"); v.setUint32(40, data.length * 2, true);
+  for (let i = 0; i < data.length; i++) {
+    const s = Math.max(-1, Math.min(1, data[i]));
+    v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+  }
+  return new Blob([out], {type: "audio/wav"});
+}
+const fmtMicTime = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+
 function Composer({center}) {
   const ta = useRef(null), box = useRef(null), file = useRef(null), plusBtn = useRef(null), thinkBtn = useRef(null);
+  const micRef = useRef(null);
   const [tall, setTall] = useState(false), [plus, setPlus] = useState(false), [think, setThink] = useState(false);
+  const [mic, setMic] = useState(null), [micSecs, setMicSecs] = useState(0);   // recording | busy (transcribing)
+  useEffect(() => () => {   // (leaving the chat mid-recording: stop the mic, don't leave it live)
+    const r = micRef.current;
+    if (r) { try { r.mr.stop(); } catch (e) { /* already stopped */ } r.stream.getTracks().forEach((t) => t.stop()); clearInterval(r.timer); }
+  }, []);
+  const toggleMic = async () => {
+    if (mic === "recording") { if (micRef.current) micRef.current.mr.stop(); return; }
+    if (mic === "busy") return;
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({audio: true}); }
+    catch (e) { toast("error", "Microphone unavailable", `This browser/device has no usable microphone (${e.message}).`, 8000); return; }
+    const chunks = [];
+    const mr = new MediaRecorder(stream);
+    const rec = {mr, stream, chunks, timer: null};
+    micRef.current = rec;
+    mr.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+    mr.onstop = async () => {
+      stream.getTracks().forEach((t) => t.stop());
+      clearInterval(rec.timer);
+      if (micRef.current === rec) micRef.current = null;
+      setMic("busy");
+      try {
+        const wav = await blobToWav16(new Blob(chunks, {type: mr.mimeType || "audio/webm"}));
+        const fd = new FormData();
+        fd.append("file", wav, "voice.wav");
+        fd.append("model", "whisper-large-v3-turbo");
+        const res = await fetch("v1/audio/transcriptions", {method: "POST", headers: headers(), body: fd});
+        const j = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error((j.error && j.error.message) || `HTTP ${res.status}`);
+        const text = (j.text || "").trim();
+        if (text) { S.draft = S.draft ? S.draft.replace(/\s*$/, " ") + text : text; emit(); focusInput(); }
+        else toast("info", "No speech heard", "Whisper transcribed nothing from that recording.", 6000);
+      } catch (e) {
+        toast("error", "Voice input failed", e.message, 10000);
+      } finally { setMic(null); }
+    };
+    mr.start();
+    setMic("recording");
+    setMicSecs(0);
+    rec.timer = setInterval(() => setMicSecs((s) => s + 1), 1000);
+  };
   const compactW = useRef(0);
   const text = S.draft;
   const mine = S.busy && S.busy.chat === S.current;
@@ -436,6 +502,13 @@ function Composer({center}) {
             aria-label=${`Thinking: ${lv.name}. Change it`} title="How long the model thinks" onClick=${() => setThink(!think)}>
             <${Gauge} level=${level}/><span>${lv.name}</span></button>
         </span>
+        <button type="button" class=${`icon-btn icon-btn--round mic-btn${mic === "recording" ? " is-recording" : ""}`}
+          aria-label=${mic === "recording" ? "Stop recording" : "Voice input"}
+          title=${mic === "recording" ? "Stop recording" : S.stt && S.stt.ready ? "Voice input (record, it types what you say)"
+            : "Voice input (speech-to-text not set up yet: Models > Speech-to-text)"}
+          disabled=${mic === "busy"} onClick=${toggleMic}>
+          ${mic === "busy" ? html`<${Icon} name="refresh" sm cls="loadbar__spin"/>` : html`<${Icon} name="mic"/>`}</button>
+        ${mic === "recording" ? html`<span class="mic-timer" role="status">${fmtMicTime(micSecs)}</span>` : null}
         ${mine ? html`<button type="button" class="send send--stop" aria-label="Stop the answer (Esc)" title="Stop (Esc)" onClick=${stopAnswer}>
                    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg></button>`
                : html`<button type="submit" class="send" aria-label="Send" title="Send (Enter)" disabled=${!canSend}><${Icon} name="arrow-up"/></button>`}

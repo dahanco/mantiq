@@ -244,6 +244,8 @@
 .send:active:not(:disabled) { transform: scale(.94); }
 .send:disabled { background: var(--st-surface-3); color: var(--st-ink-muted); }
 .send svg { width: 20px; height: 20px; }
+.mic-btn.is-recording { color: var(--st-danger); animation: pulse 1s ease-in-out infinite; }
+.mic-timer { align-self: center; font-family: var(--st-font-mono); font-size: var(--st-fs-xs); color: var(--st-warn-text); font-variant-numeric: tabular-nums; }
 .composer-note { margin: 0; padding: 2px 0 14px; text-align: center; font-size: var(--st-fs-xs); color: var(--st-ink-muted); min-height: 20px; }
 .composer-note--foot { flex: none; padding: 0 16px 14px; }
 .edit-bar { display: flex; align-items: center; gap: 10px; padding: 6px 6px 6px 14px; border-radius: var(--st-r-md); background: var(--st-accent-tint);

@@ -69,4 +69,5 @@
 <symbol id="i-mntq" viewBox="0 0 24 24"><g fill="none" stroke-width="2.16" stroke-linecap="round" stroke-linejoin="round"><path d="M4.73 5.44V18.56" stroke="currentColor"></path><path d="M19.27 5.44V18.56" stroke="currentColor"></path><path d="M4.73 5.44 12 14.89 19.27 5.44" stroke="#3FB950"></path></g></symbol>
 <symbol id="i-opencode" viewBox="0 0 24 24"><path fill="currentColor" d="M22 24H2V0h20zM17 4.8H7v14.4h10z"></path></symbol>
 <symbol id="i-pi" viewBox="0 0 800 800"><path fill="#F09082" d="M165.29 165.29H517.36V400H400V282.65H165.29Z"></path><path fill="#4D9ABF" d="M165.29 282.65H282.65V400H400V517.36H282.65V634.72H165.29Z"></path><path fill="#F1BE58" d="M517.36 400H634.72V634.72H517.36Z"></path></symbol>
+<symbol id="i-mic" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" style="stroke-width:var(--st-icon-stroke,1.75)"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><line x1="12" x2="12" y1="19" y2="22"></line></g></symbol>
 </svg>

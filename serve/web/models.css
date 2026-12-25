@@ -2,6 +2,14 @@
    in its own card, a tab at a time. */
 
 .mdl__page { max-width: 880px; gap: 16px; }
+.mdl-stt { gap: 10px; padding: 16px 18px; }
+.mdl-stt__head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.mdl-stt__title { display: inline-flex; align-items: center; gap: 8px; }
+.mdl-stt__note { font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
+.mdl-stt__row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding-top: 10px; border-top: 1px solid var(--st-line); }
+.mdl-stt__name { display: flex; flex-direction: column; line-height: 1.35; min-width: 0; }
+.mdl-stt__name code { font-size: var(--st-fs-xs); overflow-wrap: anywhere; }
+.mdl-stt__name span { font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
 .mdl code, .mdl-cmd { font-family: var(--st-font-mono); }
 
 /* adding a model (Add Local Model) */

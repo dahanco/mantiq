@@ -13,7 +13,7 @@ import {CtxSlider, Icon, LoadBar, Menu, MenuItem, MenuLabel, MenuSep, ModelLogo,
 
 // the page's own state (beside S: nothing else reads it but the model menu's count)
 export const MS = {data: null, err: null, details: {}, edit: null, draft: null, tab: 0, preview: null,
-                   check: "", saving: false, restart: null, del: null, gone: null, loadBusy: null,
+                   check: "", saving: false, restart: null, del: null, gone: null, loadBusy: null, stt: null,
                    loadHere: false, loadCancelled: false,   // (this tab started a Load; its Cancel stopped it)
                    addLocal: null, picking: false, addHidden: false,
                    mtpFor: null, mtpJob: null, mtpPicking: false, mtpPath: null, mtpErr: null, mtpApplying: false,
@@ -1483,9 +1483,65 @@ function Card({m}) {
   </section>`;
 }
 
+// ------------------------------------------------------------------ speech-to-text (whisper.cpp, CPU-only)
+// MS.stt: GET /api/stt/status (the binary, its models, any download running).  The download runs on the
+// server (serve/stt.py's WhisperDownload); this page follows it like an add, bar and all.
+async function loadStt() {
+  try { MS.stt = await api("api/stt/status"); } catch (e) { MS.stt = MS.stt || {error: e.message, models: []}; }
+  emit();
+  return MS.stt;
+}
+let sttTimer = null;
+function watchStt() {
+  if (sttTimer) return;
+  const step = async () => {
+    sttTimer = null;
+    await loadStt();
+    if (MS.stt && MS.stt.download && MS.stt.download.state === "working") sttTimer = setTimeout(step, 1500);
+  };
+  sttTimer = setTimeout(step, 1500);
+}
+async function downloadStt(name) {
+  try {
+    const out = await api("api/stt/download", {method: "POST", body: {model: name}});
+    MS.stt = out.stt;
+  } catch (e) {
+    toast("error", "Download not started", e.message, 8000);
+  }
+  emit();
+  watchStt();
+}
+
+function SttCard() {
+  const st = MS.stt;
+  if (!st) return html`<section class="card mdl-stt" aria-label="Speech to text"><span class="mdl-dl__txt">Reading speech-to-text status…</span></section>`;
+  const dl = st.download || {}, downloading = dl.state === "working";
+  const pct = dl.total ? Math.min(100, Math.round(100 * dl.done / dl.total)) : 0;
+  const ready = !!st.ready;
+  if (st.error && !st.models) return html`<section class="card mdl-stt" aria-label="Speech to text"><span class="mdl-dl__txt">Speech-to-text status unavailable: ${st.error}</span></section>`;
+  return html`<section class="card mdl-stt" aria-label="Speech to text">
+    <div class="mdl-stt__head"><span class="mdl-stt__title"><${Icon} name="mic" sm/><b>Speech-to-text</b></span>
+      <span class=${`pill pill--${downloading ? "info" : ready ? "accent" : "warn"}`} role="status">
+        <i class=${`status__dot${downloading ? " is-pulse" : ""}`}></i>${downloading ? "Downloading…" : ready ? "Ready" : "Not set up"}</span></div>
+    <span class="mdl-stt__note">Whisper runs <b>on the CPU only</b>, in a short-lived subprocess with capped threads —
+      no VRAM is used, and nothing stays loaded between transcriptions. Use the mic button in the chat box.</span>
+    ${st.cli ? null : html`<span class="mdl-stt__note">The whisper-cli binary is not built yet (<code>tools/build-whisper.ps1</code>).</span>`}
+    ${dl.state === "error" ? html`<div class="mdl-warn">Download failed: ${dl.error}</div>` : null}
+    ${downloading ? html`<div class="bar" role="progressbar" aria-valuenow=${pct} aria-valuemin="0" aria-valuemax="100"
+        aria-label=${`Downloading ${dl.model}`}><span style=${`width:${pct}%`}></span></div>
+      <span class="mdl-dl__txt" role="status">Downloading ${dl.model}: ${fmt(dl.done / 1048576)} / ${fmt(dl.total / 1048576)} MB (${pct}%)</span>` : null}
+    ${(st.models || []).map((mo) => html`<div class="mdl-stt__row">
+      <span class="mdl-stt__name"><code>${mo.file}</code><span>${fmt(mo.size / 1073741824, 2)} GB${mo.name === st.model ? " · selected" : ""}</span></span>
+      ${mo.present ? html`<span class="pill pill--accent">Downloaded</span>`
+        : html`<button type="button" class="btn btn--secondary btn--sm" disabled=${downloading || !st.cli}
+            onClick=${() => downloadStt(mo.name)}><${Icon} name="download" sm/>Download</button>`}
+    </div>`)}
+  </section>`;
+}
+
 // ------------------------------------------------------------------ the page
 export function ModelsPage() {
-  useEffect(() => { loadModels(); resumeAdd(); resumeMtp(); resumeVision(); resumeDflash(); }, []);
+  useEffect(() => { loadModels(); resumeAdd(); resumeMtp(); resumeVision(); resumeDflash(); loadStt(); }, []);
   const phone = isPhone(), D = MS.data, r = MS.restart;
   return html`<main class="mon mdl">
     ${phone ? html`<header class="chat-head chat-head--float">
@@ -1502,6 +1558,7 @@ export function ModelsPage() {
             onClick=${addLocalModel}><${Icon} name="folder-plus" sm/>${MS.picking ? "Choosing…" : "Add Local Model"}</button></div>
       </div>
       <${AddLocal}/>
+      <${SttCard}/>
       ${r ? html`<div class="callout callout--info" role="status"><${Icon} name="info" sm/><span>
           <b>${r.why === "switch" ? `Switching to ${r.name}.` : r.why === "delete-last" ? `Deleting ${r.name} and stopping.`
             : `Restarting ${r.name} with the new engine settings.`}</b>

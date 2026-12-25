@@ -71,6 +71,7 @@ from serve.response_config import ENV_KEYS as RESPONSE_ENV_KEYS, limits_from_env
 from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import RESTART_EXIT, Updater  # noqa: E402
+from serve import stt as whisper_stt  # noqa: E402  (serve/stt.py: whisper.cpp CPU-only speech-to-text)
 import mntq_names  # noqa: E402  (tools/) the settings' names users see (MNTQ_*) and the older ones the code reads
 import mntq_quants  # noqa: E402  (tools/) the quants' names users see (the model first: "GLM-5.3 · Mantiq-S")
 from mantiq_core.connect import (CheckResult, SUPPORTED_HARNESSES, audit_config, config_path_for,  # noqa: E402
@@ -3390,6 +3391,7 @@ class Service:
         self.idle_unload_s = 0.0
         self.keep_alive_s = None                          # a request's keep_alive (None: idle_unload_s; -1: never)
         self.puller = None                               # serve/model_pull.py: the one model download (the Models page, /api/pull)
+        self.whisper_dl = None                           # serve/stt.py: the one STT model download (the Models page)
         self.adder = None                                # serve/model_add.py: the one model being added (the Models page, /api/models/add-local)
         self.mtp_job = None                              # an external MTP being built for a model (the Models page, /api/models/mtp)
         self._mtp_lock = threading.Lock()
@@ -4750,6 +4752,16 @@ class Service:
         cfg = models.read(Path(self.config_path)) if self.config_path else None
         return self.pull_slot().start(ident, cfg).snapshot()
 
+    def stt_slot(self):
+        """The speech-to-text model download slot (serve/stt.py)."""
+        if self.whisper_dl is None:
+            self.whisper_dl = whisper_stt.WhisperDownload()
+        return self.whisper_dl
+
+    def stt_info(self) -> dict:
+        """GET /api/stt/status (and /metrics' stt): the whisper binary, its models, any download running."""
+        return {**whisper_stt.status(), "download": self.stt_slot().snapshot()}
+
     def add_slot(self):
         """The model-add slot (serve/model_add.py); MNTQ_ADD_COMMAND (a JSON list with {path}) replaces the setup's
         command - a test hook."""
@@ -5096,7 +5108,8 @@ class Service:
                 tel["static"], "history": tel["history"], "time": now, "reload": reload, "load": self.load_info(),
                 "add": self.add_slot().snapshot(),        # (a model being added: the same bar, on every page)
                 "model_file": self.model_file(),
-                "savings": self.savings.summary() if self.savings is not None else None}
+                "savings": self.savings.summary() if self.savings is not None else None,
+                "stt": self.stt_info()}                   # (speech-to-text readiness: the mic button's hint)
 
     def _gpu_map(self, cards):
         """What fills each GPU (serve/gpu_map.py): the engine's VRAM lines and NVML's cards, with the engine's and the
@@ -7544,6 +7557,46 @@ def make_handler(svc: Service):
             self.end_headers()
             self.wfile.write(body)
 
+        def _audio_transcriptions(self):
+            """POST /v1/audio/transcriptions (OpenAI-compatible): multipart file -> whisper.cpp on the CPU
+            in a short-lived subprocess (serve/stt.py).  Runs on this handler's thread, so a transcription
+            never blocks the engine; response_format json (default) or text."""
+            body = self._body()
+            try:
+                fields, files = whisper_stt.parse_multipart(body, self.headers.get("Content-Type", ""))
+            except ValueError as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            up = files.get("file")
+            if not up:
+                self._json(400, {"error": {"type": "invalid_request_error",
+                                           "message": "missing form field 'file' (a WAV audio file)"}})
+                return
+            try:
+                out = whisper_stt.transcribe(up[1], fields.get("model"), fields.get("language"))
+            except FileNotFoundError as e:
+                self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                return
+            except TimeoutError as e:
+                self._json(504, {"error": {"type": "server_error", "message": str(e)}})
+                return
+            except ValueError as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            except RuntimeError as e:
+                self._json(500, {"error": {"type": "server_error", "message": str(e)}})
+                return
+            if (fields.get("response_format") or "") == "text":
+                raw = out["text"].encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self._json(200, {"text": out["text"], "language": out["language"],
+                             "duration": out["duration"], "model": out["model"]})
+
         def _llamacpp_model(self, op: str):
             """llama.cpp's /models/load and /models/unload: Open WebUI's Models page (load / switch)."""
             if not getattr(svc, "model_management", False):
@@ -8142,6 +8195,10 @@ def make_handler(svc: Service):
                 # the Models page: the configs the setup wrote, the running one, each one's engine settings
                 if self._authorized():
                     self._json(200, svc.models_info())
+            elif path == "/api/stt/status":
+                # the Models page's Speech card: whisper binary, its models, any download running
+                if self._authorized():
+                    self._json(200, svc.stt_info())
             elif path == "/api/models/add-local/status":
                 # the Models page's "Add Local Model": the add running now, or the last one
                 if self._authorized():
@@ -8334,6 +8391,18 @@ def make_handler(svc: Service):
                         return
                     self._json(200, svc.cancel_load())
                     return
+                if path == "/api/stt/download":
+                    body = self._body()
+                    if not self._own_page("a speech model can be downloaded"):
+                        return
+                    try:
+                        req = json.loads(body or b"{}")
+                        snap = svc.stt_slot().start(req.get("model") if isinstance(req, dict) else None)
+                    except ValueError as e:
+                        self._json(409, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                        return
+                    self._json(202, {"download": snap, "stt": svc.stt_info()})
+                    return
                 if path == "/api/models/mtp":
                     self._models_mtp()
                     return
@@ -8374,6 +8443,9 @@ def make_handler(svc: Service):
                         self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                         return
                     self._json(200, svc.savings.report())
+                    return
+                if path == "/v1/audio/transcriptions":
+                    self._audio_transcriptions()
                     return
                 req = json.loads(self._body() or b"{}")
                 if not isinstance(req, dict):

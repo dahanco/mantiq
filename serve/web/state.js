@@ -17,6 +17,7 @@ export const S = {
   reload: null,             // {to}: a context reload in progress (the composer waits)
   load: null,               // the model load in progress (the load bar's snapshot from /health, /metrics)
   add: null,                // a model being added (GET /metrics' add snapshot: the same bar as a load's)
+  stt: null,                // speech-to-text readiness (GET /metrics' stt: the mic button's state)
   shared: {on: false, now: null},   // GET /settings: these settings as every API client's defaults
 
   // the view

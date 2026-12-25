@@ -59,6 +59,7 @@ export async function poll() {
       S.metrics = await r.json();
       S.load = S.metrics.load || null;       // (the load bar's live snapshot; a failed fetch keeps the last)
       S.add = S.metrics.add || null;         // (a model being added: the same bar, on every page)
+      S.stt = S.metrics.stt || null;         // (speech-to-text readiness for the mic button)
       S.conn = "ok";
       fails = 0;
       const rl = S.metrics.reload;
