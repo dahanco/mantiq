@@ -9,6 +9,13 @@ export const whenHealth = (f) => { onHealth = f; };
 export async function loadHealth() {
   try {
     const h = await (await fetch("health")).json();
+    if (h.status === "loading") {            // (the server is up, the model still loading: the bar, then retry)
+      S.load = h.load || S.load;
+      emit();
+      setTimeout(loadHealth, 2000);
+      return;
+    }
+    S.load = h.load || null;                 // (running clears the bar; a failed load stays to be read)
     S.health = h;
     // the server's recommended settings for this model (its run config) replace the built-in defaults, and are what the
     // chat uses until its user picks settings of their own
@@ -49,6 +56,8 @@ export async function poll() {
       if (!keyWarned) { keyWarned = true; toast("warn", "API key needed", "This server needs a key: add it in Settings › Connect your tools.", 6000); }
     } else if (r.ok) {
       S.metrics = await r.json();
+      S.load = S.metrics.load || null;       // (the load bar's live snapshot; a failed fetch keeps the last)
+      S.add = S.metrics.add || null;         // (a model being added: the same bar, on every page)
       S.conn = "ok";
       fails = 0;
       const rl = S.metrics.reload;
@@ -64,6 +73,32 @@ export async function poll() {
   setTimeout(poll, document.hidden ? 5000 : 1000);               // a hidden tab looks five times less often
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) emit(); });
+
+// The load bar's text, from the server's load snapshot (GET /health, /metrics: the engine's own stages):
+// its label, then its counts where the engine reported them ("920 of 920 experts"), its detail, its percent
+// (the stage's share), and the seconds it has taken.  A snapshot without elapsed_s (a switch's fallback,
+// before the new server answers) counts from its start here, so the seconds tick between polls.
+export function loadText(l) {
+  if (!l) return "";
+  const parts = [l.label || "Loading the model…"];
+  if (l.done != null && l.total != null) parts.push(`${fmt(l.done)} of ${fmt(l.total)}${l.unit ? ` ${l.unit}` : ""}`);
+  else if (l.detail) parts.push(l.detail);
+  if (l.pct != null) parts.push(`${l.pct}%`);
+  const s = l.elapsed_s != null ? l.elapsed_s : (l.started ? Math.max(0, Date.now() / 1000 - l.started) : null);
+  if (s != null) parts.push(`${fmt(Math.round(s))} s`);
+  return parts.join(" · ");
+}
+
+// An add in progress (GET /metrics' add, serve/model_add.py's snapshot) as a load snapshot for the same bar:
+// its stage's label and counts (the MTP drafter's experts), while it runs - a finished or stopped add clears
+// the bar (the Models page's card and its toast say the outcome).  A model load's snapshot wins over it.
+export function activeAdd(a) {
+  if (!a || (a.state !== "starting" && a.state !== "working")) return null;
+  return {state: "loading", stage: a.stage || "add",
+          label: a.label ? `Adding ${a.file} · ${a.label}` : `Adding ${a.file}…`,
+          done: a.done || null, total: a.total || null, unit: a.unit || null, detail: null,
+          pct: a.pct != null ? a.pct : null, started: a.started, elapsed_s: a.elapsed_s};
+}
 
 // ------------------------------------------------------------------ Monitor figures that are computed (unit-tested)
 // The Speculation card: which drafters the engine runs with (the server's engine.speculation, empty: none) and how many of

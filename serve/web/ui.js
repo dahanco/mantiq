@@ -3,6 +3,7 @@
 import {html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
 import {SPRITE, ctxfmt, modelLogo} from "./lib.js";
 import {S, closeDialog, dismissToast} from "./state.js";
+import {loadText} from "./server.js";
 
 export const Icon = ({name, sm, lg, cls = ""}) => html`
   <svg class=${`st-icon${sm ? " st-icon--sm" : ""}${lg ? " st-icon--lg" : ""}${cls ? " " + cls : ""}`} aria-hidden="true">
@@ -28,6 +29,24 @@ export const Gauge = ({level, cls = ""}) => html`
     <path d="M12 14V8.5" transform=${`rotate(${NEEDLE[level] ?? 25} 12 14)`}/></svg>`;
 
 export const Kbd = ({k}) => html`<kbd class="kbd">${k}</kbd>`;
+
+// The model load's bar (app.css' .loadbar): while the engine loads, its stage and counts (from the server's
+// snapshot, server.js' loadText) over a determinate bar at the stage's share - indeterminate (sliding)
+// where no share is known yet, as in a switch's first seconds before the new server answers.
+export function LoadBar({l, cls = "", onCancel = null}) {
+  if (!l || l.state === "done") return null;
+  const failed = l.state === "failed", cancelled = l.state === "cancelled", pct = l.pct;
+  const stopped = failed || cancelled;
+  return html`<div class=${`loadbar${stopped ? " is-failed" : ""}${cls ? ` ${cls}` : ""}`} role=${failed ? "alert" : "status"}>
+    <div class="loadbar__row"><${Icon} name=${stopped ? "info" : "refresh"} sm cls=${stopped ? "" : "loadbar__spin"}/>
+      <span class="loadbar__txt" aria-live="polite">${loadText(l)}</span>
+      ${onCancel && !cancelled ? html`<button type="button" class="btn btn--ghost btn--sm loadbar__cancel"
+        onClick=${(e) => { e.stopPropagation(); onCancel(); }}>Cancel</button>` : null}</div>
+    <div class="bar loadbar__track" role="progressbar" aria-valuemin="0" aria-valuemax="100"
+      aria-label=${l.label || "Loading the model"} ${pct == null ? {} : {"aria-valuenow": pct}}>
+      <span class=${pct == null ? "is-indeterminate" : ""} style=${pct == null ? "" : `width:${pct}%`}></span></div>
+  </div>`;
+}
 
 // ------------------------------------------------------------------ closing a popup: a click outside it, or Escape
 export function useDismiss(open, close, ...refs) {

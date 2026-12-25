@@ -1269,7 +1269,84 @@ def deepseek_restore_points(ids, user_id, system_id=None, tail=512, least=RESTOR
     return out
 
 
-def narrate_start(log_path: str, offset: int, args: list, done: threading.Event, heartbeat=20.0) -> None:
+# The load's progress, for the dashboard's bar while a model (re)loads: narrate_start reads the engine's own
+# lines as it starts and keeps this {state, stage, label, done, total, unit, detail, started} on the engine
+# (engine.load_progress); Service.load_info adds the computed pct.  The stages follow the engine's own order
+# (the weights, the experts into RAM, filling the GPU's expert cache, almost ready).  done/total are set only
+# where the engine itself reports counts (the expert cache's slots, the profile's pre-fill) - where it does
+# not, the bar sits at the stage's base percent and the elapsed seconds carry the "still going" signal.
+LOAD_STAGE_PCT = {"starting": (2, 2), "weights": (8, 28), "experts": (30, 58), "cache": (62, 88),
+                  "up": (92, 98), "done": (100, 100), "reload": (10, 90), "switch": (2, 90)}
+
+
+def new_load_progress(label: str = "Starting the engine…") -> dict:
+    return {"state": "loading", "stage": "starting", "label": label, "done": None, "total": None,
+            "unit": None, "detail": None, "started": time.time()}
+
+
+def load_progress_apply(p: dict | None, line: str) -> None:
+    """One engine log line -> the load's progress (mutates p; a finished load is left alone)."""
+    if not p or p.get("state") != "loading":
+        return
+    m = re.search(r"pre-filled (\d+) of (\d+) slots", line)
+    if m:
+        p.update(stage="cache", done=int(m.group(1)), total=int(m.group(2)), unit="experts",
+                 label="Filling the GPU's expert cache"); return
+    m = re.search(r"expert cache (\d+) slots", line)
+    if m and "auto" not in line:
+        p.update(stage="cache", done=None, total=int(m.group(1)), unit="experts",
+                 label="Filling the GPU's expert cache"); return
+    if "PLE on" in line or "expert arena:" in line:
+        if p.get("stage") != "experts":
+            p.update(stage="experts", label="Loading the experts into RAM", done=None, total=None,
+                     unit=None, detail=None)
+        return
+    if " loaded " in line and "GiB at" in line:
+        p["detail"] = f"{line.split(' loaded ', 1)[1].split(' at ')[0].strip()} of experts loaded into RAM"; return
+    m = re.search(r"experts: (\d+) experts .*resident in RAM", line)
+    if m:
+        p["detail"] = f"{int(m.group(1)):,} experts resident in RAM"; return
+    if "session is up" in line:
+        p.update(stage="up", label="Almost ready", done=None, total=None, unit=None, detail=None); return
+    m = re.search(r"(\d+) MiB of weights loaded", line)
+    if m:
+        p["detail"] = f"{m.group(1)} MiB of weights read"; return
+    m = re.search(r"(\d+) native projection matrices", line)
+    if m:
+        p["detail"] = f"{m.group(1)} native projection matrices read"; return
+    if p.get("stage") == "starting" and ("weights" in line or "native pack" in line
+                                         or "loading" in line.lower()):
+        p.update(stage="weights", label="Reading the model's weights")
+
+
+def load_snapshot(p: dict | None, now: float | None = None) -> dict | None:
+    """p as the dashboard reads it: a copy with its computed pct (the stage's share, interpolated by
+    done/total where the engine gave both) and the seconds the load has taken so far."""
+    if not p:
+        return None
+    out = dict(p)
+    lo, hi = LOAD_STAGE_PCT.get(out.get("stage") or "starting", (2, 90))
+    done, total = out.get("done"), out.get("total")
+    out["pct"] = round(lo + (hi - lo) * done / total) if done is not None and total else lo
+    end = out.get("ended") or (time.time() if now is None else now)   # (a finished load's seconds stay frozen)
+    out["elapsed_s"] = round(max(0.0, end - out["started"]), 1) if out.get("started") else None
+    return out
+
+
+def _placeholder_engine(cls):
+    """An engine object before its __init__ runs (main's early dashboard: serve() answers health and the load
+    bar while the real __init__ - minutes of loading - runs on this same object, as restart() already does).
+    alive() reads False (ended, no process yet); the caller holds Service._engine_start across the __init__,
+    so no request starts the engine twice."""
+    e = object.__new__(cls)
+    e.max_context, e.info, e.vram, e.last = 0, {}, [], {}
+    e.load_s, e.load_progress, e.progress, e.prefill_tok_s_mean = 0.0, new_load_progress(), None, None
+    e.ended, e.proc = True, None
+    return e
+
+
+def narrate_start(log_path: str, offset: int, args: list, done: threading.Event, heartbeat=20.0,
+                  progress: dict | None = None) -> None:
     """While the engine starts, say in the server window what it is doing, from its log: the start reads tens of GB
     into RAM and locks part of it for the GPU, and on many PCs everything is slow or frozen for a minute or more -
     people closed the window thinking it had hung.  The warning comes at that step, not after it."""
@@ -1303,7 +1380,10 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
             cut = chunk.rfind(b"\n") + 1
             pos += cut
             for line in chunk[:cut].decode("utf-8", "replace").splitlines():
+                load_progress_apply(progress, line)
                 if "PLE on" in line or "expert arena:" in line:
+                    if progress and progress.get("state") == "loading":
+                        progress["label"] = f"Loading the experts into RAM ({size}) and locking part of them for the GPU"
                     say("arena", f"[mntq] loading the experts into RAM ({size}) and locking part of them for the GPU.\n"
                                  "         YOUR PC CAN BE SLOW OR STOP RESPONDING FOR 1-3 MINUTES NOW - this is normal.\n"
                                  "         Please wait and don't close this window; the browser opens when it is ready.")
@@ -1342,11 +1422,12 @@ class StrataEngine:
         self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
         self.log_path = log
         self.log = SharedLogSink(log) if log else subprocess.DEVNULL
+        self.load_progress = new_load_progress()        # (the dashboard's load bar: the narrator keeps it)
         loading = threading.Event()                     # set once READY: the narrator below stops
         log_start = os.path.getsize(log) if log else 0
         if log:
             threading.Thread(target=narrate_start, args=(log, log_start, args, loading),
-                             daemon=True).start()
+                             kwargs={"progress": self.load_progress}, daemon=True).start()
         self.proc = subprocess.Popen([exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE if log else subprocess.DEVNULL,
                                      text=True, encoding="utf-8", bufsize=1, env=env,
@@ -1394,6 +1475,10 @@ class StrataEngine:
                 self.multi = next((int(x[6:]) for x in f[2:] if x.startswith("multi=") and x[6:].isdigit()), 0)
                 break
         loading.set()
+        if self.max_context > 0:
+            self.load_progress.update(state="done", stage="done", label="Ready", ended=time.time())
+        else:
+            self.load_progress.update(state="failed", label="The engine did not start", ended=time.time())
         if self.max_context <= 0:
             msg = "the engine exited before it was ready" + (f" (see {log})" if log else "")
             if required:
@@ -2705,12 +2790,17 @@ class LlamaServerEngine:
         self.vram = []
         self.last = {}
         self.load_s = 0.0
+        self.load_progress = new_load_progress("Starting llama-server…")   # (the dashboard's load bar)
         self.progress = None
         self.prefill_tok_s_mean = None
         self._port = 0
         self._lock = threading.Lock()
         self.model_path = (models.flag(self.spawn[1], "-m") or models.flag(self.spawn[1], "--model") or "")
-        self._start()
+        try:
+            self._start()
+        except Exception:
+            self.load_progress.update(state="failed", label="llama-server did not start", ended=time.time())
+            raise
 
     @property
     def base(self) -> str:
@@ -2739,6 +2829,7 @@ class LlamaServerEngine:
             return json.loads(r.read())
 
     def _start(self):
+        self.load_progress.update(stage="weights", label="Loading the model")
         exe, args, cwd, log, env = self.spawn
         self._port = self._free_port()
         cmd = [exe, *self._private_args(args), "--host", "127.0.0.1", "--port", str(self._port),
@@ -2767,6 +2858,7 @@ class LlamaServerEngine:
         self.info = {"engine": str(props.get("build_info") or "llama-server"), "context": self.max_context,
                      "logit_bias": 1}
         self.load_s = round(time.time() - t0, 1)
+        self.load_progress.update(state="done", stage="done", label="Ready", ended=time.time())
         if not self.model_path:
             self.model_path = str(props.get("model_path") or "")
 
@@ -3084,6 +3176,8 @@ class Service:
         self.dspark = None                               # DeepSeek's: drafts with its DSpark blocks (its engine's INFO
         #                                                  does not say: the config's --dspark and the pack's drafter)
         self.reload = None                               # a context change: {state, from, to, started, error}
+        self._load_cancelled = False                     # (the load bar's Cancel stopped this load: its failed
+                                                         #  snapshot leaves no bar - simply unloaded)
         # "idle_unload_s" / --idle-unload (as Strata's): after this long without a request the engine ends, giving back
         # its GPU memory and its pinned RAM tier, and the next request starts it again (0: never).  With
         # STRATA_GLM_SLOT_KEEP=1 the conversation in the model is kept on disk across it.
@@ -3255,6 +3349,8 @@ class Service:
         """Before the server ends for an update: the engine, the pictures encoder and the MCP servers stop first."""
         for part in (self.response_jobs, self.engine, self.vision, self.mcp):
             try:
+                if part is self.engine and hasattr(part, "alive") and not part.alive():
+                    continue          # (already unloaded: nothing to quit, and its close would wait out the quit timeout)
                 if part is not None and hasattr(part, "close"):
                     part.close()
             except Exception as e:  # noqa: BLE001 - ending anyway
@@ -3391,6 +3487,10 @@ class Service:
         with self._engine_start:
             if self.engine.alive():                      # (another request started it meanwhile)
                 return
+            if getattr(self, "_load_cancelled", False):
+                # (its load was cancelled from the dashboard: stay unloaded until an explicit Load -
+                # a queued or retrying request must not restart it behind the user's back)
+                raise RuntimeError("the model is unloaded (its load was cancelled): press Load to start it again")
             if self.unloaded:
                 print("[mntq] loading the model again after an idle unload (a minute or so) ...", flush=True)
             else:
@@ -3398,6 +3498,7 @@ class Service:
                 print(f"[mntq] the engine had stopped (exit code {code}); starting it again "
                       "(a minute or two) ...", flush=True)
             self._vision_sync_before_restart()
+            self._load_cancelled = False
             self.engine.restart()
             self.unloaded = False
             self._vision_sync_after_restart()
@@ -3470,6 +3571,31 @@ class Service:
         with self.status_lock:
             return bool(self.reload) and self.reload.get("state") in ("waiting", "running")
 
+    def load_info(self) -> dict | None:
+        """The load in progress, for the dashboard's bar (GET /health, /metrics, /api/models, /api/context):
+        the engine's own tracked load (its narrator's stages), else a context reload, else the switch this
+        server is about to restart into.  None when the model is simply running (or unloaded)."""
+        snap = load_snapshot(getattr(self.engine, "load_progress", None))
+        if snap and snap["state"] in ("loading", "failed"):
+            if snap["state"] == "failed" and getattr(self, "_load_cancelled", False):
+                pass        # (a cancelled load: no bar at all - the model is simply unloaded, like any other)
+            else:
+                return snap
+        with self.status_lock:
+            reload = dict(self.reload) if self.reload else None
+        if reload and reload.get("state") in ("waiting", "running"):
+            return load_snapshot({"state": "loading", "stage": "reload",
+                                  "label": f"Reloading with a {reload.get('to')}-token context"
+                                           if reload.get("to") else "Reloading the model",
+                                  "done": None, "total": None, "unit": None, "detail": None,
+                                  "started": reload.get("started")})
+        restart = getattr(self, "model_restart", None)
+        if restart:
+            return load_snapshot({"state": "loading", "stage": "switch", "label": "Switching model…",
+                                  "done": None, "total": None, "unit": None, "detail": None,
+                                  "started": restart.get("started")})
+        return None
+
     def context_limits(self) -> dict:
         """The dashboard's Context size: the range it offers and the engine's measured cost of the current one."""
         info = dict(getattr(self.engine, "info", {}) or {})
@@ -3492,7 +3618,8 @@ class Service:
                 "kv_resident": info.get("kv_resident") or 0,
                 "kv_ram_gb": round(kv_ram / 2**30, 3) if kv_ram else None, **ram,
                 "vram_gb": info.get("vram_gb"), "vram_slots": info.get("vram_slots"), "reload": reload,
-                "load_s": getattr(self.engine, "load_s", None)}   # (the engine's last load: what a reload takes here)
+                "load_s": getattr(self.engine, "load_s", None),   # (the engine's last load: what a reload takes here)
+                "load": self.load_info()}                # (the load in progress: the dashboard's bar)
 
     def set_context(self, n: int) -> dict:
         """Reload the engine with an n-token context (the dashboard's Context size), on a thread: after the request in
@@ -3679,6 +3806,7 @@ class Service:
                    restarting=getattr(self, "model_restart", None),
                    deleted=getattr(self, "deleted", None),          # (the model running before, deleted at this start)
                    loaded=not hasattr(self.engine, "alive") or bool(self.engine.alive()),
+                   load=self.load_info(),                # (the load in progress: the dashboard's bar)
                    can_unload=all(hasattr(self.engine, x) for x in ("close", "restart", "alive")),
                    pull=self.pull_slot().snapshot(),                # (the download running now, or the last one)
                    mtp_job=self.mtp_snapshot(),                    # (the external MTP being built now, or the last one)
@@ -4243,8 +4371,10 @@ class Service:
         picks it), and when mntq.py started this server it ends with RESTART_EXIT after the request in flight, leaving
         mntq.py a note (models.SWITCH_FILE) to start that config, on this port."""
         p = self._model_path(name)
-        if self._is_running(p):
+        if self._is_running(p) and hasattr(self.engine, "alive") and self.engine.alive():
             raise ValueError(f"{p.name} is the model running now")
+        # (the running config with its engine unloaded: starting again with it loads it - the Models
+        # page's card shows it as a normal model then, with Switch to this instead of an Unloaded pill)
         cfg = models.read(p)
         why = models.missing(cfg)                        # (mntq.py would stop at it: no model would run)
         if why:
@@ -4314,14 +4444,19 @@ class Service:
         """The only model is being deleted: the note mntq.py reads - it stops, takes it off the list (with its files
         when asked), and starts again with nothing set up."""
         _, port = getattr(self, "listen", None) or ("127.0.0.1", None)
-        note = {"config": str(p.resolve()), "files": bool(files), "port": port, "why": "delete-last", "time": time.time()}
+        note = {"config": str(p.resolve()), "files": bool(files), "port": port, "why": "delete-last", "time": time.time(),
+                "from": str(Path(self.config_path).resolve()) if self.config_path else "-"}
         (self.models_root() / models.SWITCH_FILE).write_text(json.dumps(note), encoding="utf-8")
         self.model_restart = {"to": None, "why": "delete-last", "started": time.time()}
-        threading.Thread(target=self._restart_for_last, daemon=True).start()
+        ev = self._new_restart_event()
+        threading.Thread(target=self._restart_for_last, args=(ev,), daemon=True).start()
 
-    def _restart_for_last(self):
+    def _restart_for_last(self, ev=None):
         time.sleep(0.5)                                  # (the answer to the page goes out first)
         with self.fifo:                                  # the request in flight finishes first
+            if self._restart_aborted(ev):
+                print("[mntq] the stop to delete the last model was cancelled from the dashboard", flush=True)
+                return
             print("[mntq] stopping to delete the last model ...", flush=True)
             self.close_for_restart()
             os._exit(RESTART_EXIT)
@@ -4408,18 +4543,110 @@ class Service:
 
     def _restart_into(self, p: Path, why: str):
         _, port = getattr(self, "listen", None) or ("127.0.0.1", None)
-        note = {"config": str(p.resolve()), "port": port, "why": why, "time": time.time()}
+        # "from" (the config running now): a switch cancelled while the next engine loads sends mntq.py back
+        # to it (cancel_restart, phase "loading") - the note is how the two servers tell the wrapper.
+        note = {"config": str(p.resolve()), "port": port, "why": why, "time": time.time(),
+                "from": str(Path(self.config_path).resolve()) if self.config_path else "-"}
         (self.models_root() / models.SWITCH_FILE).write_text(json.dumps(note), encoding="utf-8")
         self.model_restart = {"to": p.name, "why": why, "started": time.time()}
-        threading.Thread(target=self._restart_for_models, args=(p.name, why), daemon=True).start()
+        ev = self._new_restart_event()
+        threading.Thread(target=self._restart_for_models, args=(p.name, why, ev), daemon=True).start()
 
-    def _restart_for_models(self, name: str, why: str):
+    def _restart_for_models(self, name: str, why: str, ev=None):
         time.sleep(0.5)                                  # (the answer to the page goes out first)
         with self.fifo:                                  # the request in flight finishes first
+            if self._restart_aborted(ev):
+                print(f"[mntq] starting again with {name} was cancelled from the dashboard", flush=True)
+                return
             print(f"[mntq] starting again with {name} ..." if why == "switch" else
                   f"[mntq] starting again with {name}'s new engine settings ...", flush=True)
             self.close_for_restart()
             os._exit(RESTART_EXIT)
+
+    def _new_restart_event(self) -> threading.Event:
+        """A fresh restart's own cancel event (cancel_restart sets the current one): a cancelled restart
+        standing down late cannot abort the next restart started in its place."""
+        ev = threading.Event()
+        with self.status_lock:
+            self._restart_event, self._restart_exiting = ev, False
+        return ev
+
+    def _restart_aborted(self, ev=None) -> bool:
+        """Whether this restart was cancelled (cancel_restart), claimed under the lock so a cancel arriving
+        as the exit begins still counts as too late, not as cancelled."""
+        with self.status_lock:
+            if ev is not None and ev.is_set():
+                return True
+            self._restart_exiting = True
+            return False
+
+    def cancel_restart(self) -> dict:
+        """The load bar's Cancel, for a switch (or a settings/delete restart): abandon it and keep this model.
+
+        Pending here (this server has not exited yet): flag the restart thread, clear the pending restart and
+        its note - once the answer in flight finishes, the thread stands down and the model keeps running.
+        Loading in the next server (this start was the switch's target: main set switch_from from mntq.py's
+        note): leave a note naming no config, stop the loading engine, and end with RESTART_EXIT so mntq.py
+        starts again with no model (the previous one already unloaded for the switch; loading it again is
+        minutes nobody asked for).  Too late (already exiting, or simply running): say so."""
+        with self.status_lock:
+            if getattr(self, "_restart_exiting", False):
+                return {"cancelled": False, "phase": "exiting"}
+            pending = getattr(self, "model_restart", None)
+            if pending:
+                ev = getattr(self, "_restart_event", None)
+                if ev is not None:
+                    ev.set()
+                self.model_restart = None
+        if pending:
+            try:
+                (self.models_root() / models.SWITCH_FILE).unlink(missing_ok=True)
+            except OSError:
+                pass
+            print("[mntq] the restart was cancelled from the dashboard; the model keeps running")
+            return {"cancelled": True, "phase": "pending", "why": pending.get("why")}
+        frm = getattr(self, "switch_from", None)       # (a config path, or "-" for a dashboard-only start)
+        snap = load_snapshot(getattr(self.engine, "load_progress", None))
+        if frm is not None and snap and snap["state"] in ("loading", "failed"):
+            _, port = getattr(self, "listen", None) or ("127.0.0.1", None)
+            own = str(Path(self.config_path).resolve()) if self.config_path else None
+            # (no reload of the previous model: it already unloaded for the switch, and loading it again
+            # takes minutes - cancelling settles on the dashboard with no model, started from Models)
+            note = {"config": None, "from": own, "port": port, "why": "switch",
+                    "time": time.time(), "cancelled": True}
+            (self.models_root() / models.SWITCH_FILE).write_text(json.dumps(note), encoding="utf-8")
+            proc = getattr(self.engine, "proc", None)
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001 - already gone: the exit below is what matters
+                    pass
+            # (the exit is armed before anything else here: a print that blocks - stdout a full pipe, say -
+            # must not be able to hold the response, or the exit, up with it)
+            threading.Timer(0.6, lambda: os._exit(RESTART_EXIT)).start()   # (the answer to the page goes first)
+            print("[mntq] the switch was cancelled from the dashboard while loading; "
+                  "stopping with no model loaded ...")
+            return {"cancelled": True, "phase": "loading"}
+        phase = "loaded" if frm is not None and snap and snap["state"] == "done" else "running"
+        print(f"[mntq] switch cancel refused (phase={phase}: switch_from={'yes' if frm is not None else 'no'}, "
+              f"load={snap['state'] if snap else 'none'})", flush=True)
+        return {"cancelled": False, "phase": phase}
+
+    def cancel_load(self) -> dict:
+        """The load bar's Cancel for an in-process Load (POST /models/load): stop the engine being started, so
+        its start ends with no model loaded (the dashboard stays up; Load starts it again).  _load_cancelled
+        keeps that ending from showing as a failed load's bar."""
+        snap = load_snapshot(getattr(self.engine, "load_progress", None))
+        proc = getattr(self.engine, "proc", None)
+        if snap and snap["state"] == "loading" and proc is not None:
+            self._load_cancelled = True
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001 - already gone: its start ends either way
+                pass
+            print("[mntq] loading the model was cancelled from the dashboard", flush=True)
+            return {"cancelled": True, "phase": "loading"}
+        return {"cancelled": False, "phase": (snap or {}).get("state") or "running"}
 
     def model_file(self) -> str | None:
         """The model the engine loads (About): the GGUF of a pack run, its folder otherwise. The path only - the
@@ -4620,7 +4847,9 @@ class Service:
                 "requests_kept": len(hist), "totals": totals, "loop_guard": guard, "hardware": hw,
                 "sessions": self.sessions.stats() if getattr(self, "sessions", None) is not None else None,
                 "hardware_static":
-                tel["static"], "history": tel["history"], "time": now, "reload": reload, "model_file": self.model_file(),
+                tel["static"], "history": tel["history"], "time": now, "reload": reload, "load": self.load_info(),
+                "add": self.add_slot().snapshot(),        # (a model being added: the same bar, on every page)
+                "model_file": self.model_file(),
                 "savings": self.savings.summary() if self.savings is not None else None}
 
     def _gpu_map(self, cards):
@@ -7103,6 +7332,7 @@ def make_handler(svc: Service):
                 self._json(503, {"error": {"message": "the engine has no free place to start"}})
                 return
             try:
+                svc._load_cancelled = False              # (an explicit Load: the cancel's hold is released)
                 svc.ensure_engine()
             except Exception as e:  # noqa: BLE001 - the reason goes back to the caller
                 self._json(503, {"error": {"message": f"the engine did not start: {e}"}})
@@ -7637,8 +7867,11 @@ def make_handler(svc: Service):
                         svc.default_effort) or svc.default_effort
                     if getattr(svc.template, "forced_thinking", False):
                         rec["reasoning_effort"] = QWEN_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
+                load = svc.load_info()
                 self._json(200, {"status": "updating" if svc.updater.busy() else
-                                           "reloading" if svc.reloading() else "ok",
+                                           "reloading" if svc.reloading() else
+                                           "loading" if load and load["state"] == "loading" else "ok",
+                                 "load": load,     # (the load bar's snapshot, while the model (re)loads)
                                  "max_context": svc.engine.max_context, "model": svc.model,
                                  "max_text_file": text_file_limit(svc.engine.max_context),
                                  "model_label": svc.model_label,   # (the model first: "GLM-5.3 · Mantiq-S24")
@@ -7835,6 +8068,25 @@ def make_handler(svc: Service):
                     return
                 if path == "/api/models/add-local":
                     self._models_add()
+                    return
+                if path == "/api/models/add-local/cancel":
+                    self._body()
+                    if not self._own_page("an add can be cancelled"):
+                        return
+                    slot = svc.add_slot()
+                    self._json(200, {"cancelled": slot.cancel(), "add": slot.snapshot()})
+                    return
+                if path == "/api/models/switch/cancel":
+                    self._body()
+                    if not self._own_page("a switch can be cancelled"):
+                        return
+                    self._json(200, svc.cancel_restart())
+                    return
+                if path == "/api/models/load/cancel":
+                    self._body()
+                    if not self._own_page("a load can be cancelled"):
+                        return
+                    self._json(200, svc.cancel_load())
                     return
                 if path == "/api/models/mtp":
                     self._models_mtp()
@@ -9328,6 +9580,24 @@ def main() -> int:
         import strata_tokenizer as ST
         tok = ST.Tokenizer.from_dir(tpath)              # with the pack's own pre-tokenizer (GLM: glm4, #27)
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
+    svc = httpd = engine = vision = None
+    if cfg and a.engine in ("mntq", "llama"):
+        # The dashboard is up before the minutes of loading (a switch's load included): its bar follows the
+        # engine's own stages from /health as they happen, instead of the page sitting dead until the model
+        # is ready.  The engine object is a placeholder the real __init__ then fills (restart() does the
+        # same); _engine_start is held across it, so a request meanwhile waits for this one start.
+        engine = _placeholder_engine(StrataEngine if a.engine == "mntq" else LlamaServerEngine)
+        svc = Service(engine, tok, ChatTemplate(chat_template_path(tpath)),
+                      model_name=cfg.get("model_name", "qwen3.8-flash-next") if a.config else "", vision=None,
+                      sampling_defaults={},
+                      fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)
+        svc._engine_start.acquire()
+        httpd = serve(svc, host=a.host, port=a.port)
+        frm = os.environ.pop("MNTQ_SWITCH_FROM", None)   # (mntq.py: this start is a switch from that config -
+        if frm:                                          #  a Cancel while loading goes back to it)
+            svc.switch_from = frm
+        if a.config:
+            svc.config_path = str(Path(a.config).resolve())
     # no run config: no model is set up yet - the dashboard still runs (its Models page adds one, Add Local Model); the
     # engine is the mock one, as for --engine mock
     if a.engine == "mntq" and cfg:
@@ -9364,13 +9634,22 @@ def main() -> int:
                       "image tokens", flush=True)
         if vcfg and not on_demand:
             print("loading the vision encoder ...", flush=True)
+            if svc is not None:
+                engine.load_progress.update(label="Loading the vision encoder…")
             vision = Vision(vcfg, log=vlog, env=venv)
         print("loading the model (the first start takes a minute or two) ...", flush=True)
         if len(gpu_list(cfg)) > 1:
             print(f"[mntq] layer split across GPUs {gpu_list(cfg)} ({cfg.get('layer_split') or 'auto'})", flush=True)
         t0 = time.time()
-        engine = StrataEngine(cfg["exe"], engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env,
-                              required=False)
+        if svc is None:
+            engine = StrataEngine(cfg["exe"], engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env,
+                                  required=False)
+        else:   # (the early dashboard's placeholder: filled in place, the held _engine_start released after)
+            try:
+                engine.__init__(cfg["exe"], engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env,
+                                required=False)
+            finally:
+                svc._engine_start.release()
         engine.load_s = round(time.time() - t0, 1)      # (the dashboard's estimate of a reload: this start's time)
         if getattr(engine, "start_error", None):
             print(f"[mntq] ERROR: {engine.start_error}. The dashboard stays up - fix the settings (for a long "
@@ -9417,8 +9696,15 @@ def main() -> int:
         if "sampling" not in cfg:
             sampling_defaults = mntq_quants.model_defaults(cfg)[0]
         vision = None
-        engine = LlamaServerEngine(cfg["exe"], clamp_engine_threads(cfg.get("args") or []), cwd=cfg.get("cwd"),
-                                   log=cfg.get("log"), env=env)
+        if svc is None:
+            engine = LlamaServerEngine(cfg["exe"], clamp_engine_threads(cfg.get("args") or []), cwd=cfg.get("cwd"),
+                                       log=cfg.get("log"), env=env)
+        else:   # (the early dashboard's placeholder, as in the mntq lane above)
+            try:
+                engine.__init__(cfg["exe"], clamp_engine_threads(cfg.get("args") or []), cwd=cfg.get("cwd"),
+                                log=cfg.get("log"), env=env)
+            finally:
+                svc._engine_start.release()
     else:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mntq engine."],
@@ -9429,10 +9715,14 @@ def main() -> int:
     # 137 -> 6 ms a render), so the server uses the copy shipped here (serve/glm5_chat_template.jinja) for a GLM-5
     # pack.  MNTQ_PACK_TEMPLATE=1 keeps the pack's own.
     tpl = chat_template_path(tpath)
-    svc = Service(engine, tok, ChatTemplate(tpl),
-                  model_name=cfg.get("model_name", "qwen3.8-flash-next") if a.config else "", vision=vision,
-                  sampling_defaults=sampling_defaults,
-                  fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)
+    if svc is None:
+        svc = Service(engine, tok, ChatTemplate(tpl),
+                      model_name=cfg.get("model_name", "qwen3.8-flash-next") if a.config else "", vision=vision,
+                      sampling_defaults=sampling_defaults,
+                      fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)
+    else:   # (the dashboard started before the load: engine, defaults and vision join it now)
+        svc.sampling_defaults = dict(sampling_defaults or {})
+        svc.vision = vision
     if getattr(engine, "multi", 0) > 1:                 # n conversations at once: n places in the FIFO
         svc.fifo.set_capacity(engine.multi)
         print(f"[mntq] {engine.multi} conversations at once (--parallel)", flush=True)
@@ -9551,7 +9841,7 @@ def main() -> int:
               f"chat: {', '.join(hub.servers)}", flush=True)
         hub.start()
         atexit.register(hub.close)                      # the servers Strata started end with it
-    httpd = serve(svc, host=a.host, port=a.port)
+    httpd = httpd or serve(svc, host=a.host, port=a.port)   # (already serving, when the load started early)
     svc.start_idle_unload()
     here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else a.host
     print(f"ready: http://{here}:{a.port}/v1  (OpenAI: /v1/chat/completions, /v1/responses, Anthropic: /v1/messages, "

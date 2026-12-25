@@ -1553,6 +1553,10 @@ def after_server(rc: int, a) -> int:
         #  and Mantiq starts again with nothing set up - the dashboard opens on the Models page)
         delete_model_now(Path(str(note.get("config") or "")), bool(note.get("files")))
         config, why, port = None, "delete-last", note.get("port") or port
+    elif note_path and note.get("why") == "switch" and "config" in note and not note.get("config"):
+        # (a switch cancelled back to a dashboard-only start: its note names no config - this start's own
+        # --config (the target it just left) must not reload it)
+        config, why, port = None, "switch", note.get("port") or port
     elif note.get("config") and Path(note["config"]).is_file() and time.time() - float(note.get("time") or 0) < 600:
         config, why = Path(note["config"]), note.get("why")
         backend = read_json(config).get("backend", "cuda")
@@ -1564,6 +1568,7 @@ def after_server(rc: int, a) -> int:
     say()
     say("  Updated from the dashboard: starting the new version ..." if rc != RESTART_EXIT else
         "  Deleting the last model and starting again with none ..." if why == "delete-last" else
+        "  Back to the dashboard with no model (the switch was cancelled) ..." if why == "switch" and not config else
         f"  Switching to {config.name} from the dashboard ..." if why == "switch" else
         f"  {config.name}'s engine settings changed from the dashboard: starting Mantiq again with them ..."
         if why == "settings" else "  The port changed from the dashboard: starting Mantiq again on it ...")
@@ -1573,6 +1578,11 @@ def after_server(rc: int, a) -> int:
     # browser window beside it (MNTQ_NO_BROWSER, opens_browser).  A start again on ANOTHER port is the exception: the
     # Port setting saved one and the page still on the old one cannot follow it, so that start opens the browser.
     env = dict(os.environ)
+    env.pop("MNTQ_SWITCH_FROM", None)                # (this start's own switch-from, from its note only:
+    if note.get("cancelled"):                        #  a start a cancel sent back: cancelling its load settles
+        env["MNTQ_SWITCH_FROM"] = "-"                #  on no model, not bouncing forward to the target again)
+    elif note.get("from"):                           #  a Cancel while it loads goes back to that config)
+        env["MNTQ_SWITCH_FROM"] = str(note["from"])
     if rc == UPDATE_EXIT or note_path is not None:
         env["MNTQ_NO_BROWSER"] = "1"
     else:

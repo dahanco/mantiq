@@ -15,6 +15,8 @@ export const S = {
   update: null,             // GET /api/update
   updateWatch: null,        // {to, down}: an update in progress
   reload: null,             // {to}: a context reload in progress (the composer waits)
+  load: null,               // the model load in progress (the load bar's snapshot from /health, /metrics)
+  add: null,                // a model being added (GET /metrics' add snapshot: the same bar as a load's)
   shared: {on: false, now: null},   // GET /settings: these settings as every API client's defaults
 
   // the view

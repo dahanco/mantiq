@@ -4,6 +4,27 @@
 
 #app { height: 100%; }
 .shell { display: flex; height: 100%; min-height: 0; }
+.shell--loading { padding-top: 50px; }   /* (the load bar's height: the page gives it room, nothing jumps) */
+
+/* the model load's bar: fixed at the top on every page while the engine (re)loads (ui.js' LoadBar, the
+   server's stage snapshot), its text ("Filling the GPU's expert cache · 920 of 920 experts · 88% · 42 s")
+   over the shared .bar track; indeterminate (sliding) until the engine reports a share */
+.loadbar { position: fixed; top: 0; left: 0; right: 0; z-index: 40; height: 50px; padding: 7px 16px 9px;
+           display: flex; flex-direction: column; justify-content: center; gap: 6px;
+           background: var(--st-glass-bar); border-bottom: 1px solid var(--st-line); box-shadow: var(--st-bar-shadow); }
+.loadbar__row { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: var(--st-fs-sm); color: var(--st-ink-soft); }
+.loadbar__row .st-icon { flex: none; color: var(--st-accent); }
+.loadbar__spin { animation: mdlspin 1s linear infinite; }
+.loadbar__txt { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.loadbar__cancel { flex: none; height: 26px; padding: 0 10px; font-size: var(--st-fs-xs); }
+.loadbar__track { height: 6px; flex: none; }
+.loadbar__track > span.is-indeterminate { width: 30%; animation: loadslide 1.4s ease-in-out infinite; }
+.loadbar.is-failed .loadbar__row .st-icon { color: var(--st-warn); }
+.loadbar.is-failed .loadbar__track > span { background: var(--st-warn); }
+.loadbar.is-failed .loadbar__txt { color: var(--st-warn-text); }
+.loadbar--inline { position: static; height: auto; padding: 0; background: none; border-bottom: 0; box-shadow: none; z-index: auto; }
+@keyframes loadslide { from { transform: translateX(-110%); } to { transform: translateX(340%); } }
+@media (prefers-reduced-motion: reduce) { .loadbar__spin, .loadbar__track > span.is-indeterminate { animation: none; } }
 
 /* ---------------------------------------------------------------- the sidebar */
 /* flat and opaque: the minimal look keeps the sidebar on its own colour rather than glass, so the page never shows through

@@ -8,12 +8,13 @@ import {api, ctxfmt, esc, fmt, isPhone, modelName, modelShort, relTime} from "./
 import {S, confirmDialog, emit, toast} from "./state.js";
 import {newChat} from "./chats.js";
 import {setSide, showView} from "./sidebar.js";
-import {GLM_KV_BYTES, ctxHint, ctxStopsIn, loadCtxInfo} from "./server.js";
-import {CtxSlider, Icon, Menu, MenuItem, MenuLabel, MenuSep, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
+import {GLM_KV_BYTES, activeAdd, ctxHint, ctxStopsIn, loadCtxInfo} from "./server.js";
+import {CtxSlider, Icon, LoadBar, Menu, MenuItem, MenuLabel, MenuSep, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 
 // the page's own state (beside S: nothing else reads it but the model menu's count)
 export const MS = {data: null, err: null, details: {}, edit: null, draft: null, tab: 0, preview: null,
                    check: "", saving: false, restart: null, del: null, gone: null, loadBusy: null,
+                   loadHere: false, loadCancelled: false,   // (this tab started a Load; its Cancel stopped it)
                    addLocal: null, picking: false, addHidden: false,
                    mtpFor: null, mtpJob: null, mtpPicking: false, mtpPath: null, mtpErr: null, mtpApplying: false,
                    visionFor: null, visionJob: null, visionPicking: false, visionPath: null, visionErr: null,
@@ -22,12 +23,19 @@ export const MS = {data: null, err: null, details: {}, edit: null, draft: null, 
                    draftMenu: null, draftKindStep: false};
 
 export async function loadModels() {
+  if (!MS.data) {                          // (last time's list at once, refreshed below: the page never waits
+    try {                                  // on another full read of every model's files)
+      const cached = JSON.parse(localStorage.getItem("mntq.models-cache") || "null");
+      if (cached && Array.isArray(cached.models)) { MS.data = cached; emit(); }
+    } catch (e) { /* (no storage, or a stale shape: the fetch below fills it) */ }
+  }
   try {
     MS.data = await api("api/models");
     MS.err = null;
+    try { localStorage.setItem("mntq.models-cache", JSON.stringify(MS.data)); } catch (e) { /* private mode */ }
     saidDeleted(MS.data.deleted);
   } catch (e) {
-    MS.err = e.message;
+    if (!MS.data) MS.err = e.message;      // (a cached list stays shown when the refresh cannot be reached)
   }
   emit();
   return MS.data;
@@ -65,8 +73,17 @@ const tpChoices = (n, ...own) => [...new Set([1, 2, ...[4, 8, 16].filter((t) => 
 // ------------------------------------------------------------------ Mantiq starting again (a switch, or new settings)
 async function watchRestart(r) {
   MS.restart = r;
+  // the bar's fallback until the new server answers with its own load stages (its health says "loading"
+  // through the load now, so the switch shows the engine's stages, not just seconds)
+  const started = Date.now() / 1000;
+  const fallback = () => ({state: "loading", stage: "switch",
+    label: r.cancelled ? "Switch cancelled — stopping the load…"
+      : r.why === "switch" ? `Switching to ${r.name}…` : r.why === "delete-last" ? `Deleting ${r.name} and stopping…`
+      : `Restarting ${r.name}…`,
+    done: null, total: null, unit: null, detail: null, pct: null, started});
+  S.load = fallback();
   emit();
-  let down = false;
+  let down = false, sawLoad = false;
   for (let i = 0; i < 450; i++) {                      // (15 minutes: a big model's first load can take a while)
     await new Promise((ok) => setTimeout(ok, 2000));
     let h = null;
@@ -74,26 +91,120 @@ async function watchRestart(r) {
       const res = await fetch("health", {cache: "no-store"});
       h = res.ok ? await res.json() : null;
     } catch (e) { h = null; }
-    if (!h) { down = true; continue; }
-    if (down && h.status === "ok") {                   // back: the page starts over with the model that runs now
-      toast("success", r.why === "switch" ? `${r.name} is running` : r.why === "delete-last" ? `${r.name} is deleted`
-        : "Mantiq is back", "Reloading the page…", 3000);
+    if (!h) { down = true; if (!S.load || S.load.stage === "switch") S.load = fallback(); emit(); continue; }
+    if (h.load) { S.load = h.load; sawLoad = true; }
+    if (h.status === "loading" || h.status === "reloading" || h.status === "updating") sawLoad = true;
+    emit();
+    if (h.status === "ok" && (down || sawLoad) && !(h.load && h.load.state === "failed")) {   // back (a failed first attempt is not back: its retry is still to come)
+      S.load = null;
+      toast("success", r.cancelled ? "Switch cancelled"
+        : r.why === "switch" ? `${r.name} is running` : r.why === "delete-last" ? `${r.name} is deleted`
+        : "Mantiq is back", r.cancelled ? "No model is loaded now (the previous one stays unloaded). Reloading the page…"
+        : "Reloading the page…", 3000);
       setTimeout(() => location.reload(), 900);
       return;
     }
   }
   MS.restart = null;
+  S.load = {...fallback(), state: "failed", label: "Mantiq is not back yet"};
   emit();
   toast("error", "Mantiq is not back yet", "The terminal it runs in shows why. This page reconnects when it is.", 30000);
+}
+
+// The load bar's Cancel (the global bar, the cards'): stop an add (its setup process ends), or abandon a
+// switch/restart.  A restart not yet begun (the old server still up, finishing the answer in flight) keeps
+// the model running as it was; one already loading in the new server stops there with no model loaded (the
+// previous model already unloaded for the switch and is not loaded again; watchRestart reloads the page
+// when the dashboard is back).
+export async function cancelBar() {
+  if (activeAdd(S.add)) {
+    try {
+      const out = await api("api/models/add-local/cancel", {method: "POST", body: {}});
+      S.add = out.add;
+      MS.addLocal = out.add;
+      if (out.cancelled) toast("info", "Adding cancelled", `${out.add ? out.add.file : "The model"} was not added.`, 8000);
+    } catch (e) {
+      toast("error", "The add was not cancelled", e.message, 8000);
+    }
+    emit();
+    return;
+  }
+  if (MS.loadHere) {                       // (this tab's Load: stop the engine being started, no model loaded)
+    try {
+      const out = await api("api/models/load/cancel", {method: "POST", body: {}});
+      if (out.cancelled) {
+        MS.loadCancelled = true;
+        MS.loadHere = false;
+        S.load = null;             // (no bar left behind: the model shows as Unloaded, like the others)
+        toast("info", "Loading cancelled", "No model is loaded. The Load button starts it again.", 8000);
+      } else {
+        toast("info", "Nothing to cancel", "The model has already loaded (or stopped).", 8000);
+      }
+    } catch (e) {
+      toast("error", "The load was not cancelled", e.message, 8000);
+    }
+    emit();
+    return;
+  }
+  const r = MS.restart;
+  if (!r) return;
+  let out = null;
+  try {
+    out = await api("api/models/switch/cancel", {method: "POST", body: {}});
+  } catch (e) {
+    // (the server may already be ending to restart with the previous model - its exit closes this request
+    // before the answer lands: watchRestart follows it back either way, so follow it as a cancel)
+    r.cancelled = true;
+    S.load = {state: "loading", stage: "switch",
+      label: "Cancelling the switch — stopping the load…",
+      done: null, total: null, unit: null, detail: null, pct: null, started: Date.now() / 1000};
+    emit();
+    toast("info", "Cancelling…", "The load stops; no model is loaded afterwards. This page follows it back.",
+      8000);
+    return;
+  }
+  if (!out.cancelled) {
+    // (exiting: the old server is already stopping to switch - a few seconds from the confirm, while the
+    // engine ends; running: the new model has already loaded, so there is nothing left to cancel)
+    toast("info", out.phase === "exiting" ? "Already stopping to switch"
+        : out.phase === "loaded" ? "Already loaded" : "Nothing to cancel",
+      out.phase === "exiting"
+        ? "Mantiq is already stopping to load the new model. Click Cancel again while that model loads, "
+          + "and it stops there with no model loaded."
+        : out.phase === "loaded"
+          ? `${r.name} has already loaded. To go back, switch to ${r.fromName || "the previous model"} in Models.`
+          : "This load is not a switch this server can undo (its terminal log says why).", 10000);
+    return;
+  }
+  if (out.phase === "pending") {
+    MS.restart = null;
+    S.load = null;
+    emit();
+    toast("success", r.why === "settings" ? "Restart cancelled" : r.why === "delete-last" ? "Deletion stopped" : "Switch cancelled",
+      r.why === "settings" ? `${r.name} keeps running as it was. The saved settings apply from its next start.`
+        : r.why === "delete-last" ? `${r.name} keeps running and stays in the list.`
+        : `${r.fromName || "The current model"} keeps running.`, 8000);
+    loadModels();
+    return;
+  }
+  r.cancelled = true;                      // (loading in the new server: it ends with no model, not reloading the previous)
+  S.load = {state: "loading", stage: "switch",
+    label: "Cancelling the switch — stopping the load…",
+    done: null, total: null, unit: null, detail: null, pct: null, started: Date.now() / 1000};
+  emit();
 }
 
 async function switchTo(m) {
   const run = (MS.data.models || []).find((x) => x.running);
   const restarts = MS.data.restarts;
+  const same = run && run.file === m.file;   // (its own card while unloaded: Switch to this starts it again)
   const ok = await confirmDialog(`Switch to ${titleOf(m)}?`,
     (restarts
-      ? `<p>Mantiq stops <b>${esc(run ? titleOf(run) : "the model running now")}</b> and loads <b>${esc(titleOf(m))}</b> from ` +
-        `<code>${esc(m.file)}</code>. That takes a few minutes.</p><ul>` +
+      ? (same
+        ? `<p><b>${esc(titleOf(m))}</b> is the model set up to run, unloaded now: Mantiq starts again with it and loads it from ` +
+          `<code>${esc(m.file)}</code>. That takes a few minutes.</p><ul>`
+        : `<p>Mantiq stops <b>${esc(run ? titleOf(run) : "the model running now")}</b> and loads <b>${esc(titleOf(m))}</b> from ` +
+          `<code>${esc(m.file)}</code>. That takes a few minutes.</p><ul>`) +
         `<li>Your chats stay here. The chat settings start at ${esc(titleOf(m))}'s own standard parameters and thinking ` +
         "level: a model's are not another's.</li>" +
         `<li>Apps using the API get a “try again” until it is back, then the model name <code>${esc(m.model)}</code>.</li>` +
@@ -113,20 +224,24 @@ async function switchTo(m) {
     toast("error", "The model did not change", e.message, 8000);
     return;
   }
-  watchRestart({why: "switch", file: m.file, name: titleOf(m)});
+  watchRestart({why: "switch", file: m.file, name: titleOf(m), fromName: run ? titleOf(run) : null});
 }
 
 // Unload: the engine ends and the GPU has its memory back (POST /models/unload); Load starts it again (/models/load, a
 // few minutes).  Any request to the API loads it too.
 async function loadOrUnload(op) {
   MS.loadBusy = op === "load" ? "load" : null;
+  if (op === "load") { MS.loadHere = true; MS.loadCancelled = false; }
   emit();
   try {
     await api(`models/${op}`, {method: "POST", body: {}});
   } catch (e) {
-    toast("error", op === "load" ? "The model did not load" : "The model did not unload", e.message, 8000);
+    if (!MS.loadCancelled)    // (a cancelled load's error is the cancel itself ending it - already said)
+      toast("error", op === "load" ? "The model did not load" : "The model did not unload", e.message, 8000);
   }
   MS.loadBusy = null;
+  MS.loadHere = false;
+  MS.loadCancelled = false;
   await loadModels();
 }
 
@@ -198,7 +313,7 @@ async function saveSettings(m) {
   try {
     const out = await api("api/models/settings", {method: "POST", body: {file: m.file, settings: toSend(MS.draft)}});
     closeEditor();
-    if (out.restarts) { watchRestart({why: "settings", file: m.file, name: titleOf(m)}); return; }
+    if (out.restarts) { watchRestart({why: "settings", file: m.file, name: titleOf(m), fromName: titleOf(m)}); return; }
     toast("success", "Engine settings saved", m.running
       ? `Saved into ${m.file}. They apply from Mantiq's next start (./mntq.sh or START-MNTQ.bat starts it again by itself).`
       : `Saved into ${m.file}. ${titleOf(m)} starts with them when you switch to it.`, 8000);
@@ -622,7 +737,7 @@ async function deleteModel() {
     const out = await api("api/models/delete", {method: "POST", body: {file: d.m.file, files: d.files, then: d.then}});
     if (out.deleting) {                              // (the running one: Mantiq switches - or, the last model, stops)
       MS.del = null;
-      if (out.to) watchRestart({why: "switch", file: out.to, name: nameOf(out.to)});
+      if (out.to) watchRestart({why: "switch", file: out.to, name: nameOf(out.to), fromName: titleOf(d.m)});
       else watchRestart({why: "delete-last", file: null, name: titleOf(d.m)});
       return;
     }
@@ -744,6 +859,7 @@ async function addLocalModel() {
   if (!ok) return;
   try {
     MS.addLocal = (await api("api/models/add-local", {method: "POST", body: {path}})).add;
+    S.add = MS.addLocal;
     MS.addHidden = false;
   } catch (e) {
     toast("error", "The model was not added", e.message, 12000);
@@ -757,6 +873,7 @@ function resumeAdd() {
   api("api/models/add-local/status").then((out) => {
     if (adding(out.add)) {
       MS.addLocal = out.add;
+      S.add = out.add;
       emit();
       watchAddLocal();
     }
@@ -770,6 +887,7 @@ function watchAddLocal() {
     try {
       const was = MS.addLocal, out = await api("api/models/add-local/status");
       MS.addLocal = out.add;
+      S.add = out.add;
       if (was && out.add && was.state !== out.add.state && out.add.state === "success") {
         toast("success", "Model added", `${out.add.file} is in the list.`, 8000);
         await loadModels();
@@ -808,7 +926,7 @@ function AddLocal() {
       : html`<span><b>This happens once.</b> Mantiq builds the model's pack and its MTP drafter (a few minutes) and
         writes its config and start script; adding the model again later skips all of it. This goes on if the page
         closes.</span>`}
-    ${busy ? AddBar(a, "MTP drafter") : null}
+    ${busy ? html`<${LoadBar} l=${activeAdd(a)} cls="loadbar--inline" onCancel=${cancelBar}/>` : null}
     <span class="mdl-dl__txt" role=${busy ? "status" : "alert"}>${a.state === "error" ? `It stopped: ${a.error}`
       : a.message || "The setup is starting…"}</span>
   </section>`;
@@ -838,7 +956,7 @@ function AddSetup() {
           depending on the download and this PC's speed. A model added later skips all of it.</span></div>
         <span class="mdl-setup__now" role=${busy ? "status" : "alert"}>${a.state === "error" ? `It stopped: ${a.error}`
           : a.message || "The setup is starting…"}</span>
-        ${busy ? AddBar(a, "MTP drafter") : null}
+        ${busy ? html`<${LoadBar} l=${activeAdd(a)} cls="loadbar--inline" onCancel=${cancelBar}/>` : null}
         <pre class="mdl-setup__log">${lines.join("\n") || "…"}</pre>
         <span class="mdl-setup__note">It goes on if this page is closed - open Mantiq's page again to follow it.</span>
       </div>
@@ -1257,7 +1375,7 @@ async function applyDraftChip(m, patch) {
   const settings = toSend({...JSON.parse(JSON.stringify(m.settings)), ...patch});
   try {
     const out = await api("api/models/settings", {method: "POST", body: {file: m.file, settings}});
-    if (out.restarts) { watchRestart({why: "settings", file: m.file, name: titleOf(m)}); return; }
+    if (out.restarts) { watchRestart({why: "settings", file: m.file, name: titleOf(m), fromName: titleOf(m)}); return; }
     toast("success", "Drafting changed", m.running
       ? `Saved into ${m.file}. It applies from Mantiq's next start.`
       : `Saved into ${m.file}. ${titleOf(m)} starts with it when you switch to it.`, 8000);
@@ -1292,6 +1410,10 @@ function Card({m}) {
   const s = m.settings, open = !!MS.details[m.file], editing = MS.edit === m.file, r = MS.restart;
   const stopping = m.running && r && r.why === "switch", restarting = m.running && r && r.why === "settings";
   const loading = r && r.why === "switch" && r.file === m.file;
+  // (the running config with nothing loaded shows as a normal model: no Load/Unload button, Switch to this;
+  // the model a switch is leaving likewise turns normal at once - no Stopping pill while it stops)
+  const idleUnloaded = m.running && MS.data && !MS.data.loaded && !MS.loadBusy && !r;
+  const live = m.running && !idleUnloaded && !stopping;
   const mtps = m.mtp_source || {};
   const draftGgml = ["metal", "cpu", "vulkan"].includes(m.backend);   // (the ggml builds have no DFlash)
   const vs = m.vision_source || {};
@@ -1305,12 +1427,12 @@ function Card({m}) {
   const about = [m.backend === "hip" ? "HIP" : "CUDA", size(m.size), setUpOn(m.written)].filter(Boolean).join(" · ");
   const facts = [["Config", m.path, true], ["Start script", m.script ? `./${m.script}` : "–", !!m.script], ["Model folder", m.folder || "–", true],
                  ["Port", m.port ? String(m.port) : "7711"], ["API model name", m.model, true]];
-  return html`<section class=${`card mdl-card${m.running ? " is-running" : ""}${loading ? " is-loading" : ""}`} aria-label=${titleOf(m)}>
+  return html`<section class=${`card mdl-card${live ? " is-running" : ""}${loading ? " is-loading" : ""}`} aria-label=${titleOf(m)}>
     <div class="mdl-card__head">
       <${ModelLogo} model=${m.model} size=${44}/>
       <span class="mdl-card__name"><span><b>${modelShort(m)}</b><span class="mdl-badge">${m.family === "qwen" ? String(m.quant).toUpperCase() : m.quant}</span></span>
         <span class="mdl-card__about">${about}</span></span>
-      ${m.running ? html`<span class=${`pill pill--${stopping ? "warn" : restarting || MS.loadBusy ? "info" : MS.data.loaded ? "accent" : "warn"}`} role="status">
+      ${live ? html`<span class=${`pill pill--${stopping ? "warn" : restarting || MS.loadBusy ? "info" : MS.data.loaded ? "accent" : "warn"}`} role="status">
           <i class=${`status__dot${stopping || restarting || MS.loadBusy ? " is-pulse" : ""}`}></i>${stopping ? "Stopping…" : restarting ? "Restarting…"
             : MS.loadBusy ? "Loading…" : MS.data.loaded ? "Running" : "Unloaded"}</span>`
         : loading ? html`<span class="pill pill--info" role="status"><i class="status__dot is-pulse"></i>Loading…</span>`
@@ -1339,12 +1461,14 @@ function Card({m}) {
       ? html`<button type="button" class="mdl-chip mdl-chip--btn" title="Choose an image encoder (mmproj)"
           aria-haspopup="dialog" onClick=${() => openVision(m)}><span>${k}</span><b>${v}</b></button>`
       : html`<span class="mdl-chip"><span>${k}</span><b>${v}</b></span>`)}</div>
+    ${S.load && S.load.state !== "done" && (loading || (m.running && !(r && r.why === "switch")))
+      ? html`<${LoadBar} l=${S.load} cls="loadbar--inline" onCancel=${(r || MS.loadHere) ? cancelBar : null}/>` : null}
     ${m.missing && !m.running ? html`<div class="mdl-warn">It can't start: ${m.missing}. Run the setup again to repair it (<code>./mntq.sh --setup</code>).</div>` : null}
     <div class="mdl-card__foot">
-      <span class="mdl-card__file"><code>${m.file}</code><span>·</span><span>${m.running ? "running now" : m.used ? `last used ${relTime(m.used * 1000)}` : ""}</span></span>
+      <span class="mdl-card__file"><code>${m.file}</code><span>·</span><span>${live ? "running now" : m.used ? `last used ${relTime(m.used * 1000)}` : ""}</span></span>
       <span class="mdl-card__acts">
-        ${m.running ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${() => showView("monitor")}><${Icon} name="activity" sm/>Monitor</button>` : null}
-        ${m.running && MS.data.can_unload && !r ? html`<button type="button" class="btn btn--ghost btn--sm" disabled=${!!MS.loadBusy}
+        ${live ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${() => showView("monitor")}><${Icon} name="activity" sm/>Monitor</button>` : null}
+        ${live && MS.data.can_unload && !r ? html`<button type="button" class="btn btn--ghost btn--sm" disabled=${!!MS.loadBusy}
           onClick=${() => loadOrUnload(MS.data.loaded ? "unload" : "load")}><${Icon} name=${MS.data.loaded ? "stop" : "refresh"} sm/>${MS.data.loaded ? "Unload" : "Load"}</button>` : null}
         <button type="button" class=${`btn btn--ghost btn--sm${editing ? " is-on" : ""}`} aria-expanded=${String(editing)} disabled=${!m.ok}
           onClick=${() => openEditor(m)}><${Icon} name="sliders" sm/>Engine settings</button>

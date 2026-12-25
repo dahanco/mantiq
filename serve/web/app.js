@@ -4,16 +4,16 @@
 import {html, render, useEffect, useRef, useState} from "./preact.js";
 import {isPhone} from "./lib.js";
 import {S, applyScheme, applyTheme, closeDialog, emit, useStore} from "./state.js";
-import {loadHealth, loadMcp, loadUpdate, poll, whenHealth} from "./server.js";
+import {activeAdd, loadHealth, loadMcp, loadUpdate, poll, whenHealth} from "./server.js";
 import {cancelEdit, chatView, escapeThinking, focusInput, loadChats, newChat, newChatObj, openChat, resumePending,
         send, stopAnswer, thinkingNow, updateCtxMeter} from "./chats.js";
-import {DialogHost, Toasts, trapTab} from "./ui.js";
+import {DialogHost, LoadBar, Toasts, trapTab} from "./ui.js";
 import {SearchDialog, Sidebar, openSettings, setSide, showView} from "./sidebar.js";
 import {ChatPage} from "./chat-view.js";
 import {loadTurbo} from "./turbo.js";
 import {SettingsDialog} from "./settings.js";
 import {MonitorPage} from "./monitor.js";
-import {ModelsPage} from "./models.js";
+import {MS, ModelsPage, cancelBar} from "./models.js";
 import {ConnectPage} from "./connect.js";
 
 applyTheme();
@@ -29,7 +29,9 @@ function App() {
   });
   const page = S.view === "monitor" ? html`<${MonitorPage}/>` : S.view === "models" ? html`<${ModelsPage}/>`
     : S.view === "connect" ? html`<${ConnectPage}/>` : html`<${ChatPage}/>`;
-  return html`<div class=${`shell${S.sideOpen && !phone ? "" : " shell--closed"}`}>
+  const barLoad = (S.load && S.load.state !== "done") ? S.load : activeAdd(S.add);   // (a load's bar, else an add's)
+  return html`<div class=${`shell${S.sideOpen && !phone ? "" : " shell--closed"}${barLoad ? " shell--loading" : ""}`}>
+    <${LoadBar} l=${barLoad} onCancel=${(MS.restart || MS.loadHere || activeAdd(S.add)) ? cancelBar : null}/>
     ${phone ? html`<${PhonePush} page=${page}/>` : S.sideOpen ? html`<${Sidebar}/>` : null}
     ${phone ? null : page}
     ${S.settings ? html`<${SettingsDialog}/>` : null}

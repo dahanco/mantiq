@@ -384,6 +384,55 @@ def ggml(cfg: dict) -> bool:
 _ggml_mtp: dict = {}
 
 
+_GGUF_SCALARS = {0: ("B", 1), 1: ("b", 1), 2: ("H", 2), 3: ("h", 2), 4: ("I", 4), 5: ("i", 4),
+                 6: ("f", 4), 7: ("?", 1), 10: ("Q", 8), 11: ("q", 8), 12: ("d", 8)}
+
+
+def _gguf_arch_nextn(gguf, size: int) -> tuple[str, int]:
+    """(architecture, nextn_predict_layers) from a GGUF's metadata only: the tensor infos after it (hundreds
+    of thousands of names) are never read - the full header parse cost ~0.35 s a model, which is what the
+    Models page waited on ("Reading the models…").  Values other than the two keys are skipped by seeking."""
+    import struct
+    arch, nextn = "", 0
+    with open(gguf, "rb") as fh:
+        magic, version, _n_tensors, n_kv = struct.unpack("<IIQQ", fh.read(24))
+        if magic != 0x46554747 or version != 3 or n_kv > size // 12 + 1:
+            raise ValueError("not a GGUF v3 header")
+        for _ in range(n_kv):
+            (klen,) = struct.unpack("<Q", fh.read(8))
+            key = fh.read(klen).decode("utf-8", "replace")
+            (t,) = struct.unpack("<I", fh.read(4))
+            want = key == "general.architecture" or key.endswith(".nextn_predict_layers")
+            if t == 8:                                   # string
+                (n,) = struct.unpack("<Q", fh.read(8))
+                if want:
+                    arch = fh.read(n).decode("utf-8", "replace")
+                else:
+                    fh.seek(n, 1)
+            elif t == 9:                                 # array: skip by element size (strings by length)
+                (et,) = struct.unpack("<I", fh.read(4))
+                (count,) = struct.unpack("<Q", fh.read(8))
+                if et == 8:
+                    for _i in range(count):
+                        (n,) = struct.unpack("<Q", fh.read(8))
+                        fh.seek(n, 1)
+                elif et in _GGUF_SCALARS:
+                    fh.seek(_GGUF_SCALARS[et][1] * count, 1)
+                else:
+                    raise ValueError(f"unknown array element type {et}")
+            elif t in _GGUF_SCALARS:
+                fmt, sz = _GGUF_SCALARS[t]
+                if want:
+                    val = struct.unpack(f"<{fmt}", fh.read(sz))[0]
+                    if key.endswith("nextn_predict_layers"):
+                        nextn = int(val or 0)
+                else:
+                    fh.seek(sz, 1)
+            else:
+                raise ValueError(f"unknown metadata type {t}")
+    return arch, nextn
+
+
 def _gguf_nextn(gguf) -> bool:
     """Whether a GGUF file carries a NextN block (`nextn_predict_layers` > 0 - the header check mntq.py's
     gguf_has_mtp makes).  False when the file is not there or its header cannot be read; kept once read (a
@@ -393,9 +442,8 @@ def _gguf_nextn(gguf) -> bool:
         return False
     if gguf not in _ggml_mtp:
         try:
-            from gguf_reader import GGUFFile                # (tools/, on the path above)
-            md = GGUFFile(gguf).metadata
-            _ggml_mtp[gguf] = int(md.get(f"{md.get('general.architecture', '')}.nextn_predict_layers") or 0) > 0
+            _arch, nextn = _gguf_arch_nextn(gguf, Path(gguf).stat().st_size)
+            _ggml_mtp[gguf] = nextn > 0
         except Exception:   # noqa: BLE001 - a header it can't read: no MTP offered (not kept: it may still be arriving)
             return False
     return _ggml_mtp[gguf]
