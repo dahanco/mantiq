@@ -31,6 +31,6 @@ scripts if the checkout moves.
 
 ## Notes
 
-- The CUDA zip contains `sm_75/80/86/89` only; it does not run on compute capability 7.0/7.2 cards.
+- The CUDA zip contains sm_75/86/90/120 SASS (plus sm_100 PTX, JIT-compiled on datacenter Blackwell); it does not run on compute capability 7.0/7.2 cards.
 - The CPU zip is AVX2-only; BMI2 is disabled for the portable build because ggml has no runtime dispatch for it.
 - No Vulkan package is produced by these scripts. The published Vulkan zip is an older 1.6.2 experiment.

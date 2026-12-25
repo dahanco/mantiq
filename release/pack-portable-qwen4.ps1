@@ -18,6 +18,9 @@ foreach ($d in @('mantiq_core','serve','tools','src','include','cmake','assets')
     robocopy (Join-Path $src $d) (Join-Path $dst $d) /E /XD __pycache__ /NFL /NDL /NJH /NJS /NP | Out-Null
 }
 robocopy (Join-Path $src 'third_party\ggml')      (Join-Path $dst 'third_party\ggml')      /E /NFL /NDL /NJH /NJS /NP | Out-Null
+# whisper model weights never ship (ggml-*.bin downloads on demand from the mic button): only the
+# lightweight CPU-only whisper-cli binary under tools\whisper\ rides along
+Get-ChildItem $dst -Recurse -Filter 'ggml-*.bin' -ErrorAction SilentlyContinue | Remove-Item -Force
 robocopy (Join-Path $src 'third_party\wheels')    (Join-Path $dst 'third_party\wheels')    /E /NFL /NDL /NJH /NJS /NP | Out-Null
 robocopy (Join-Path $src 'third_party\llama.cpp\gguf-py') (Join-Path $dst 'third_party\llama.cpp\gguf-py') /E /XD __pycache__ /NFL /NDL /NJH /NJS /NP | Out-Null
 foreach ($d in @('third_party\beellama.cpp','third_party\exllamav3')) {
@@ -75,7 +78,7 @@ import setup
 src = setup.source_hash(setup.ENGINE_SOURCES)
 version = (root / "VERSION").read_text(encoding="utf-8").strip()
 for folder, geom in (("build", "q4_lite"),):
-    meta = {"backend": "cuda", "src": src, "archs": [75, 86, 90, 100],
+    meta = {"backend": "cuda", "src": src, "archs": [75, 86, 90, 100, 120],
             "nvcc": r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4\bin\nvcc.exe",
             "llama": str(root / "third_party" / "llama.cpp"),
             "lib_dirs": [str(root / folder)],
@@ -87,7 +90,7 @@ for folder, geom in (("build", "q4_lite"),):
 # the image encoder's own stamp: vision_encoder_ready accepts a shipped mntq-vision when its tools/vision hash and
 # its GPUs match this, so Qwen4's pictures need no compile on a download (its archs cover the engine's).
 if (root / "build-vision" / "bin" / "mntq-vision.exe").is_file():
-    vmeta = {"src": setup.source_hash(("tools/vision",)), "archs": [75, 86, 90, 100],
+    vmeta = {"src": setup.source_hash(("tools/vision",)), "archs": [75, 86, 90, 100, 120],
              "llama": str(root / "third_party" / "llama.cpp"), "backend": "cuda",
              "date": time.strftime("%Y-%m-%d %H:%M")}
     (root / "build-vision" / "MNTQ-BUILD.json").write_text(json.dumps(vmeta, indent=1), encoding="utf-8")

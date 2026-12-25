@@ -38,12 +38,12 @@ dashboard, and an OpenAI-compatible API &mdash; all in one process, on one machi
 > ## ⚡ Try Mantiq right now &mdash; Windows prebuilt, zero build steps
 > Download, unzip, double-click `START-MNTQ.bat`. The first launch asks which model to fetch &mdash; no compiler, no CUDA toolkit, no Python install, nothing added to `PATH`.
 >
-> | Package | Get it (latest: v2.4.4) | Runs on |
+> | Package | Get it (latest: v2.5.0) | Runs on |
 > | --- | --- | --- |
 > | 🚀 **CUDA** &mdash; full speed | **[Mantiq-Portable-CUDA.zip](https://github.com/dahanco/mantiq/releases/latest/download/Mantiq-Portable-CUDA.zip)** (~580 MB; one engine in `build`, so Qwen4-35B-A3B and qwen35moe are included) | NVIDIA GPU, compute capability 7.5+, CUDA 13-capable driver |
 > | 💻 **CPU** &mdash; any 64-bit PC | **[Mantiq-Portable-CPU.zip](https://github.com/dahanco/mantiq/releases/latest/download/Mantiq-Portable-CPU.zip)** (~120 MB; runs Qwen4-35B-A3B natively, text only &mdash; no image encoder) | AVX2 CPU, no GPU needed |
 >
-> Both ship the engine, Python and the dashboard; **models download on first start**. Both draft with the model's own MTP (NextN) block; the CUDA build can also draft with the DFlash2 pack drafter (the card's Draft button); only the CUDA build reads pictures &mdash; it ships the `mntq-vision` image encoder, while the CPU build is text only. [All releases](https://github.com/dahanco/mantiq/releases) · [v2.4.4 checksums](https://github.com/dahanco/mantiq/releases/tag/v2.4.4)
+> Both ship the engine, Python and the dashboard; **models download on first start**. Both draft with the model's own MTP (NextN) block; the CUDA build can also draft with the DFlash2 pack drafter (the card's Draft button); only the CUDA build reads pictures &mdash; it ships the `mntq-vision` image encoder, while the CPU build is text only. [All releases](https://github.com/dahanco/mantiq/releases) · [v2.4.4 checksums](https://github.com/dahanco/mantiq/releases/tag/v2.5.0)
 
 ## Measured speed: decode, same model, same PC
 
