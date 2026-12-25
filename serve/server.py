@@ -3708,12 +3708,51 @@ class Service:
             self.engine.restart()
             self.unloaded = False
             self._vision_sync_after_restart()
+            self._warmup_locked()
             # the FIFO's places are the conversations the restarted engine reports: a start that came back with other
             # numbers (a different --parallel, no multi= at all) queued or over-admitted every request from here on
             places = max(1, int(getattr(self.engine, "multi", 0) or 1))
             if places != self.fifo.capacity:
                 self.fifo.set_capacity(places)
             print("[mntq] the engine is running again", flush=True)
+
+    def _warmup_locked(self):
+        """One tiny generation on the just-started engine (the caller holds the FIFO, so no request can
+        interleave on its pipes): faults in the prefill/decode kernels and the prompt's experts on their
+        first real use, so the first answer does not pay for them.  Bounded (20 s) and best-effort - a
+        warm-up that fails leaves the engine exactly as loaded."""
+        if isinstance(self.engine, MockEngine) or not getattr(self.engine, "max_context", 0):
+            return                                   # (the mock replays a script per call: don't spend one)
+        try:
+            ids = list(self.tok.encode("Hello, how are you? " * 24))[:256]
+        except Exception:  # noqa: BLE001 - no usable prompt ids: no warm-up
+            return
+        if not ids:
+            return
+        cancel = threading.Event()
+        timer = threading.Timer(20.0, cancel.set)
+        timer.start()
+        t0 = time.time()
+        try:
+            for _tok in self.engine.generate(ids, 1, {}, cancel):
+                pass
+        except Exception as e:  # noqa: BLE001 - a warm-up that fails leaves the engine as loaded
+            print(f"[mntq] engine warm-up skipped ({e})", flush=True)
+            return
+        finally:
+            timer.cancel()
+        print(f"[mntq] engine warmed up ({time.time() - t0:.1f} s)", flush=True)
+
+    def warmup_engine(self):
+        """_warmup_locked under the FIFO: the start-up call (main, once the engine is loaded)."""
+        if isinstance(self.engine, MockEngine) or not getattr(self.engine, "max_context", 0):
+            return
+        if not self.fifo.acquire(blocking=True):
+            return
+        try:
+            self._warmup_locked()
+        finally:
+            self.fifo.release()
 
     def unload(self, idle_for: float | None = None) -> str:
         """End the engine between requests: "unloaded", "not loaded", "busy" (a request is running or waiting, a context
@@ -3871,6 +3910,7 @@ class Service:
                 except Exception as e2:  # noqa: BLE001
                     err += f"; starting again with {old} failed too ({e2}) - the next request tries once more"
             self._vision_sync_after_restart()
+            self._warmup_locked()
             places = max(1, int(getattr(self.engine, "multi", 0) or 1))   # the reloaded engine's conversations
             if places != self.fifo.capacity:
                 self.fifo.set_capacity(places)
@@ -10048,6 +10088,7 @@ def main() -> int:
         hub.start()
         atexit.register(hub.close)                      # the servers Strata started end with it
     httpd = httpd or serve(svc, host=a.host, port=a.port)   # (already serving, when the load started early)
+    svc.warmup_engine()                                     # (one tiny generation: first real answer stays fast)
     svc.start_idle_unload()
     here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else a.host
     print(f"ready: http://{here}:{a.port}/v1  (OpenAI: /v1/chat/completions, /v1/responses, Anthropic: /v1/messages, "

@@ -20,9 +20,9 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from serve.server import (LlamaServerEngine, Service, StrataEngine, _mb_delta, _placeholder_engine,
-                          load_progress_apply, load_snapshot, load_total_bytes, narrate_start,
-                          new_load_progress)
+from serve.server import (ByteTokenizer, FairLock, LlamaServerEngine, MockEngine, Service, StrataEngine,
+                          _mb_delta, _placeholder_engine, load_progress_apply, load_snapshot,
+                          load_total_bytes, narrate_start, new_load_progress)
 
 # a real engine start's lines, in order (the Qwen native lane's log)
 LINES = [
@@ -276,6 +276,42 @@ class MegaBytesTest(unittest.TestCase):
             done.set(); th.join(5)
             self.assertEqual(p["mb_total"], 10)
             self.assertIsNotNone(p["mb_done"])
+
+
+class WarmupTest(unittest.TestCase):
+    def _svc(self, engine):
+        svc = object.__new__(Service)
+        svc.engine = engine
+        svc.tok = SimpleNamespace(encode=lambda text: [7, 8, 9])
+        svc.fifo = FairLock()
+        return svc
+
+    def test_warmup_generates_one_token_through_the_engine(self):
+        calls = []
+
+        def gen(ids, max_new, sampling, cancel, embeddings=None):
+            calls.append((list(ids), max_new))
+            yield 42
+
+        svc = self._svc(SimpleNamespace(max_context=8192, generate=gen))
+        svc.warmup_engine()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], 1)
+        self.assertTrue(1 <= len(calls[0][0]) <= 256)
+
+    def test_warmup_skips_the_mock_engine(self):
+        tok = ByteTokenizer()
+        mock = MockEngine(tok, "scripted answer")
+        svc = self._svc(mock)
+        svc.warmup_engine()
+        self.assertEqual(mock._runs, 0)              # (its scripted answers are not spent on warm-up)
+
+    def test_warmup_failure_is_swallowed(self):
+        def gen(ids, max_new, sampling, cancel, embeddings=None):
+            raise RuntimeError("boom")
+            yield  # noqa: unreachable - makes it a generator
+        svc = self._svc(SimpleNamespace(max_context=8192, generate=gen))
+        svc.warmup_engine()                          # (no raise: the engine stays as loaded)
 
 
 class PlaceholderTest(unittest.TestCase):
