@@ -9,7 +9,9 @@ not-alive with no context.  No GPU, no engine process:
 
     python -m unittest tests.test_load_progress -v     (from the repo root)
 """
+import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -19,7 +21,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from serve.server import (LlamaServerEngine, Service, StrataEngine, _placeholder_engine, load_progress_apply,
-                          load_snapshot, new_load_progress)
+                          load_snapshot, load_total_bytes, narrate_start, new_load_progress)
 
 # a real engine start's lines, in order (the Qwen native lane's log)
 LINES = [
@@ -162,6 +164,66 @@ class CancelLoadTest(unittest.TestCase):
         p.update(state="done", stage="done", label="Ready", ended=time.time())
         svc = fake_service(SimpleNamespace(load_progress=p, proc=FakeProc2()))
         self.assertFalse(svc.cancel_load()["cancelled"])
+
+
+class MegaBytesTest(unittest.TestCase):
+    def test_total_from_pack_and_native_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            pack = Path(d) / "pack"; pack.mkdir()
+            with open(pack / "experts.bin", "wb") as f:
+                f.truncate(10 * 1024 * 1024)
+            native = Path(d) / "model.gguf"
+            with open(native, "wb") as f:
+                f.truncate(4 * 1024 * 1024)
+            self.assertEqual(load_total_bytes(["--pack", str(pack), "--native", str(native)]), 10 * 1024 * 1024)
+            self.assertEqual(load_total_bytes(["--native", str(native)]), 4 * 1024 * 1024)
+            self.assertIsNone(load_total_bytes([]))
+            self.assertIsNone(load_total_bytes(["--pack", str(Path(d) / "nope")]))
+
+    def test_pct_follows_megabytes_not_stages(self):
+        p = new_load_progress()
+        p.update(stage="experts", mb_done=500, mb_total=1000)
+        self.assertEqual(load_snapshot(p)["pct"], 50)
+        p["mb_done"] = 1000                                # (all read, still loading: capped below 100)
+        self.assertEqual(load_snapshot(p)["pct"], 97)
+        p2 = new_load_progress()
+        p2.update(stage="experts")                         # (no reading yet: the stage share stands)
+        self.assertEqual(load_snapshot(p2)["pct"], 30)
+
+    def test_pct_never_goes_backwards_at_the_seam(self):
+        p = new_load_progress()
+        p.update(stage="weights")
+        self.assertEqual(load_snapshot(p)["pct"], 8)
+        p.update(stage="experts", mb_done=0, mb_total=1000)   # (first megabyte reading: 0%)
+        self.assertEqual(load_snapshot(p)["pct"], 8)
+        p["mb_done"] = 500
+        self.assertEqual(load_snapshot(p)["pct"], 50)
+        self.assertNotIn("_pct_hi", load_snapshot(p))
+
+    def test_engine_anchors_set_megabytes(self):
+        p = new_load_progress()
+        p["mb_total"] = 20000
+        load_progress_apply(p, "mntq generate: 772 MiB of weights loaded from x")
+        self.assertEqual(p["mb_done"], 772)
+        load_progress_apply(p, "mntq generate: loaded 6.89 GiB at 3.88 GiB/s")
+        self.assertEqual(p["mb_done"], int(6.89 * 1024))
+
+    def test_narrator_sets_total_and_samples(self):
+        with tempfile.TemporaryDirectory() as d:
+            pack = Path(d) / "pack"; pack.mkdir()
+            with open(pack / "experts.bin", "wb") as f:
+                f.truncate(10 * 1024 * 1024)
+            log = Path(d) / "engine.log"; log.write_text("", encoding="utf-8")
+            p = new_load_progress()
+            done = threading.Event()
+            th = threading.Thread(target=narrate_start,
+                                  args=(str(log), 0, ["--pack", str(pack)], done),
+                                  kwargs={"progress": p, "proc_pid": os.getpid}, daemon=True)
+            th.start()
+            time.sleep(1.2)
+            done.set(); th.join(5)
+            self.assertEqual(p["mb_total"], 10)
+            self.assertIsNotNone(p["mb_done"])
 
 
 class PlaceholderTest(unittest.TestCase):

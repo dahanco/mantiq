@@ -82,6 +82,7 @@ export function loadText(l) {
   if (!l) return "";
   const parts = [l.label || "Loading the model…"];
   if (l.done != null && l.total != null) parts.push(`${fmt(l.done)} of ${fmt(l.total)}${l.unit ? ` ${l.unit}` : ""}`);
+  else if (l.mb_total) parts.push(`${fmt(l.mb_done || 0)} / ${fmt(l.mb_total)} MB`);
   else if (l.detail) parts.push(l.detail);
   if (l.pct != null) parts.push(`${l.pct}%`);
   const s = l.elapsed_s != null ? l.elapsed_s : (l.started ? Math.max(0, Date.now() / 1000 - l.started) : null);

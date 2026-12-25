@@ -1281,7 +1281,38 @@ LOAD_STAGE_PCT = {"starting": (2, 2), "weights": (8, 28), "experts": (30, 58), "
 
 def new_load_progress(label: str = "Starting the engine…") -> dict:
     return {"state": "loading", "stage": "starting", "label": label, "done": None, "total": None,
-            "unit": None, "detail": None, "started": time.time()}
+            "unit": None, "detail": None, "mb_done": None, "mb_total": None, "started": time.time()}
+
+
+def load_total_bytes(args) -> int | None:
+    """Bytes the load reads into RAM, from the config's own files - a pack's experts.bin (the arena) or
+    the GGUF its experts come from: the denominator of the bar's megabytes.  None when neither is named
+    (the bar then falls back to its stage shares)."""
+    args = [str(a) for a in args or []]
+    vals = []
+    if "--pack" in args[:-1]:
+        try:
+            vals.append(os.path.getsize(Path(args[args.index("--pack") + 1]) / "experts.bin"))
+        except (OSError, IndexError):
+            pass
+    for name in ("--native", "--gguf", "-m", "--model"):
+        if name in args[:-1]:
+            try:
+                vals.append(os.path.getsize(args[args.index(name) + 1]))
+            except (OSError, IndexError):
+                pass
+    vals = [v for v in vals if v]
+    return max(vals) if vals else None
+
+
+def _mb_set(p: dict, mib: int) -> None:
+    """Loaded megabytes, monotonic and capped at the total (the engine's own reported anchors)."""
+    total = p.get("mb_total")
+    mib = max(0, int(mib))
+    if total:
+        mib = min(mib, total)
+    if p.get("mb_done") is None or mib > p["mb_done"]:
+        p["mb_done"] = mib
 
 
 def load_progress_apply(p: dict | None, line: str) -> None:
@@ -1302,7 +1333,12 @@ def load_progress_apply(p: dict | None, line: str) -> None:
                      unit=None, detail=None)
         return
     if " loaded " in line and "GiB at" in line:
-        p["detail"] = f"{line.split(' loaded ', 1)[1].split(' at ')[0].strip()} of experts loaded into RAM"; return
+        p["detail"] = f"{line.split(' loaded ', 1)[1].split(' at ')[0].strip()} of experts loaded into RAM"
+        try:
+            _mb_set(p, float(line.split(" loaded ", 1)[1].split(" GiB")[0]) * 1024)
+        except (ValueError, IndexError):
+            pass
+        return
     m = re.search(r"experts: (\d+) experts .*resident in RAM", line)
     if m:
         p["detail"] = f"{int(m.group(1)):,} experts resident in RAM"; return
@@ -1310,7 +1346,9 @@ def load_progress_apply(p: dict | None, line: str) -> None:
         p.update(stage="up", label="Almost ready", done=None, total=None, unit=None, detail=None); return
     m = re.search(r"(\d+) MiB of weights loaded", line)
     if m:
-        p["detail"] = f"{m.group(1)} MiB of weights read"; return
+        p["detail"] = f"{m.group(1)} MiB of weights read"
+        _mb_set(p, int(m.group(1)))
+        return
     m = re.search(r"(\d+) native projection matrices", line)
     if m:
         p["detail"] = f"{m.group(1)} native projection matrices read"; return
@@ -1328,6 +1366,14 @@ def load_snapshot(p: dict | None, now: float | None = None) -> dict | None:
     lo, hi = LOAD_STAGE_PCT.get(out.get("stage") or "starting", (2, 90))
     done, total = out.get("done"), out.get("total")
     out["pct"] = round(lo + (hi - lo) * done / total) if done is not None and total else lo
+    if out.get("state") == "loading" and out.get("mb_total") and out.get("mb_done") is not None:
+        # (megabytes actually read in: the bar follows the load's own pace instead of jumping stage to
+        # stage; capped below 100 until the engine itself reports ready)
+        out["pct"] = min(97, round(100 * out["mb_done"] / out["mb_total"]))
+    hi = max(int(p.get("_pct_hi") or 0), out["pct"])     # (never backwards: the stage share handed over
+    p["_pct_hi"] = hi                                    #  to the megabyte share dips once at the seam)
+    out["pct"] = hi
+    out = {k: v for k, v in out.items() if not k.startswith("_")}
     end = out.get("ended") or (time.time() if now is None else now)   # (a finished load's seconds stay frozen)
     out["elapsed_s"] = round(max(0.0, end - out["started"]), 1) if out.get("started") else None
     return out
@@ -1346,7 +1392,7 @@ def _placeholder_engine(cls):
 
 
 def narrate_start(log_path: str, offset: int, args: list, done: threading.Event, heartbeat=20.0,
-                  progress: dict | None = None) -> None:
+                  progress: dict | None = None, proc_pid=None) -> None:
     """While the engine starts, say in the server window what it is doing, from its log: the start reads tens of GB
     into RAM and locks part of it for the GPU, and on many PCs everything is slow or frozen for a minute or more -
     people closed the window thinking it had hung.  The warning comes at that step, not after it."""
@@ -1357,6 +1403,35 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
         except (OSError, IndexError):
             pass
     size = f"about {gb:.0f} GB" if gb >= 1 else "tens of GB"
+    # (the bar's megabytes: the arena read is the long part, and the engine's memory grows by exactly
+    # what it has copied in - sampled here while the log is tailed, against the files' own total)
+    total_b = load_total_bytes(args)
+    total_mb = total_b // (1024 * 1024) if total_b else None
+    if progress is not None and progress.get("state") == "loading" and total_mb:
+        progress["mb_total"] = total_mb
+    base_rss = None
+    try:
+        import psutil as _psutil
+    except Exception:  # noqa: BLE001 - no psutil: the bar keeps its stage shares
+        _psutil = None
+
+    def sample_mb():
+        nonlocal base_rss
+        if _psutil is None or not total_mb or proc_pid is None or progress is None \
+                or progress.get("state") != "loading":
+            return
+        try:
+            pid = proc_pid()
+            if not pid:
+                return
+            rss = _psutil.Process(pid).memory_info().rss
+        except Exception:  # noqa: BLE001 - the engine went away mid-sample: the last reading stands
+            return
+        if base_rss is None:
+            base_rss = rss
+            return
+        _mb_set(progress, max(0, rss - base_rss) // (1024 * 1024))
+
     t0 = last = time.time()
     said = set()
 
@@ -1370,6 +1445,7 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
     say("weights", "[mntq] starting the engine: reading the model's weights ...")
     pos = offset
     while not done.wait(0.5):
+        sample_mb()
         try:
             with open(log_path, "rb") as f:
                 f.seek(pos)
@@ -1427,7 +1503,10 @@ class StrataEngine:
         log_start = os.path.getsize(log) if log else 0
         if log:
             threading.Thread(target=narrate_start, args=(log, log_start, args, loading),
-                             kwargs={"progress": self.load_progress}, daemon=True).start()
+                             kwargs={"progress": self.load_progress,
+                                     "proc_pid": lambda: getattr(self.proc, "pid", None)
+                                     if getattr(self, "proc", None) is not None else None},
+                             daemon=True).start()
         self.proc = subprocess.Popen([exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE if log else subprocess.DEVNULL,
                                      text=True, encoding="utf-8", bufsize=1, env=env,
@@ -2841,9 +2920,26 @@ class LlamaServerEngine:
         self.ended = False
         t0 = time.time()
         props = None
+        total_b = load_total_bytes(args)               # (the bar's megabytes, as in the native lane)
+        if total_b:
+            self.load_progress["mb_total"] = total_b // (1024 * 1024)
+        base_rss = None
+        try:
+            import psutil as _psutil
+        except Exception:  # noqa: BLE001 - no psutil: stage shares only
+            _psutil = None
         while time.time() - t0 < 900:
             if self.proc.poll() is not None:
                 raise RuntimeError(f"llama-server exited before it was ready (see {log or 'its output'})")
+            if _psutil is not None and total_b:
+                try:
+                    rss = _psutil.Process(self.proc.pid).memory_info().rss
+                    if base_rss is None:
+                        base_rss = rss
+                    else:
+                        _mb_set(self.load_progress, max(0, rss - base_rss) // (1024 * 1024))
+                except Exception:  # noqa: BLE001 - the last reading stands
+                    pass
             try:
                 props = self._get("/props", timeout=5)
                 break
