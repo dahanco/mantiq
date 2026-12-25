@@ -65,14 +65,14 @@ class LoadStagesTest(unittest.TestCase):
         self.assertIsNone(p["done"])
 
     def test_percent_interpolates_only_reported_counts(self):
-        p = self.feed(LINES[:8])                            # (cache sized, nothing filled: its base)
-        self.assertEqual(load_snapshot(p)["pct"], 62)
+        p = self.feed(LINES[:8])                            # (cache sized: the arena anchor already read
+        self.assertEqual(load_snapshot(p)["pct"], 97)       #  every megabyte in - only the fill remains)
         p = self.feed(LINES[:4])                            # (weights: no counts, the stage's base)
         self.assertEqual(load_snapshot(p)["pct"], 8)
-        p = self.feed(LINES[:9])                            # (filled: the cache band's top)
-        self.assertEqual(load_snapshot(p)["pct"], 88)
+        p = self.feed(LINES[:9])                            # (filled: still capped below ready)
+        self.assertEqual(load_snapshot(p)["pct"], 97)
         p = self.feed(LINES)
-        self.assertEqual(load_snapshot(p)["pct"], 92)
+        self.assertEqual(load_snapshot(p)["pct"], 97)
 
     def test_snapshot_elapsed_and_a_finished_load_is_left_alone(self):
         t0 = time.time()
@@ -189,6 +189,20 @@ class MegaBytesTest(unittest.TestCase):
         p2 = new_load_progress()
         p2.update(stage="experts")                         # (no reading yet: the stage share stands)
         self.assertEqual(load_snapshot(p2)["pct"], 30)
+
+    def test_split_gguf_total_sums_every_shard(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name, size in (("model-00001-of-00002.gguf", 4), ("model-00002-of-00002.gguf", 6),
+                               ("model-00001-of-00003.gguf", 99)):
+                with open(Path(d) / name, "wb") as f:
+                    f.truncate(size * 1024 * 1024)
+            first = str(Path(d) / "model-00001-of-00002.gguf")
+            self.assertEqual(load_total_bytes(["--native", first]), 10 * 1024 * 1024)
+
+    def test_completed_cache_lifts_the_percent(self):
+        p = new_load_progress()
+        p.update(stage="cache", done=8, total=8, unit="experts", mb_done=450, mb_total=1000)
+        self.assertEqual(load_snapshot(p)["pct"], 88)     # (its band top, not the understated megabytes)
 
     def test_pct_never_goes_backwards_at_the_seam(self):
         p = new_load_progress()

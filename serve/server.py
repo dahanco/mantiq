@@ -1298,11 +1298,28 @@ def load_total_bytes(args) -> int | None:
     for name in ("--native", "--gguf", "-m", "--model"):
         if name in args[:-1]:
             try:
-                vals.append(os.path.getsize(args[args.index(name) + 1]))
+                vals.append(_gguf_group_bytes(Path(args[args.index(name) + 1])))
             except (OSError, IndexError):
                 pass
     vals = [v for v in vals if v]
     return max(vals) if vals else None
+
+
+def _gguf_group_bytes(p: Path) -> int:
+    """A split GGUF's total bytes (every present `<stem>-0000N-of-0000M.gguf` shard): the arena reads
+    experts from all of them, so shard 1 alone understated the load (the bar sat at 45% with the
+    experts already in)."""
+    m = re.match(r"^(.*-)(\d+)-of-(\d+)(\..*)$", p.name)
+    if not m:
+        return os.path.getsize(p)
+    sibs = list(p.parent.glob(f"{m.group(1)}*-of-{m.group(3)}{m.group(4)}"))
+    sizes = []
+    for s in sibs:
+        try:
+            sizes.append(s.stat().st_size)
+        except OSError:
+            pass
+    return sum(sizes) if sizes else os.path.getsize(p)
 
 
 def _mb_set(p: dict, mib: int) -> None:
@@ -1335,7 +1352,10 @@ def load_progress_apply(p: dict | None, line: str) -> None:
     if " loaded " in line and "GiB at" in line:
         p["detail"] = f"{line.split(' loaded ', 1)[1].split(' at ')[0].strip()} of experts loaded into RAM"
         try:
-            _mb_set(p, float(line.split(" loaded ", 1)[1].split(" GiB")[0]) * 1024)
+            gib = float(line.split(" loaded ", 1)[1].split(" GiB")[0]) * 1024
+            if gib > (p.get("mb_total") or 0):
+                p["mb_total"] = int(gib)          # (the arena's own total: the authoritative denominator)
+            _mb_set(p, gib)
         except (ValueError, IndexError):
             pass
         return
@@ -1368,8 +1388,10 @@ def load_snapshot(p: dict | None, now: float | None = None) -> dict | None:
     out["pct"] = round(lo + (hi - lo) * done / total) if done is not None and total else lo
     if out.get("state") == "loading" and out.get("mb_total") and out.get("mb_done") is not None:
         # (megabytes actually read in: the bar follows the load's own pace instead of jumping stage to
-        # stage; capped below 100 until the engine itself reports ready)
-        out["pct"] = min(97, round(100 * out["mb_done"] / out["mb_total"]))
+        # stage; capped below 100 until the engine itself reports ready.  A reported experts count lifts
+        # it further - a finished cache fill is most of the remaining work done, whatever the megabytes say)
+        mb_pct = min(97, round(100 * out["mb_done"] / out["mb_total"]))
+        out["pct"] = min(97, max(mb_pct, out["pct"])) if done is not None and total else mb_pct
     hi = max(int(p.get("_pct_hi") or 0), out["pct"])     # (never backwards: the stage share handed over
     p["_pct_hi"] = hi                                    #  to the megabyte share dips once at the seam)
     out["pct"] = hi
