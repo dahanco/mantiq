@@ -418,7 +418,16 @@ function Composer({center}) {
   const micRef = useRef(null);
   const [tall, setTall] = useState(false), [plus, setPlus] = useState(false), [think, setThink] = useState(false);
   const [mic, setMic] = useState(null), [micSecs, setMicSecs] = useState(0);   // recording | busy | downloading
-  const [micPrompt, setMicPrompt] = useState(false), [micPct, setMicPct] = useState(0);   // the model-missing prompt
+  const [micPrompt, setMicPrompt] = useState(false), [micPct, setMicPct] = useState(0);   // the model-missing popover
+  const popWrap = useRef(null);
+  useEffect(() => {
+    if (!micPrompt) return;
+    const outside = (e) => { if (popWrap.current && !popWrap.current.contains(e.target)) setMicPrompt(false); };
+    const esc = (e) => { if (e.key === "Escape") setMicPrompt(false); };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", esc);
+    return () => { document.removeEventListener("pointerdown", outside); document.removeEventListener("keydown", esc); };
+  }, [micPrompt]);
   useEffect(() => () => {   // (leaving the chat mid-recording: stop the mic, don't leave it live)
     const r = micRef.current;
     if (r) { try { r.mr.stop(); } catch (e) { /* already stopped */ } r.stream.getTracks().forEach((t) => t.stop()); clearInterval(r.timer); }
@@ -448,7 +457,8 @@ function Composer({center}) {
   };
   const toggleMic = async () => {
     if (mic === "recording") { if (micRef.current) micRef.current.mr.stop(); return; }
-    if (mic === "busy" || mic === "downloading") return;
+    if (mic === "downloading") { setMicPrompt(!micPrompt); return; }   // (toggle the popover; the download runs on)
+    if (mic === "busy") return;
     if (micPrompt) { setMicPrompt(false); return; }
     let st;
     try {
@@ -539,19 +549,29 @@ function Composer({center}) {
             aria-label=${`Thinking: ${lv.name}. Change it`} title="How long the model thinks" onClick=${() => setThink(!think)}>
             <${Gauge} level=${level}/><span>${lv.name}</span></button>
         </span>
-        ${micPrompt ? html`<span class="mic-prompt" role="status">
-          ${mic === "downloading"
-            ? html`<span class="mic-dl" aria-label=${`Downloading Whisper Large-v3-Turbo: ${micPct}%`}>${micPct}%</span>`
-            : html`<button type="button" class="mic-prompt__btn" title="Download the speech model (574 MB, once)"
-                onClick=${downloadWhisper}>Whisper Large-v3-Turbo</button>
-              <button type="button" class="mic-prompt__x" aria-label="Dismiss" onClick=${() => setMicPrompt(false)}><${Icon} name="close" sm/></button>`}
-        </span>` : null}
-        <button type="button" class=${`icon-btn icon-btn--round mic-btn${mic === "recording" ? " is-recording" : ""}`}
-          aria-label=${mic === "recording" ? "Stop recording" : "Voice input"}
-          title=${mic === "recording" ? "Stop recording" : S.stt && S.stt.ready ? "Voice input (record, it types what you say)"
-            : "Voice input (click to download Whisper Large-v3-Turbo, 574 MB)"}
-          disabled=${mic === "busy" || mic === "downloading"} onClick=${toggleMic}>
-          ${mic === "busy" || mic === "downloading" ? html`<${Icon} name="refresh" sm cls="loadbar__spin"/>` : html`<${Icon} name="mic"/>`}</button>
+        <span class="anchor mic-anchor" ref=${popWrap}>
+          <button type="button" class=${`icon-btn icon-btn--round mic-btn${mic === "recording" ? " is-recording" : ""}`}
+            aria-label=${mic === "recording" ? "Stop recording" : "Voice input"} aria-haspopup=${mic === "downloading" ? "dialog" : null}
+            aria-expanded=${micPrompt ? "true" : null}
+            title=${mic === "recording" ? "Stop recording" : S.stt && S.stt.ready ? "Voice input (record, it types what you say)"
+              : "Voice input (click to download Whisper Large-v3-Turbo, 574 MB)"}
+            disabled=${mic === "busy"} onClick=${toggleMic}>
+            ${mic === "downloading" && !micPrompt ? html`<svg class="mic-ring" viewBox="0 0 36 36" aria-hidden="true">
+              <circle class="mic-ring__track" cx="18" cy="18" r="15.9"/>
+              <circle class="mic-ring__fill" cx="18" cy="18" r="15.9" pathLength="100" stroke-dasharray=${`${micPct} 100`}/></svg>` : null}
+            ${mic === "busy" || mic === "downloading" && micPrompt ? html`<${Icon} name="refresh" sm cls="loadbar__spin"/>` : html`<${Icon} name="mic"/>`}</button>
+          ${micPrompt ? html`<div class="mic-pop" role="dialog" aria-label="Speech-to-text model">
+            <div class="mic-pop__head">Voice Model Required</div>
+            ${mic === "downloading"
+              ? html`<div class="mic-pop__dl">
+                  <div class="bar" role="progressbar" aria-valuenow=${micPct} aria-valuemin="0" aria-valuemax="100"
+                    aria-label=${`Downloading Whisper Large-v3-Turbo: ${micPct}%`}><span style=${`width:${micPct}%`}></span></div>
+                  <span class="mic-pop__dl-t" role="status">Downloading Whisper Large-v3-Turbo · ${micPct}%</span></div>`
+              : html`<button type="button" class="menu__item mic-pop__item" onClick=${downloadWhisper}>
+                  <${Icon} name="download" sm/><span class="menu__label">Whisper Large-v3-Turbo<span class="menu__hint">574 MB · once, on this PC</span></span></button>`}
+            <span class="mic-pop__caret" aria-hidden="true"></span>
+          </div>` : null}
+        </span>
         ${mic === "recording" ? html`<span class="mic-timer" role="status">${fmtMicTime(micSecs)}</span>` : null}
         ${mine ? html`<button type="button" class="send send--stop" aria-label="Stop the answer (Esc)" title="Stop (Esc)" onClick=${stopAnswer}>
                    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg></button>`
