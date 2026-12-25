@@ -213,6 +213,8 @@ class MegaBytesTest(unittest.TestCase):
         self.assertEqual(_mb_delta(0, 14 * 1024 * 1024 * 1024), 14 * 1024)
         self.assertEqual(_mb_delta(500 * 1024 * 1024, 10 * 1024 * 1024), 500)
         self.assertEqual(_mb_delta(-1024, None), 0)
+        # (and when reads are memcpy page faults, not ReadFile: private working set still climbs)
+        self.assertEqual(_mb_delta(0, 0, 11 * 1024 * 1024 * 1024), 11 * 1024)
 
     def test_resident_line_anchors_megabytes(self):
         p = new_load_progress()

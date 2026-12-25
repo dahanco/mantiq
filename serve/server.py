@@ -1322,11 +1322,20 @@ def _gguf_group_bytes(p: Path) -> int:
     return sum(sizes) if sizes else os.path.getsize(p)
 
 
-def _mb_delta(rss_delta: int, read_delta: int | None) -> int:
+def _mb_delta(rss_delta: int, read_delta: int | None, private_delta: int | None = None) -> int:
     """Megabytes the load has read in, from the engine process's own counters: its memory growth (the
-    arena path) or its disk reads (the from-GGUF path, whose RAM-tier copy trims the mapped source pages
-    as it pins new ones, so memory alone would sit still while gigabytes are copied)."""
-    return max(rss_delta or 0, read_delta or 0) // (1024 * 1024)
+    arena path), its disk reads (reads through the staging ring), or its private working set growth
+    (the from-GGUF RAM-tier copy: pinned pages accumulate while the mapped source pages are trimmed,
+    so total memory - RSS - sits still while gigabytes are copied into pinned RAM)."""
+    return max(rss_delta or 0, read_delta or 0, private_delta or 0) // (1024 * 1024)
+
+
+def _proc_priv(psutil_mod, proc) -> int | None:
+    """The process's private working set bytes (Windows: memory_full_info().private), or None."""
+    try:
+        return int(proc.memory_full_info().private)
+    except Exception:  # noqa: BLE001 - not offered here: the other counters carry the bar
+        return None
 
 
 def _mb_set(p: dict, mib: int) -> None:
@@ -1447,14 +1456,14 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
     total_mb = total_b // (1024 * 1024) if total_b else None
     if progress is not None and progress.get("state") == "loading" and total_mb:
         progress["mb_total"] = total_mb
-    base_rss = base_read = None
+    base_rss = base_read = base_priv = None
     try:
         import psutil as _psutil
     except Exception:  # noqa: BLE001 - no psutil: the bar keeps its stage shares
         _psutil = None
 
     def sample_mb():
-        nonlocal base_rss, base_read
+        nonlocal base_rss, base_read, base_priv
         if _psutil is None or not total_mb or proc_pid is None or progress is None \
                 or progress.get("state") != "loading":
             return
@@ -1468,13 +1477,15 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
                 read_b = proc.io_counters().read_bytes
             except Exception:  # noqa: BLE001 - no IO counters here: memory growth only
                 read_b = None
+            priv = _proc_priv(_psutil, proc)
         except Exception:  # noqa: BLE001 - the engine went away mid-sample: the last reading stands
             return
         if base_rss is None:
-            base_rss, base_read = rss, read_b
+            base_rss, base_read, base_priv = rss, read_b, priv
             return
         _mb_set(progress, _mb_delta(rss - base_rss, None if read_b is None or base_read is None
-                                    else read_b - base_read))
+                                    else read_b - base_read,
+                                    None if priv is None or base_priv is None else priv - base_priv))
 
     t0 = last = time.time()
     said = set()
@@ -2967,7 +2978,7 @@ class LlamaServerEngine:
         total_b = load_total_bytes(args)               # (the bar's megabytes, as in the native lane)
         if total_b:
             self.load_progress["mb_total"] = total_b // (1024 * 1024)
-        base_rss = base_read = None
+        base_rss = base_read = base_priv = None
         try:
             import psutil as _psutil
         except Exception:  # noqa: BLE001 - no psutil: stage shares only
@@ -2983,11 +2994,13 @@ class LlamaServerEngine:
                         read_b = proc.io_counters().read_bytes
                     except Exception:  # noqa: BLE001 - memory growth only
                         read_b = None
+                    priv = _proc_priv(_psutil, proc)
                     if base_rss is None:
-                        base_rss, base_read = rss, read_b
+                        base_rss, base_read, base_priv = rss, read_b, priv
                     else:
                         _mb_set(self.load_progress, _mb_delta(rss - base_rss,
-                                        None if read_b is None or base_read is None else read_b - base_read))
+                                        None if read_b is None or base_read is None else read_b - base_read,
+                                        None if priv is None or base_priv is None else priv - base_priv))
                 except Exception:  # noqa: BLE001 - the last reading stands
                     pass
             try:
