@@ -81,7 +81,14 @@ def model_path(model: str | None = None) -> tuple[Path, str]:
     explicit = str(model or "").strip().lower() in MODELS or "large-v3-turbo" in str(model or "").lower()
     if env and not explicit:                     # (an env-chosen model unless a specific one was named)
         return Path(env).expanduser(), name
-    return model_dir() / MODELS[name][0], name
+    p = model_dir() / MODELS[name][0]
+    if p.is_file():
+        return p, name
+    for other, (fname, _size) in MODELS.items():   # (whichever offered model is actually downloaded:
+        q = model_dir() / fname                    #  the mic prompt fetches q5_0, older pages asked full)
+        if q.is_file():
+            return q, other
+    return p, name
 
 
 def threads() -> int:
@@ -222,7 +229,7 @@ def transcribe(data: bytes, model: str | None = None, language: str | None = Non
     mpath, mname = model_path(model)
     if not mpath.is_file():
         raise FileNotFoundError(f"the speech model is not downloaded ({mpath.name}): "
-                                "Models page > Speech-to-text > Download it there")
+                                "click the mic button and choose Whisper Large-v3-Turbo to download it")
     wav_bytes, duration = wav_to_16k_mono(data)
     try:
         timeout = float(os.environ.get("MNTQ_WHISPER_TIMEOUT") or 600)

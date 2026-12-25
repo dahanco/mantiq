@@ -489,7 +489,7 @@ function Composer({center}) {
         const wav = await blobToWav16(new Blob(chunks, {type: mr.mimeType || "audio/webm"}));
         const fd = new FormData();
         fd.append("file", wav, "voice.wav");
-        fd.append("model", "whisper-large-v3-turbo");
+        fd.append("model", "whisper-large-v3-turbo-q5_0");
         const res = await fetch("v1/audio/transcriptions", {method: "POST", headers: headers(), body: fd});
         const j = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error((j.error && j.error.message) || `HTTP ${res.status}`);

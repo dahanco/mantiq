@@ -80,6 +80,20 @@ with open(prefix + ".json", "w") as f:
 '''
 
 
+class ModelPathTest(unittest.TestCase):
+    def test_falls_back_to_whichever_model_is_downloaded(self):
+        # (the mic prompt downloads q5_0; a request naming the full model must still find it)
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "ggml-large-v3-turbo-q5_0.bin").write_bytes(b"x")
+            with mock.patch.object(stt, "model_dir", return_value=Path(d)), \
+                    mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("MNTQ_WHISPER_MODEL", None)
+                p, name = stt.model_path("whisper-large-v3-turbo")
+                self.assertEqual(name, "large-v3-turbo-q5_0")
+                self.assertTrue(p.is_file())
+                self.assertTrue(stt.status()["ready"] or stt.cli_path() is None)
+
+
 class TranscribeTest(unittest.TestCase):
     def test_fake_cli_end_to_end_and_cleanup(self):
         with tempfile.TemporaryDirectory() as d:
