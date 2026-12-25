@@ -15,10 +15,11 @@ Two self-contained builds. Extract, then run `START-MNTQ.bat`.
 - **Engine warm-up.** After every load/reload, one tiny bounded generation faults in the prefill/decode kernels and experts, so the first real answer doesn't pay for them.
 - **Thinking effort defaults to Off** in new dashboard chats (a level picked in Settings still sticks per model).
 - **Faster Models page.** Model description no longer parses entire GGUF headers (~7× faster listing), and the page renders the last known list instantly while refreshing.
+- **Speech-to-text fix (assets replaced after first publish).** The mic recorded with the full-precision model's name while the prompt downloads q5_0, so transcription failed naming the full file; the page now requests q5_0 and the server falls back to whichever model is downloaded.
 
 `VERSION` is 2.5.0 in the main tree and both portable packages; the `MNTQ-BUILD.json` stamps are synced. Both portable binaries were rebuilt from this tree and embed 2.5.0; `release\_zip_verify.py` confirmed the embedded version, the package structure and the hashes below. The portable packages ship no `models_cfg` and no Whisper weights - models are added/downloaded on first start. The CUDA package's engine and vision encoder fatbins include native sm_120 code for Blackwell cards.
 
 | File | SHA-256 |
 | --- | --- |
-| `Mantiq-Portable-CPU.zip` | `D52EEF94EC1819EEC23C91285AC7CA50341107E563839C41AAEF4CB4F585CBAC` |
-| `Mantiq-Portable-CUDA.zip` | `1F355C8BE2A1147B491DC14133A26AED08F5841BB8C3FD867A3C400B797CDC1D` |
+| `Mantiq-Portable-CPU.zip` | `72024CC7AB4187131AF7ABB7CA3116D0B1896936A495A2936484BE2DCEBA489C` |
+| `Mantiq-Portable-CUDA.zip` | `E1DB3E5D7954F37A1FA8D77CE4F5934F57F0F51A2A2FCD08F48D67802785D021` |
