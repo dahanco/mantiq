@@ -6,12 +6,15 @@ and the graceful empty state with no model loaded.  Pure dicts in, no GPU or eng
     python -m unittest tests.test_memory_tiers -v     (from the repo root)
 """
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from serve.memory_tiers import GIB, build
+from serve.server import Service, StrataEngine
 
 NOW = 1_700_000_000.0
 ENG = {"experts": 10240, "vram_slots": 2485, "vram_gb": 3.0, "ram_slots": 4000, "ram_gb": 9.0,
@@ -130,6 +133,60 @@ class FillTest(unittest.TestCase):
         self.assertAlmostEqual(d["ram_bytes"] / GIB, 18.77 - 0.49 + 8.0 + 0.33, places=1)
         self.assertAlmostEqual(d["ssd_bytes"] / GIB, 60.2 - 2.14 - 0.49 - (18.77 - 0.49 + 8.0 + 0.33), places=1)
         self.assertAlmostEqual(mt["ram"]["tier_bytes"] / GIB, 26.61, places=1)
+
+    def test_from_gguf_resident_line_gives_ram_gb(self):
+        # (the from-GGUF lane's startup line - the Q6_K case that left the widget without a distribution:
+        # "8756 experts (20.13 GiB of 23.55) resident in RAM (14.34 GiB pinned)" - the resident figure is
+        # the RAM tier, and it is the GPU tiers' complement, so NOT ram_includes_vram)
+        log = (
+            "mntq generate: native pack: X experts (largest blob 2.58 MB), token embedding type 14 in "
+            "mapped host memory (398 MiB)\n"
+            "mntq generate: experts: 8756 experts (20.13 GiB of 23.55) resident in RAM (14.34 GiB pinned), "
+            "the rest read from the model file when routed\n"
+            "mntq generate: expert cache 181 slots, 0.41 GiB of VRAM; policy is\n"
+            "mntq generate: PLE table: 10.7 GiB warmed into the file cache (12.8 s)\n")
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "engine.log"
+            p.write_text(log, encoding="utf-8")
+            ns = SimpleNamespace(log_path=str(p), info={})
+            StrataEngine._context_cost(ns, 0)
+        self.assertAlmostEqual(ns.tier_facts["ram_gb"], 20.13, places=2)
+        self.assertNotIn("ram_includes_vram", ns.tier_facts)
+        self.assertAlmostEqual(ns.tier_facts["ple_ram_gb"], 10.7, places=2)
+        self.assertAlmostEqual(ns.tier_facts["emb_ram_gb"], 398 / 1024, places=3)
+
+    def _svc(self, weights_file=None, model_dir=None, spawn=None):
+        svc = object.__new__(Service)
+        svc.weights_file = weights_file
+        svc.model_dir = model_dir
+        svc.engine = SimpleNamespace(spawn=spawn)
+        return svc
+
+    def test_model_size_sums_split_gguf_shards(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "model-00001-of-00002.gguf").write_bytes(b"x" * 1000)
+            (d / "model-00002-of-00002.gguf").write_bytes(b"y" * 2000)
+            svc = self._svc(weights_file=d / "model-00001-of-00002.gguf")
+            self.assertEqual(svc._model_size_bytes(), 3000)
+
+    def test_model_size_sums_a_pack_directory(self):
+        # (a directory model - DS4/MM3 pack: no weights file, the spawn's --pack folder holds the shards)
+        with tempfile.TemporaryDirectory() as d:
+            pack = Path(d) / "pack"
+            pack.mkdir()
+            (pack / "model-00001-of-00002.safetensors").write_bytes(b"x" * 3000)
+            (pack / "model-00002-of-00002.safetensors").write_bytes(b"y" * 4000)
+            (pack / "config.json").write_bytes(b"{}")
+            svc = self._svc(model_dir=Path(d), spawn=("exe", ["--pack", str(pack)], None, None, {}))
+            self.assertEqual(svc._model_size_bytes(), 7002)
+
+    def test_model_size_resolves_relative_spawn_paths(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "model.gguf").write_bytes(b"x" * 1234)
+            svc = self._svc(model_dir=d, spawn=("exe", ["--native", "model.gguf"], str(d), None, {}))
+            self.assertEqual(svc._model_size_bytes(), 1234)
 
     def test_no_model_loaded_is_an_empty_state(self):
         mt = build({}, None, None, HW, None, loaded=False, now=NOW)

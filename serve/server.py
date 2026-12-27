@@ -1323,6 +1323,38 @@ def _gguf_group_bytes(p: Path) -> int:
     return sum(sizes) if sizes else os.path.getsize(p)
 
 
+def _model_file_bytes(p: Path) -> int:
+    """One model file's bytes, every shard of it: a split GGUF's group (_gguf_group_bytes), a split
+    safetensors-style set (`model-00001-of-00002.safetensors`) summed the same way, else the file itself."""
+    if p.suffix.lower() == ".gguf":
+        return _gguf_group_bytes(p)
+    m = re.match(r"^(.*-)(\d+)-of-(\d+)(\..*)$", p.name)
+    if m:
+        sibs = list(p.parent.glob(f"{m.group(1)}*-of-{m.group(3)}{m.group(4)}"))
+        total = 0
+        for s in sibs:
+            try:
+                total += s.stat().st_size
+            except OSError:
+                pass
+        if total:
+            return total
+    return os.path.getsize(p)
+
+
+def _dir_total_bytes(d: Path) -> int | None:
+    """Every file under a model/pack folder (EXL3/safetensors shards, experts.bin, dense weights; the
+    tokenizer and configs beside them are negligible): the folder's total, or None when it holds nothing."""
+    total = 0
+    for root, _dirs, files in os.walk(d):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total or None
+
+
 def _mb_delta(rss_delta: int, read_delta: int | None, private_delta: int | None = None) -> int:
     """Megabytes the load has read in, from the engine process's own counters: its memory growth (the
     arena path), its disk reads (reads through the staging ring), or its private working set growth
@@ -1711,6 +1743,14 @@ class StrataEngine:
         if loaded and "ram_gb" not in self.info:
             facts["ram_gb"] = float(loaded[-1].group(1)) * (1.0 if loaded[-1].group(2) == "GiB" else 1e9 / 2**30)
             facts["ram_includes_vram"] = 1   # (the arena holds every expert; the VRAM cache holds copies of some)
+        # the from-GGUF lane's resident tier ("8756 experts (20.13 GiB of 23.55) resident in RAM (14.34 GiB
+        # pinned)"): the first figure is the arena's resident bytes - the complement of the GPU tiers, so
+        # NOT ram_includes_vram. Without it a from-GGUF model has no ram_gb and no distribution at all.
+        resident = list(re.finditer(
+            r"experts: \d+ experts \(([\d.]+) (GiB|GB) of [\d.]+\) resident in RAM", text))
+        if resident and "ram_gb" not in facts and "ram_gb" not in self.info:
+            facts["ram_gb"] = float(resident[-1].group(1)) * \
+                (1.0 if resident[-1].group(2) == "GiB" else 1e9 / 2**30)
         weights = sum(float(m.group(1)) / (1024 if m.group(2) == "MiB" else 1)
                       for m in re.finditer(r"([\d.]+) (MiB|GiB|GB) of weights(?: loaded|\s*$)", text, re.M))
         if weights:
@@ -5001,21 +5041,56 @@ class Service:
         return str(p) if p else None
 
     def _model_size_bytes(self) -> int | None:
-        """The model file's total size (every shard of a split GGUF, else load_total_bytes' files), for the
-        Monitor's tiering widget: cached per path, since /metrics polls it every second and the loaded
-        model's files do not change.  None when no file is named (the mock engine, a remote folder)."""
+        """The loaded model's total size in bytes, for the Monitor's tiering widget: cached per path,
+        since /metrics polls it every second and the loaded model's files do not change.  Resolved from
+        every place a config can name its weights, in order: the recorded weights file (a split GGUF's
+        whole shard group), the engine spawn's file flags (--native/--gguf/-m/--model, split groups
+        included), its --pack folder (a directory model's every file: EXL3/safetensors shards,
+        experts.bin), and finally the model folder (load_total_bytes' files, else its GGUFs).  Relative
+        paths resolve against the engine's working directory.  None when nothing is named (the mock)."""
         key = self.model_file()
         hit = getattr(self, "_model_bytes_cache", None)
         if hit and hit[0] == key:
             return hit[1]
         size = None
+        args, cwd = [], None
+        spawn = getattr(getattr(self, "engine", None), "spawn", None)
+        if spawn and len(spawn) > 1:
+            args = [str(a) for a in spawn[1] or []]
+            cwd = spawn[2] if len(spawn) > 2 else None
+
+        def located(raw):
+            p = Path(raw)
+            return p if p.is_absolute() or not cwd else Path(cwd) / p
+
+        def flag_value(name):
+            return args[args.index(name) + 1] if name in args[:-1] else None
+
         try:
-            if self.weights_file:
-                size = _gguf_group_bytes(Path(self.weights_file))
-            elif self.model_dir:
+            files = [self.weights_file] + [flag_value(n) for n in ("--native", "--gguf", "-m", "--model")]
+            for raw in files:
+                if not raw:
+                    continue
+                p = located(raw)
+                if p.is_dir():
+                    size = _dir_total_bytes(p)
+                elif p.is_file():
+                    size = _model_file_bytes(p)
+                if size:
+                    break
+            if not size:
+                pack = flag_value("--pack") or flag_value("--glm-pack")
+                if pack:
+                    d = located(pack)
+                    size = _dir_total_bytes(d) if d.is_dir() else \
+                        (_model_file_bytes(d) if d.is_file() else None)
+            if not size and self.model_dir:
                 d = Path(self.model_dir)
-                size = load_total_bytes(["--pack", str(d)]) or \
-                    (sum(p.stat().st_size for p in d.glob("*.gguf")) or None)
+                if d.is_file():
+                    size = _model_file_bytes(d)
+                elif d.is_dir():
+                    size = load_total_bytes(["--pack", str(d)]) or \
+                        (sum(p.stat().st_size for p in d.glob("*.gguf")) or None)
         except (OSError, ValueError):
             size = None
         self._model_bytes_cache = (key, size)
