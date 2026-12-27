@@ -117,12 +117,24 @@ def build(engine_info, stat, gpu_map, hardware, model_bytes, loaded, now):
     elif model_bytes and vram_gb is not None and ram_gb is not None:
         vb, rb = _bytes(vram_gb), _bytes(ram_gb)
         static = vram["static_bytes"] or 0
+        # (the arena lane's ram_gb is every expert, VRAM-cache copies included: the RAM-resident share is
+        # the arena less the cache; the PLE table warmed into the file cache is resident in RAM too -
+        # neither belongs in the SSD remainder)
+        if eng.get("ram_includes_vram"):
+            rb = max(0, rb - vb)
+        rb += _bytes(_num(eng, "ple_ram_gb")) or 0
         db = max(0, model_bytes - vb - rb - static)
-        distribution = {"basis": "file", "total_bytes": vb + rb + db + static,
+        distribution = {"basis": "file", "total_bytes": model_bytes,
                         "vram_bytes": vb + static, "ram_bytes": rb, "ssd_bytes": db}
     if distribution:
         for k in ("vram", "ram", "ssd"):
             distribution[f"{k}_pct"] = _pct(distribution[f"{k}_bytes"], distribution["total_bytes"])
+        if distribution["basis"] == "file":
+            # (the widget's RAM tier is what of the model is resident in RAM: the distribution's RAM
+            # share, plus a streamed KV cache's pinned RAM when there is one)
+            ram["tier_bytes"] = distribution["ram_bytes"] + (kv_ram_bytes or 0)
+            ram["tier_pct_of_system"] = _pct(ram["tier_bytes"], ram["system_total_bytes"])
+    ram["ple_bytes"] = _bytes(_num(eng, "ple_ram_gb"))
 
     ssd_bytes = _bytes(disk_gb) if disk_gb is not None else (distribution or {}).get("ssd_bytes")
     disk_mb_tok, tok_s = _num(stat, "disk_mb"), _num(stat, "tok_s")

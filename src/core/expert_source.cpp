@@ -2280,27 +2280,34 @@ bool GgufExpertSource::make_resident(const std::vector<std::pair<int32_t, int32_
     if (arena_ != nullptr) { err = "GgufExpertSource: the resident arena is already made"; return false; }
     const auto& lay = strata::kernels::cpu::expert_layout();
     // ---- the budget: this PC's available RAM less a headroom for the OS and the page cache the other experts and
-    // the n-gram rows are read through (12% of the RAM, at least 6 GiB); MNTQ_EXPERT_RAM_GB caps it
+    // the n-gram rows are read through (12% of the RAM, at least 6 GiB); MNTQ_EXPERT_RAM_GB bounds it both ways
+    // (below): an explicit budget is a target the tier rises to, not only a cap it falls to.
     uint64_t avail = 0, headroom = 0;
     uint64_t room = expert_ram_room(&avail, &headroom, direct_);
+    const uint64_t total = total_memory_bytes();
+    uint64_t margin = std::max<uint64_t>(2ull << 30, total / 100 * 6);
+    if (const char* v = std::getenv("MNTQ_EXPERT_HEADROOM_GB")) {   // (the same override expert_ram_room honours)
+        const double gb = std::atof(v);
+        if (gb >= 0.0) margin = (uint64_t) (gb * 1073741824.0);
+    }
+    const uint64_t phys = avail > margin ? avail - margin : 0;   // (RAM genuinely free, the OS margin kept)
     if (budget > 0) {
         // The caller named what it wants held - the experts no GPU does.  The tiers are a ladder: VRAM, then RAM,
         // then the SSD.  When that whole leftover set fits in the RAM that is genuinely free - a margin for the OS
         // and the engine, no page cache - the tier takes it all, so no expert is ever read from the file.  When it
         // does not fit, the conservative room stands: the page cache the leftover experts stream through is worth
         // more than a few more pinned blobs.
-        const uint64_t total = total_memory_bytes();
-        uint64_t margin = std::max<uint64_t>(2ull << 30, total / 100 * 6);
-        if (const char* v = std::getenv("MNTQ_EXPERT_HEADROOM_GB")) {   // (the same override expert_ram_room honours)
-            const double gb = std::atof(v);
-            if (gb >= 0.0) margin = (uint64_t) (gb * 1073741824.0);
-        }
-        const uint64_t phys = avail > margin ? avail - margin : 0;
         room = budget <= phys ? budget : std::min(room, budget);
     }
     if (const char* v = std::getenv("MNTQ_EXPERT_RAM_GB")) {
         const double gb = std::atof(v);
-        if (gb >= 0.0) room = std::min<uint64_t>(room, (uint64_t) (gb * 1073741824.0));
+        if (gb >= 0.0) {
+            const uint64_t cap = (uint64_t) (gb * 1073741824.0);
+            // (an explicit budget the conservative room cannot reach rises to it - never past the RAM that is
+            // genuinely free less the margin above, so the OS keeps its working room either way)
+            const uint64_t raised = std::min(cap, phys ? phys : cap);
+            room = raised > room ? raised : std::min(room, cap);
+        }
     }
     // ---- the pairs, in order, while they fit; then laid out grouped by layer (one registration slice per layer).  A
     // reservation the OS refuses (Windows' commit limit: RAM + page file) is tried again at 3/4, 1/2, 1/4 of the room,

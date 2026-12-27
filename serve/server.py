@@ -1710,10 +1710,16 @@ class StrataEngine:
         loaded = list(re.finditer(r"\bloaded ([\d.]+) (GiB|GB) at [\d.]+", text))
         if loaded and "ram_gb" not in self.info:
             facts["ram_gb"] = float(loaded[-1].group(1)) * (1.0 if loaded[-1].group(2) == "GiB" else 1e9 / 2**30)
+            facts["ram_includes_vram"] = 1   # (the arena holds every expert; the VRAM cache holds copies of some)
         weights = sum(float(m.group(1)) / (1024 if m.group(2) == "MiB" else 1)
                       for m in re.finditer(r"([\d.]+) (MiB|GiB|GB) of weights(?: loaded|\s*$)", text, re.M))
         if weights:
             facts["static_gb"] = round(weights, 3)
+        # the PLE table warmed into the file cache (--ple-io ram): those pages are resident in RAM, so the
+        # tiering widget counts them in the RAM tier, not in the SSD remainder (serve/memory_tiers.py)
+        ple = list(re.finditer(r"PLE table: ([\d.]+) (GiB|GB) warmed into the file cache", text))
+        if ple:
+            facts["ple_ram_gb"] = float(ple[-1].group(1)) * (1.0 if ple[-1].group(2) == "GiB" else 1e9 / 2**30)
         if facts:
             self.tier_facts = facts
 

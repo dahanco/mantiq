@@ -102,6 +102,21 @@ class FillTest(unittest.TestCase):
         self.assertEqual(d["ssd_bytes"], 13 * GIB - int(round(1.67 * GIB)) - int(round(6.89 * GIB))
                          - int(round(1.54 * GIB)))
 
+    def test_ple_and_arena_copies_are_not_counted_as_ssd(self):
+        # (the Qwen arena lane: the arena holds every expert incl. the VRAM cache's copies, and the
+        # PLE table is warmed into the file cache - resident in RAM.  Model 19.8 GiB: static 1.54 +
+        # VRAM cache 1.67 + arena-only RAM 5.22 + PLE 10.7 leaves ~0.67 GiB genuinely elsewhere)
+        eng = {"experts": 10240, "vram_slots": 2483, "vram_gb": 1.67, "ram_gb": 6.89,
+               "ram_includes_vram": 1, "static_gb": 1.54, "ple_ram_gb": 10.7, "engine_kind": "qwen"}
+        mt = build(eng, None, None, HW, model_bytes=round(19.8 * GIB), loaded=True, now=NOW)
+        d = mt["distribution"]
+        self.assertEqual(d["basis"], "file")
+        self.assertEqual(d["total_bytes"], round(19.8 * GIB))
+        self.assertAlmostEqual(d["ram_bytes"] / GIB, 6.89 - 1.67 + 10.7, places=1)
+        self.assertAlmostEqual(d["ssd_bytes"] / GIB, 19.8 - 1.54 - 1.67 - (6.89 - 1.67 + 10.7), places=1)
+        self.assertAlmostEqual(mt["ram"]["tier_bytes"] / GIB, 15.92, places=1)
+        self.assertEqual(mt["ram"]["ple_bytes"], int(round(10.7 * GIB)))
+
     def test_no_model_loaded_is_an_empty_state(self):
         mt = build({}, None, None, HW, None, loaded=False, now=NOW)
         self.assertFalse(mt["loaded"])
