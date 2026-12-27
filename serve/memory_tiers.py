@@ -122,7 +122,7 @@ def build(engine_info, stat, gpu_map, hardware, model_bytes, loaded, now):
         # neither belongs in the SSD remainder)
         if eng.get("ram_includes_vram"):
             rb = max(0, rb - vb)
-        rb += _bytes(_num(eng, "ple_ram_gb")) or 0
+        rb += (_bytes(_num(eng, "ple_ram_gb")) or 0) + (_bytes(_num(eng, "emb_ram_gb")) or 0)
         db = max(0, model_bytes - vb - rb - static)
         distribution = {"basis": "file", "total_bytes": model_bytes,
                         "vram_bytes": vb + static, "ram_bytes": rb, "ssd_bytes": db}
@@ -135,6 +135,7 @@ def build(engine_info, stat, gpu_map, hardware, model_bytes, loaded, now):
             ram["tier_bytes"] = distribution["ram_bytes"] + (kv_ram_bytes or 0)
             ram["tier_pct_of_system"] = _pct(ram["tier_bytes"], ram["system_total_bytes"])
     ram["ple_bytes"] = _bytes(_num(eng, "ple_ram_gb"))
+    ram["emb_bytes"] = _bytes(_num(eng, "emb_ram_gb"))
 
     ssd_bytes = _bytes(disk_gb) if disk_gb is not None else (distribution or {}).get("ssd_bytes")
     disk_mb_tok, tok_s = _num(stat, "disk_mb"), _num(stat, "tok_s")

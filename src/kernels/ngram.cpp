@@ -7,6 +7,7 @@
 #include "strata/ngram/ple_reader.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 #include <stdexcept>
@@ -279,19 +280,37 @@ bool PleTable::warm(std::string& err) {
     // Do not warm a table that will not fit beside the expert arena: the process would page the arena's own hot
     // rows and lose more than the gather costs. The 1 GiB is the OS/process working room (2 GiB refused the warm
     // on a 32 GB box whose serve mode had 12.2 GiB free against a 10.7 GiB table).
+    //
+    // Manual tiering overrides the refusal, not the headroom: when MNTQ_EXPERT_RAM_GB names a budget that
+    // covers the table plus a 2 GiB OS headroom, the user has asked for the table resident, so the warm
+    // proceeds even though ulAvailPhys (free + standby) is short of the table - the faulted file pages evict
+    // other standby pages first, and only the 2 GiB headroom is kept inviolate. A budget too small for the
+    // table (or no budget) keeps the conservative refusal above.
     {
         MEMORYSTATUSEX st{};
         st.dwLength = sizeof st;
         const uint64_t avail = GlobalMemoryStatusEx(&st) ? (uint64_t) st.ullAvailPhys : 0;
-        if (avail != 0 && avail < need + (1ull << 30)) {
+        uint64_t budget = 0;
+        if (const char* v = std::getenv("MNTQ_EXPERT_RAM_GB")) {
+            const double gb = std::atof(v);
+            if (gb >= 0.0) budget = (uint64_t) (gb * 1073741824.0);
+        }
+        const uint64_t headroom = budget ? (2ull << 30) : (1ull << 30);
+        const bool forced = budget >= need + headroom && avail >= headroom;
+        if (avail != 0 && avail < need + headroom && !forced) {
             impl_->mode = PleIo::Mmap;   // keep the mapping's per-token prefetch
-            char buf[192];
+            char buf[224];
             std::snprintf(buf, sizeof buf,
-                          "only %.1f GiB free, the table needs %.1f GiB + 1 GiB; keeping the mapping",
-                          (double) avail / (1024.0 * 1024.0 * 1024.0), (double) need / (1024.0 * 1024.0 * 1024.0));
+                          "only %.1f GiB free, the table needs %.1f GiB + %.1f GiB; keeping the mapping",
+                          (double) avail / (1024.0 * 1024.0 * 1024.0), (double) need / (1024.0 * 1024.0 * 1024.0),
+                          (double) headroom / (1024.0 * 1024.0 * 1024.0));
             err = buf;
             return false;
         }
+        if (forced && avail < need + headroom)
+            std::fprintf(stderr, "mntq generate: PLE table: warming %.1f GiB into the file cache on the "
+                                 "explicit RAM budget (%.1f GiB free)\n",
+                         (double) need / (1024.0 * 1024.0 * 1024.0), (double) avail / (1024.0 * 1024.0 * 1024.0));
     }
 #endif
     const auto t0 = std::chrono::steady_clock::now();

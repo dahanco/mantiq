@@ -1720,6 +1720,10 @@ class StrataEngine:
         ple = list(re.finditer(r"PLE table: ([\d.]+) (GiB|GB) warmed into the file cache", text))
         if ple:
             facts["ple_ram_gb"] = float(ple[-1].group(1)) * (1.0 if ple[-1].group(2) == "GiB" else 1e9 / 2**30)
+        # the native token embedding is pinned in host memory (its startup line's MiB): RAM-resident too
+        emb = list(re.finditer(r"token embedding type \d+ in mapped host memory \(([\d.]+) MiB\)", text))
+        if emb:
+            facts["emb_ram_gb"] = float(emb[-1].group(1)) / 1024
         if facts:
             self.tier_facts = facts
 
