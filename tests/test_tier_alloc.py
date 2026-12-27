@@ -126,6 +126,16 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(out["manual_vram_target_gb"], 7.68)       # (96% of the 8 GB card)
         self.assertEqual(out["manual_ram_target_gb"], 30.72)       # (96% of 32 GB)
 
+    def test_manual_save_replaces_stale_env_aliases(self):
+        cfg = _qwen_cfg()
+        cfg["env"] = {"MNTQ_SERVE_FREE_FLOOR_MIB": "9999", "MNTQ_EXPERT_RAM_GB": "3"}
+        out = self._apply(cfg, tier_mode="manual", manual_vram_target_gb=7.5, manual_ram_target_gb=10.5)
+        env = out["env"]
+        floors = {k: v for k, v in env.items() if "SERVE_FREE_FLOOR" in k}
+        self.assertEqual(floors, {"STRATA_SERVE_FREE_FLOOR_MIB": str(round((8.0 - 7.5) * 1024))})
+        self.assertEqual(env["MNTQ_EXPERT_RAM_GB"], "10.5")
+        self.assertNotIn("STRATA_EXPERT_RAM_GB", env)
+
     def test_manual_needs_a_vram_target(self):
         with self.assertRaises(ValueError):
             self._apply(_qwen_cfg(), tier_mode="manual", manual_vram_target_gb="",

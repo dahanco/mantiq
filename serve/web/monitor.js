@@ -305,13 +305,15 @@ function MemoryTiers({m}) {
   const vFloor = Math.max(0.5, ((vram.static_bytes || 0) + (vram.kv_bytes || 0)) / GIB);
   const r1 = (x) => Math.round(x * 10) / 10;
   const savedManual = mt.tier_mode === "manual";
-  // the live allocations Auto is actually using right now (the bars' headline figures), clamped to the
-  // sliders' safe bounds: VRAM used on the card, system RAM used on the machine
+  // the live allocations Auto is actually using right now, clamped to the sliders' safe bounds: VRAM
+  // used on the card, and the model's RAM tier allocation (its resident experts) - NEVER total system
+  // RAM used (the ~29 GB the OS and everything else hold), which is not the model's tier at all
   const liveSeed = () => {
     const clamp = (x, lo, hi) => String(r1(Math.min(hi ?? x, Math.max(lo, x))));
+    const tierGb = ram.tier_bytes ? ram.tier_bytes / GIB : dist ? dist.ram_bytes / GIB : null;
     return {
       vram: clamp(vram.used_bytes ? vram.used_bytes / GIB : vMax ? vMax * 0.94 : 7.5, vFloor, vMax),
-      ram: clamp(ram.system_used_bytes ? ram.system_used_bytes / GIB : rMax ? Math.min(12, rMax) : 12, 0, rMax)};
+      ram: clamp(tierGb ?? (rMax ? Math.min(12, rMax) : 12), 0, rMax)};
   };
   // seed: the saved manual targets only when the server is already running manual; from Auto, the live
   // allocations above - never a stale manual_* left in the config from an earlier manual spell
@@ -407,6 +409,7 @@ function MemoryTiers({m}) {
         onChange=${(v2) => {
           if (busy || !mt.loaded) return;
           setOpen(true); setErr("");
+          if (v2 === d.mode) return;   // (Seg fires onClick even for the selected choice: never reseed an edit)
           // (Auto -> Manual starts from what Auto is using right now, freshly read - not an earlier draft)
           if (v2 === "manual" && !savedManual) setDraft({mode: "manual", ...liveSeed()});
           else edit({mode: v2});

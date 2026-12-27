@@ -1148,7 +1148,10 @@ def apply(cfg: dict, settings: dict) -> dict:
         set_args, set_env, _drop = tier_alloc.manual_flags(fam, clamped)
         for name, value in set_args.items():
             args = set_flag(args, name, value)
-        env_final.update(set_env)
+        for name, value in set_env.items():   # (both names out first: a stale alias must not survive beside the new value)
+            for alias in mntq_names.both_names(name):
+                env_final.pop(alias, None)
+            env_final[name] = value
         out["tier_mode"] = "manual"
         out["manual_vram_target_gb"] = clamped["vram_gb"]
         if clamped["ram_gb"] is not None:
