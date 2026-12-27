@@ -194,6 +194,10 @@ def provider_config(harness: str, target: ConnectTarget) -> dict:
             "api_key": target.api_key,
             "name": "Mantiq (local)",
             "default_model": target.model,
+            # (Hermes sends a session-affinity header only when the entry declares one - this is the
+            # name Mantiq's session ledger recognizes (serve/sessioncache.py), so a tool-paused
+            # conversation's checkpoints stay pinned and its turns predict/mount as one session)
+            "session_affinity_header": "x-opencode-session",
             "models": [{"id": target.model, "context_length": target.context}],
         }}}
     raise ValueError(f"unknown harness {harness!r}: expected one of {', '.join(SUPPORTED_HARNESSES)}")

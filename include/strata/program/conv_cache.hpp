@@ -71,10 +71,17 @@ inline bool prefix_hash_in(const std::vector<T>& ids, const uint64_t* keep, size
 /// The index in `stamps` of the chain item to drop once the chain holds more than `cap` items.  `stamps`
 /// are the items' last-use stamps; the caller owns the chain and erases the returned index.  Pure and
 /// deterministic so the scenarios can be walked by hand.
+///
+/// The two SHORTEST checkpoints are pinned (the root at 0 and the next at 1 - in practice the first
+/// periodic checkpoint inside the stable prefix): a prompt that diverges inside a volatile system-prompt
+/// tier (an agent harness rewriting its memory/skills block mid-system every turn) can mount neither the
+/// root (saved after that tier) nor the seam, but an early periodic checkpoint still matches its prefix
+/// exactly - and LRU would otherwise rotate precisely those early points away first.  With a budget
+/// below four slots there is no room to pin two and keep a leaf apart, so only the root stays pinned.
 inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap) {
-    if (cap < 2 || n < 2) return 0;   // no room for root and leaf: the pin is off, the oldest leaves
-    size_t v = 1;                     // the root (0) is pinned; least recent use among the rest
-    for (size_t i = 2; i < n; ++i)
+    if (cap < 4 || n < 3) return cap < 2 || n < 2 ? 0 : 1;   // tight budget: root-only pin (the old rule)
+    size_t v = 2;                     // the two shortest (0, 1) are pinned; least recent use among the rest
+    for (size_t i = 3; i < n; ++i)
         if (stamps[i] < stamps[v]) v = i;
     return v;
 }
@@ -91,7 +98,7 @@ inline size_t eviction_victim(const uint64_t* stamps, const uint64_t* hashes,
             if (hashes[i] == keep[j]) return true;
         return false;
     };
-    const size_t first = (cap >= 2 && n >= 2) ? 1 : 0;   // the root stays pinned, as above
+    const size_t first = cap >= 4 && n >= 3 ? 2 : (cap >= 2 && n >= 2) ? 1 : 0;   // two shortest pinned, as above
     size_t v = SIZE_MAX;
     for (size_t i = first; i < n; ++i)
         if (!protected_item(i) && (v == SIZE_MAX || stamps[i] < stamps[v])) v = i;

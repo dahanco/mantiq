@@ -30,7 +30,8 @@ from collections import OrderedDict
 # Agent session headers, in priority order (llm-d agent-identity's list, plus
 # the x-llm-d-session-id convention any client can send deliberately).
 SESSION_HEADERS = ("x-claude-code-session-id", "x-session-affinity", "x-opencode-session-id",
-                   "x-llm-d-session-id", "session-id", "session_id")
+                   "x-opencode-session", "x-hermes-session-id", "x-llm-d-session-id",
+                   "session-id", "session_id")
 MAX_IDENTITY_CHARS = 256
 
 

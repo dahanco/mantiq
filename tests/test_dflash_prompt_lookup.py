@@ -109,6 +109,24 @@ class PromptLookupIndependenceTest(unittest.TestCase):
         self.assertNotIn("--dflash", rel)
 
 
+class HermesAffinityTest(unittest.TestCase):
+    def test_hermes_fragment_declares_session_affinity_header(self):
+        # Hermes only sends a session header when the provider entry opts in by NAME
+        # (get_custom_provider_session_affinity_header); without it Mantiq's ledger sees every
+        # turn as anonymous and cannot pin the paused session's checkpoints (keep=).
+        from mantiq_core.connect import ConnectTarget, provider_config
+
+        frag = provider_config("hermes", ConnectTarget("http://127.0.0.1:7711/v1", "qwen4exp", 131072))
+        entry = frag["providers"]["mantiq"]
+        self.assertEqual(entry["session_affinity_header"], "x-opencode-session")
+
+    def test_sessioncache_recognizes_hermes_and_opencode_headers(self):
+        from serve.sessioncache import resolve_identity
+
+        self.assertEqual(resolve_identity({"x-opencode-session": "abc"}), ("abc", "x-opencode-session"))
+        self.assertEqual(resolve_identity({"X-Hermes-Session-Id": "xyz"}), ("xyz", "x-hermes-session-id"))
+
+
 class RefreshSpawnTest(unittest.TestCase):
     def test_spawn_refreshes_args_and_env_from_the_written_config(self):
         # the reload after a drafter switch reuses engine.spawn: it must carry the NEW config's flags,
