@@ -268,7 +268,7 @@ void PleTable::close() {
 
 bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
 PleIo PleTable::mode() const { return impl_->mode; }
-bool PleTable::warm(std::string& err) {
+bool PleTable::warm(std::string& err, uint64_t already_allocated) {
     if (impl_->data == nullptr) {
         err = "the PLE table has no mapping to warm";
         return false;
@@ -276,6 +276,7 @@ bool PleTable::warm(std::string& err) {
     // One read a page: the fault brings the whole 4 KiB page in, and the mapping's pages are the file cache, so
     // the resident cost is the table once (a copy doubled it and made cublasCreate fail on this 32 GB box).
     const uint64_t need = impl_->n_rows * (uint64_t) impl_->row_bytes;
+    uint64_t warm_bytes = need;   // (the prefix actually faulted in; the full table unless the budget below cuts it)
 #if defined(_WIN32)
     // Do not warm a table that will not fit beside the expert arena: the process would page the arena's own hot
     // rows and lose more than the gather costs. The 1 GiB is the OS/process working room (2 GiB refused the warm
@@ -284,8 +285,13 @@ bool PleTable::warm(std::string& err) {
     // Manual tiering overrides the refusal, not the headroom: when MNTQ_EXPERT_RAM_GB names a budget that
     // covers the table plus a 2 GiB OS headroom, the user has asked for the table resident, so the warm
     // proceeds even though ulAvailPhys (free + standby) is short of the table - the faulted file pages evict
-    // other standby pages first, and only the 2 GiB headroom is kept inviolate. A budget too small for the
-    // table (or no budget) keeps the conservative refusal above.
+    // other standby pages first, and only the 2 GiB headroom is kept inviolate.
+    //
+    // When the budget cannot cover the whole table (a 35 GiB+ PLE on a 32 GB box), warming nothing was the
+    // wrong answer: warm the prefix the remaining budget allows - budget less what the caller already holds
+    // in RAM (`already_allocated`: the expert arena and the pinned embedding) - gated on at least the 2 GiB
+    // headroom being free to start. Rows are hashed across the whole table, so a prefix is a partial cache,
+    // not a partial semantics: the rest still faults on demand through the mapping.
     {
         MEMORYSTATUSEX st{};
         st.dwLength = sizeof st;
@@ -298,14 +304,26 @@ bool PleTable::warm(std::string& err) {
         const uint64_t headroom = budget ? (2ull << 30) : (1ull << 30);
         const bool forced = budget >= need + headroom && avail >= headroom;
         if (avail != 0 && avail < need + headroom && !forced) {
-            impl_->mode = PleIo::Mmap;   // keep the mapping's per-token prefetch
-            char buf[224];
-            std::snprintf(buf, sizeof buf,
-                          "only %.1f GiB free, the table needs %.1f GiB + %.1f GiB; keeping the mapping",
-                          (double) avail / (1024.0 * 1024.0 * 1024.0), (double) need / (1024.0 * 1024.0 * 1024.0),
-                          (double) headroom / (1024.0 * 1024.0 * 1024.0));
-            err = buf;
-            return false;
+            const uint64_t remaining = budget > already_allocated ? budget - already_allocated : 0;
+            uint64_t partial = budget && avail >= headroom ? std::min(need, remaining) : 0;
+            partial &= ~uint64_t(4095);   // (whole pages only: the touch loop's granularity)
+            if (partial >= (64ull << 20)) {
+                warm_bytes = partial;
+                std::fprintf(stderr, "mntq generate: PLE table: warming %.2f GiB of %.2f GiB (prefix) on the "
+                                     "explicit RAM budget (%.1f GiB free)\n",
+                             (double) warm_bytes / (1024.0 * 1024.0 * 1024.0),
+                             (double) need / (1024.0 * 1024.0 * 1024.0),
+                             (double) avail / (1024.0 * 1024.0 * 1024.0));
+            } else {
+                impl_->mode = PleIo::Mmap;   // keep the mapping's per-token prefetch
+                char buf[224];
+                std::snprintf(buf, sizeof buf,
+                              "only %.1f GiB free, the table needs %.1f GiB + %.1f GiB; keeping the mapping",
+                              (double) avail / (1024.0 * 1024.0 * 1024.0), (double) need / (1024.0 * 1024.0 * 1024.0),
+                              (double) headroom / (1024.0 * 1024.0 * 1024.0));
+                err = buf;
+                return false;
+            }
         }
         if (forced && avail < need + headroom)
             std::fprintf(stderr, "mntq generate: PLE table: warming %.1f GiB into the file cache on the "
@@ -320,18 +338,24 @@ bool PleTable::warm(std::string& err) {
     {
         constexpr uint64_t kChunk = 64ull << 20;
         std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
-        ranges.reserve((size_t) (need / kChunk) + 1);
-        for (uint64_t off = 0; off < need; off += kChunk)
-            ranges.push_back({(PVOID) (impl_->data + off), (SIZE_T) std::min<uint64_t>(kChunk, need - off)});
+        ranges.reserve((size_t) (warm_bytes / kChunk) + 1);
+        for (uint64_t off = 0; off < warm_bytes; off += kChunk)
+            ranges.push_back({(PVOID) (impl_->data + off), (SIZE_T) std::min<uint64_t>(kChunk, warm_bytes - off)});
         if (!ranges.empty()) (void) PrefetchVirtualMemory(GetCurrentProcess(), ranges.size(), ranges.data(), 0);
     }
 #endif
     volatile uint8_t sink = 0;
-    for (uint64_t off = 0; off < need; off += 4096) sink = (uint8_t) (sink ^ impl_->data[off]);
+    for (uint64_t off = 0; off < warm_bytes; off += 4096) sink = (uint8_t) (sink ^ impl_->data[off]);
     (void) sink;
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "mntq generate: PLE table: %.1f GiB warmed into the file cache (%.1f s)\n",
-                 (double) need / (1024.0 * 1024.0 * 1024.0), secs);
+    if (warm_bytes < need)
+        std::fprintf(stderr, "mntq generate: PLE table: %.2f GiB of %.2f GiB partially warmed into the file "
+                             "cache (%.1f s)\n",
+                     (double) warm_bytes / (1024.0 * 1024.0 * 1024.0), (double) need / (1024.0 * 1024.0 * 1024.0),
+                     secs);
+    else
+        std::fprintf(stderr, "mntq generate: PLE table: %.1f GiB warmed into the file cache (%.1f s)\n",
+                     (double) need / (1024.0 * 1024.0 * 1024.0), secs);
     err.clear();
     return true;
 }

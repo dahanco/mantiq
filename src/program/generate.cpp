@@ -7244,7 +7244,13 @@ int main(int argc, char** argv) {
     // measured useless: the arena's own load evicted the pages before the first token.
     if (o.ple_io == "ram" && ss.ple.table && ss.ple.table->is_open()) {
         std::string werr;
-        if (!ss.ple.table->warm(werr))
+        // (what the explicit RAM budget already holds before the table's turn: the experts' arena - or the
+        // from-GGUF resident tier - plus the pinned token embedding)
+        uint64_t ple_allocated = strata::core::native_embed() ? strata::core::native_embed()->bytes() : 0;
+        if (from_gguf) ple_allocated += gguf_src.resident_bytes();
+        else if (!o.mmap_experts) ple_allocated += strata::kernels::cpu::expert_layout().total;
+        else ple_allocated += src.resident_bytes();
+        if (!ss.ple.table->warm(werr, ple_allocated))
             std::fprintf(stderr, "mntq generate: PLE table warm: %s\n", werr.c_str());
     }
     auto run_head = [&](void* stream) -> bool {

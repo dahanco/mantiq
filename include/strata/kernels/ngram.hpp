@@ -192,8 +192,10 @@ public:
     PleIo mode() const;
     /// `PleIo::Ram`: fault every page of the table into the OS file cache. Call it AFTER the expert arena has
     /// loaded - a warm done at open is evicted by those 10 GiB. Prints the size and the time; false with `err`
-    /// when there is no mapping to warm.
-    bool warm(std::string& err);
+    /// when there is no mapping to warm. With an explicit MNTQ_EXPERT_RAM_GB budget that cannot cover the
+    /// whole table, warms a prefix up to the budget left after `already_allocated` bytes (the arena and the
+    /// pinned embedding the caller already holds in RAM) instead of nothing, and says so.
+    bool warm(std::string& err, uint64_t already_allocated = 0);
 private:
     struct Impl;
     Impl* impl_ = nullptr;

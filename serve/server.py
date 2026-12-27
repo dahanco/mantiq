@@ -1715,11 +1715,15 @@ class StrataEngine:
                       for m in re.finditer(r"([\d.]+) (MiB|GiB|GB) of weights(?: loaded|\s*$)", text, re.M))
         if weights:
             facts["static_gb"] = round(weights, 3)
-        # the PLE table warmed into the file cache (--ple-io ram): those pages are resident in RAM, so the
-        # tiering widget counts them in the RAM tier, not in the SSD remainder (serve/memory_tiers.py)
-        ple = list(re.finditer(r"PLE table: ([\d.]+) (GiB|GB) warmed into the file cache", text))
+        # the PLE table warmed into the file cache (--ple-io ram), whole or (a table bigger than the RAM
+        # budget) as a prefix: those pages are resident in RAM, so the tiering widget counts them in the
+        # RAM tier, not in the SSD remainder (serve/memory_tiers.py)
+        ple = [(m.end(), m) for m in re.finditer(
+            r"PLE table: ([\d.]+) (GiB|GB) of [\d.]+ (?:GiB|GB) partially warmed into the file cache", text)]
+        ple += [(m.end(), m) for m in re.finditer(r"PLE table: ([\d.]+) (GiB|GB) warmed into the file cache", text)]
         if ple:
-            facts["ple_ram_gb"] = float(ple[-1].group(1)) * (1.0 if ple[-1].group(2) == "GiB" else 1e9 / 2**30)
+            m = max(ple)[1]
+            facts["ple_ram_gb"] = float(m.group(1)) * (1.0 if m.group(2) == "GiB" else 1e9 / 2**30)
         # the native token embedding is pinned in host memory (its startup line's MiB): RAM-resident too
         emb = list(re.finditer(r"token embedding type \d+ in mapped host memory \(([\d.]+) MiB\)", text))
         if emb:

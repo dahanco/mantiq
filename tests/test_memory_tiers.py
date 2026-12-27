@@ -119,6 +119,18 @@ class FillTest(unittest.TestCase):
         self.assertEqual(mt["ram"]["ple_bytes"], int(round(10.7 * GIB)))
         self.assertEqual(mt["ram"]["emb_bytes"], int(round(0.27 * GIB)))
 
+    def test_partial_ple_warm_counts_only_the_warmed_prefix(self):
+        # (Q4_K_M shape: arena 18.77 GiB of experts, a 38.1 GiB PLE table of which only a prefix was
+        # warmed - the widget's RAM tier gains exactly that prefix, the rest stays in the remainder)
+        eng = {"experts": 10240, "vram_slots": 264, "vram_gb": 0.49, "ram_gb": 18.77,
+               "ram_includes_vram": 1, "static_gb": 2.14, "ple_ram_gb": 8.0, "emb_ram_gb": 0.33,
+               "engine_kind": "qwen"}
+        mt = build(eng, None, None, HW, model_bytes=round(60.2 * GIB), loaded=True, now=NOW)
+        d = mt["distribution"]
+        self.assertAlmostEqual(d["ram_bytes"] / GIB, 18.77 - 0.49 + 8.0 + 0.33, places=1)
+        self.assertAlmostEqual(d["ssd_bytes"] / GIB, 60.2 - 2.14 - 0.49 - (18.77 - 0.49 + 8.0 + 0.33), places=1)
+        self.assertAlmostEqual(mt["ram"]["tier_bytes"] / GIB, 26.61, places=1)
+
     def test_no_model_loaded_is_an_empty_state(self):
         mt = build({}, None, None, HW, None, loaded=False, now=NOW)
         self.assertFalse(mt["loaded"])
