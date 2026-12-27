@@ -5603,8 +5603,8 @@ int main(int argc, char** argv) {
             return 2;
         }
         // qwen35moe's `token_embd.weight` is a plain K-quant, not an IQ type; the native embedding's dequantizer
-        // grew Q4_K for that and Q2_K for the Escha-W2 build (iq_dequant_supported), so it is served natively
-        // like every other IQ-model table.
+        // grew Q4_K for that, Q2_K for the Escha-W2 build and Q4_0 for the Uncensored-AD IQ2_XS build
+        // (iq_dequant_supported), so it is served natively like every other IQ-model table.
         // The vocabulary is the table's OWN row count (0: taken from the file), so a same-family file whose tokenizer
         // differs - a vision build's added tokens, a re-tokenized build - is served as it is, no build per size.  The
         // head above already reads its own row count the same way (n_vocab = wo->ne1), so the two stay in step.

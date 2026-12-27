@@ -1308,6 +1308,22 @@ __device__ void dq_q6_K(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     }
 }
 
+// Q4_0 (type 2): the Uncensored-AD IQ2_XS file's token_embd table (ggml dequantize_row_q4_0: low nibbles
+// are the block's first 16 values, high nibbles the second 16, and the code is centred by -8 before the
+// scale).  A 256-value chunk is eight 32-value blocks; four threads share a block, eight values each -
+// the same folding dq_q8_0 uses (dequant_bf16.cu's group32<2> has the same arithmetic).
+template<typename dst_t>
+__device__ void dq_q4_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const block_q4_0* x = (const block_q4_0*) vx + ibs * 8;
+    const int b = tid / 4, part = tid % 4;
+    const float d = __half2float(x[b].d);
+    for (int j = 0; j < 8; ++j) {
+        const int i = part * 8 + j;
+        const int code = (i < 16 ? (x[b].qs[i] & 0xF) : (x[b].qs[i - 16] >> 4)) - 8;
+        yy[b * 32 + i] = cvt<dst_t>(d * (float) code);
+    }
+}
+
 // Q8_0 (type 8): the TTQ file's token_embd and output tables.  A 256-value superblock is eight 32-value
 // blocks; four threads share a block, eight values each - the same folding dq_q2_0 uses.
 template<typename dst_t>
@@ -1334,6 +1350,7 @@ __device__ __forceinline__ void dq_bf16(const void* vx, int64_t ibs, dst_t* yy, 
 template<typename dst_t>
 __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs, dst_t* y, int tid) {
     switch (ty) {
+        case 2: dq_q4_0(vx, ibs, y, tid); break;
         case 8: dq_q8_0(vx, ibs, y, tid); break;
         case 10: dq_q2_K(vx, ibs, y, tid); break;
         case 12: dq_q4_K(vx, ibs, y, tid); break;
@@ -1381,10 +1398,10 @@ bool iq_supported(int t) noexcept { return is_iq(t); }
 
 // The types `dq_dispatch` can dequantize: the IQ_* set plus Q4_K / Q5_K (the qwen35moe embedding tables) and
 // Q6_K (the UD-Q6_K qwen4exp embedding table) and Q8_0 (the TTQ qwen35moe embedding/head tables) and Q2_K
-// (the Escha-W2 qwen35moe embedding table) and BF16 (the Swift GSQ qwen4exp embedding table).  A separate
-// predicate from `is_iq` because only the dequantizers grew these - the IQ dot products and the grouped
-// prompt GEMM still take the IQ_* formats alone.
-bool iq_dequant_supported(int t) noexcept { return is_iq(t) || t == 12 || t == 13 || t == 14 || t == 8 || t == 10 || t == 30; }
+// (the Escha-W2 qwen35moe embedding table) and BF16 (the Swift GSQ qwen4exp embedding table) and Q4_0 (the
+// Uncensored-AD IQ2_XS qwen4exp embedding table).  A separate predicate from `is_iq` because only the
+// dequantizers grew these - the IQ dot products and the grouped prompt GEMM still take the IQ_* formats alone.
+bool iq_dequant_supported(int t) noexcept { return is_iq(t) || t == 2 || t == 12 || t == 13 || t == 14 || t == 8 || t == 10 || t == 30; }
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
     switch (t) {

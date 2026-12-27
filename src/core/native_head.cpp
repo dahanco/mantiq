@@ -119,6 +119,14 @@ bool NativeEmbed::load(const std::string& path, int64_t n_embd, int64_t n_vocab,
             !strata::kernels::iq_dequant_supported((int) t->type) || n_embd % 256) {
             err = "native embedding: token_embd.weight is absent, of another shape, or of a type without a GPU "
                   "dequantizer";
+            if (t) {
+                char buf[192];
+                std::snprintf(buf, sizeof buf, " (found %s [%llu x %llu], expected [%lld x %lld])",
+                              t->type_name(), (unsigned long long) (t->shape.size() > 0 ? t->shape[0] : 0),
+                              (unsigned long long) (t->shape.size() > 1 ? t->shape[1] : 0),
+                              (long long) n_embd, (long long) n_vocab);
+                err += buf;
+            }
             return false;
         }
         row_ = strata::kernels::iq_row_bytes((int) t->type, n_embd);
