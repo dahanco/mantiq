@@ -10,7 +10,7 @@ A config's settings, as the page shows them (None: the engine's own default, or 
   CYBER-FROST (the `mntq` engine's Qwen path; its server always loads the MTP drafter - "none" is --mtp-max-t 1):
              draft ("none" | "mtp-in" | "mtp" | "dflash2"), mtp_drafts (the drafts its MTP offers a round, 1 by default),
              dflash_kind ("pack" | "gguf": the DF2P .pack or the legacy DFlash2 GGUF),
-             dflash_drafts (the most a DFlash2 round may offer, --spec-draft-n-max, 1..7; 7 = the whole block),
+             dflash_drafts (the most a DFlash2 round may offer, --spec-draft-n-max, 1..7; 3 by default, 7 = the whole block),
              prompt_lookup (--suffix-draft, the prompt lookup), expert_cache, prefill, kv ("fp16" | "int8" |
              "k8v4" | "q4_0"), ram_gb (the experts' RAM tier, MNTQ_EXPERT_RAM_GB); no images (text only)
              on the ggml engine's own builds (backend cpu / vulkan / metal: mntq-cpu, mntq-vulkan, Metal) the same two
@@ -663,16 +663,17 @@ def settings_of(cfg: dict) -> dict:
         # (reading the engine's own default here matters: --add-local-model writes the flag out at all, so a 0 read it
         # as off and the page showed a model that drafts as one that does not - and saving that page wrote the 0 in)
         # (--spec-draft-n-max: the most a DFlash2 GGUF round may offer, 1..7; the DF2P pack's width is
-        #  --spec - 1 instead (its block is 8 rows), so the stepper reads --spec there. 7 = the whole
-        #  block, the engine's own default - anything out of range or unset reads as 7.)
+        #  --spec - 1 instead (its block is 8 rows), so the stepper reads --spec there. Unset or out of
+        #  range reads as the default 3 drafts a round - not the engine's whole-block 7 - so a config
+        #  that never named a width drafts 3 until the stepper is moved (7 is still choosable there).)
         pack_draft = flag(args, "--draft") == "dflash2"
-        dflash_drafts = (_int(flag(args, "--spec"), 8) - 1) if pack_draft else (_int(flag(args, "--spec-draft-n-max"), 0) or 0)
+        dflash_drafts = (_int(flag(args, "--spec"), 4) - 1) if pack_draft else (_int(flag(args, "--spec-draft-n-max"), 0) or 0)
         drafting_on = bool(flag(args, "--mtp")) and flag(args, "--mtp-max-t") != "1"
         out.update(draft="dflash2" if pack_draft or flag(args, "--dflash") else
                    ("mtp" if mtp_source_info(cfg)["active"] == "external" else "mtp-in") if drafting_on else "none",
                    dflash_kind="pack" if pack_draft else "gguf",
                    mtp_drafts=max(1, _int(flag(args, "--mtp-max-t"), 2) - 1),
-                   dflash_drafts=dflash_drafts if 1 <= dflash_drafts <= 7 else 7,
+                   dflash_drafts=dflash_drafts if 1 <= dflash_drafts <= 7 else 3,
                    draft_conf=_float(flag(args, "--draft-conf"), 0.7),
                    prompt_lookup=_int(flag(args, "--suffix-draft"), 3) != 0)
         return out
@@ -863,8 +864,16 @@ def apply(cfg: dict, settings: dict) -> dict:
                 kind = str(s.get("dflash_kind") or "")
                 pack = qwen_dflash_pack_file(cfg)
                 if kind not in ("pack", "gguf"):
-                    kind = "pack" if (pack is not None or flag(args, "--draft") == "dflash2") else "gguf"
-                dfl_drafts = int(_num(s, "dflash_drafts", 1, 7, "DFlash drafts") or 7)
+                    # (the config's own flags are the ground truth: a save that does not name a kind - a
+                    # stale page payload, a lookup-only toggle - must keep the drafter it already has,
+                    # never flip GGUF <-> pack just because the other file also exists on this PC)
+                    if flag(args, "--dflash"):
+                        kind = "gguf"
+                    elif flag(args, "--draft") == "dflash2":
+                        kind = "pack"
+                    else:
+                        kind = "pack" if pack is not None else "gguf"
+                dfl_drafts = int(_num(s, "dflash_drafts", 1, 7, "DFlash drafts") or 3)
                 if kind == "pack" and pack is None:
                     raise ValueError("Drafting: no DFlash2 .pack drafter is on this PC (the setup's packs folder?)")
                 if kind == "gguf" and qwen_dflash_file(cfg) is None:
@@ -872,13 +881,17 @@ def apply(cfg: dict, settings: dict) -> dict:
                 if kind == "pack":
                     # DFlash2 pack (--draft dflash2 --draft-model PACK): Flash2's DF2P block drafter. It runs
                     # ALONE by default (--draft-fallback none: no MTP layer is loaded, its memory goes to the
-                    # expert pool); --mtp is kept in the args so switching the page back to MTP is one save.
+                    # expert pool) - so --mtp/--mtp-max-t are STRIPPED here: the engine must not even see
+                    # them (their ~359 MiB stays with the expert cache). Switching the page back to MTP is
+                    # still one save: the MTP branch below re-adds both from the pack's built drafter.
                     # The block is 8 rows (anchor + 7 drafts), so the window is --spec = drafts + 1 and the
                     # confidence cut is the cumulative selector product (--draft-conf, default 0.7).
                     args = drop_flag(args, "--dflash")
                     args = drop_flag(args, "--spec-draft-n-max")
                     args = drop_flag(args, "--draft-tap")
                     args = drop_flag(args, "--draft-fallback")
+                    args = drop_flag(args, "--mtp")          # (solo: no MTP layer loaded - see above)
+                    args = drop_flag(args, "--mtp-max-t")
                     args = set_flag(args, "--draft", "dflash2")
                     args = set_flag(args, "--draft-model", pack)
                     vocab = qwen_draft_vocab_file(cfg)
@@ -894,10 +907,13 @@ def apply(cfg: dict, settings: dict) -> dict:
                     # drafts the whole block a round and the verify window checks it in one pass. It runs ALONE
                     # - no MTP drafter is loaded at all (--mtp and --mtp-max-t are dropped, so its memory goes
                     # to the expert pool). --spec-draft-n-max (1..7) caps the drafts a round may offer; the
-                    # whole block (7) is the engine's own default, so it is left out then.
+                    # whole block (7) is the engine's own default, so it is left out when 7 is chosen -
+                    # the default 3 is written out explicitly (see shown_settings). The verify window is
+                    # --spec = drafts + 1 (4 at the default 3, like the pack - no 9 floor: wide windows
+                    # just drag more tiered experts through RAM/NVMe for drafts the confidence gate in
+                    # draft_finish would cut anyway). --draft-conf (0.7) is the same cumulative gate.
                     args = drop_flag(args, "--draft")
                     args = drop_flag(args, "--draft-model")
-                    args = drop_flag(args, "--draft-conf")
                     args = drop_flag(args, "--mtp-draft-vocab")
                     args = drop_flag(args, "--mtp")
                     args = drop_flag(args, "--mtp-max-t")
@@ -906,9 +922,13 @@ def apply(cfg: dict, settings: dict) -> dict:
                         args = set_flag(args, "--spec-draft-n-max", dfl_drafts)
                     else:
                         args = drop_flag(args, "--spec-draft-n-max")
+                    conf_g = _float(s.get("draft_conf"), None)
+                    if conf_g is None:
+                        conf_g = _float(flag(args, "--draft-conf"), 0.7)
+                    args = set_flag(args, "--draft-conf", f"{conf_g:g}")
                     spec = _int(flag(args, "--spec"), 0)
-                    if spec < 9:
-                        args = set_flag(args, "--spec", 9)
+                    if spec < dfl_drafts + 1:
+                        args = set_flag(args, "--spec", dfl_drafts + 1)
             else:
                 args = drop_flag(args, "--dflash")
                 args = drop_flag(args, "--spec-draft-n-max")   # (DFlash2's cap means nothing to the MTP)

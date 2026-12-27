@@ -4102,15 +4102,31 @@ class Service:
         return {**out, "running": running, "restarts": restarts}
 
     # ------------------------------------------------ external MTP (the Models page's Draft chip)
+    def _refresh_spawn(self, cfg: dict) -> None:
+        """Point the resident engine's next start at the config just written.  ensure_engine's reload
+        reuses the spawn captured at server start (StrataEngine.restart -> __init__(*self.spawn)), so a
+        config edit that changes engine ARGS (a drafter switch pack<->GGUF, --vision, a new --mtp) would
+        otherwise reload with the old command until the next full server start - the page says the
+        drafter changed while the engine keeps (or falls back from) the previous one."""
+        spawn = getattr(self.engine, "spawn", None)
+        if not spawn or len(spawn) != 5:
+            return
+        exe0, _args0, cwd0, log0, _env0 = spawn
+        self.engine.spawn = (exe0, engine_args(cfg), cwd0, log0, child_env(cfg))
+
     def mtp_snapshot(self) -> dict | None:
         """The external-MTP build running now (or the last one), as the page polls it.  Its last output lines
-        are included (like an add's), so the page can show the converter working, not just a spinner."""
+        are included (like an add's), so the page can show the converter working, not just a spinner.  While
+        the model reloads with the new drafter (stage "restarting"), the engine's own load snapshot rides
+        along (`load`), so the dialog/page show the load bar moving instead of a frozen "Restarting…"."""
         with self._mtp_lock:
             if not self.mtp_job:
                 return None
             out = dict(self.mtp_job)
             out["log"] = list(out.get("log") or [])[-12:]
-            return out
+        if out.get("stage") in ("restarting", "done"):
+            out["load"] = load_snapshot(getattr(self.engine, "load_progress", None))
+        return out
 
     def _mtp_set(self, **kw):
         with self._mtp_lock:
@@ -4209,12 +4225,9 @@ class Service:
                 cfg["installer"] = inst
                 models.write(p, cfg)
                 if isinstance(self.engine, StrataEngine) and getattr(self.engine, "spawn", None):
-                    # A reload reuses the environment the server captured at startup (StrataEngine.restart ->
-                    # __init__(*self.spawn)), so the config edit alone would not reach the engine until the next
-                    # server start: refresh the spawn env from the config just written, and this reload gets
-                    # MNTQ_GLM_MTP_FILE (or loses it on a revert).
-                    exe0, args0, cwd0, log0, _ = self.engine.spawn
-                    self.engine.spawn = (exe0, args0, cwd0, log0, child_env(cfg))
+                    # (the reload reuses the spawn captured at startup: refresh it from the config just
+                    # written, so this reload gets MNTQ_GLM_MTP_FILE - or loses it on a revert)
+                    self._refresh_spawn(cfg)
                 if pack is not None and Path(pack).is_dir():
                     write_mtp_marker(Path(pack), cand, external)
                 self._mtp_set(stage="done" if not was_loaded else "restarting",
@@ -4281,6 +4294,7 @@ class Service:
                 inst.pop("mtp_external", None)
             cfg["installer"] = inst
             models.write(p, cfg)
+            self._refresh_spawn(cfg)   # (the reload below must run the flags just written, not the spawn's)
             write_mtp_marker(pack, cand, external)
             self._mtp_set(stage="done" if not was_loaded else "restarting",
                           message="Loading the model with the new MTP drafter…" if was_loaded
@@ -4438,6 +4452,7 @@ class Service:
                     cfg["vision_off"] = off                # (kept, so Images can be switched on again)
             cfg["args"] = args
             models.write(p, cfg)
+            self._refresh_spawn(cfg)   # (the reload below must run the flags just written, not the spawn's)
             self._vision_set(stage="done" if not was_loaded else "restarting",
                              message="Loading the model with the image encoder…" if was_loaded
                              else "The image encoder applies from the model's next start")
@@ -4460,13 +4475,18 @@ class Service:
                     pass
 
     def dflash_snapshot(self) -> dict | None:
-        """The DFlash2 drafter change running now (or the last one), as the page polls it."""
+        """The DFlash2 drafter change running now (or the last one), as the page polls it.  While the
+        model reloads with the new drafter (stage "restarting"), the engine's own load snapshot rides
+        along (`load`), so the card/dialog show the load bar moving instead of a frozen "Restarting…"
+        (like the external-MTP job's snapshot)."""
         with self._dflash_lock:
             if not self.dflash_job:
                 return None
             out = dict(self.dflash_job)
             out["log"] = list(out.get("log") or [])[-12:]
-            return out
+        if out.get("stage") in ("restarting", "done"):
+            out["load"] = load_snapshot(getattr(self.engine, "load_progress", None))
+        return out
 
     def _dflash_set(self, **kw):
         with self._dflash_lock:
@@ -4541,27 +4561,38 @@ class Service:
                        "--mtp-draft-vocab", "--draft-tap", "--draft-fallback"):
                 args = models.drop_flag(args, fl)
             if cand and cand.suffix.lower() == ".pack":
-                # DF2P pack: --draft dflash2 runs alone by default (no MTP layer loaded); --mtp is kept in
-                # the args so switching back to MTP is one settings save. The block is 8 rows, so --spec 8.
+                # DF2P pack: --draft dflash2 runs alone by default (no MTP layer loaded) - so --mtp /
+                # --mtp-max-t are stripped (their ~359 MiB goes to the expert cache; switching back to
+                # MTP re-adds them from the pack's built drafter). The block is 8 rows; the window
+                # is --spec = drafts + 1, and a newly chosen drafter starts at the default 3 drafts a
+                # round (--spec 4; the Settings stepper can raise it to the whole block, 7).
+                args = models.drop_flag(args, "--mtp")
+                args = models.drop_flag(args, "--mtp-max-t")
                 args = models.set_flag(args, "--draft", "dflash2")
                 args = models.set_flag(args, "--draft-model", str(cand))
                 vocab = models.qwen_draft_vocab_file(cfg)
                 if vocab is not None:
                     args = models.set_flag(args, "--mtp-draft-vocab", vocab)
                 args = models.set_flag(args, "--draft-conf", "0.7")
-                args = models.set_flag(args, "--spec", 8)
+                args = models.set_flag(args, "--spec", 4)
                 self._dflash_log(f"draft dflash2 pack = {cand}")
             elif cand:
-                # DFlash2 runs alone: no MTP loaded beside it, and --spec wide enough for its block of 8.
+                # DFlash2 runs alone: no MTP loaded beside it. A newly chosen drafter starts at the
+                # default 3 drafts a round (--spec-draft-n-max 3, cumulative gate --draft-conf 0.7 in
+                # draft_finish, verify window --spec 4 = 1 + 3 like the pack; the Settings stepper can
+                # raise it to the whole block, 7 = the cap flag left out).
                 args = models.drop_flag(args, "--mtp")
                 args = models.drop_flag(args, "--mtp-max-t")
                 args = models.set_flag(args, "--dflash", str(cand))
+                args = models.set_flag(args, "--spec-draft-n-max", 3)
+                args = models.set_flag(args, "--draft-conf", "0.7")
                 spec = models.flag(args, "--spec")
-                if not spec or int(spec) < 9:
-                    args = models.set_flag(args, "--spec", 9)
+                if not spec or int(spec) < 4:
+                    args = models.set_flag(args, "--spec", 4)
                 self._dflash_log(f"dflash = {cand}")
             cfg["args"] = args
             models.write(p, cfg)
+            self._refresh_spawn(cfg)   # (the reload below must run the flags just written, not the spawn's)
             self._dflash_set(stage="done" if not was_loaded else "restarting",
                              message="Loading the model with the new DFlash2 drafter…" if was_loaded
                              else "The DFlash2 drafter applies from the model's next start")
@@ -8639,7 +8670,7 @@ def make_handler(svc: Service):
             if what == "apply":
                 try:
                     result = write_connect_config(harness, target)
-                except (TypeError, ValueError, OSError) as e:
+                except (TypeError, ValueError, OSError, RuntimeError) as e:   # RuntimeError: Hermes YAML w/o PyYAML
                     self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                     return
                 audit, _saved = audit_config(harness, result.path)

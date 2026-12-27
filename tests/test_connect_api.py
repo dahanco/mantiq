@@ -150,7 +150,7 @@ class ConnectApiTest(unittest.TestCase):
     def test_status_fresh(self):
         code, data = self.call("GET", "/api/connect/status")
         self.assertEqual(code, 200)
-        self.assertEqual(set(data["harnesses"]), {"opencode", "pi"})
+        self.assertEqual(set(data["harnesses"]), {"opencode", "pi", "hermes"})
         card = data["harnesses"]["opencode"]
         self.assertFalse(card["exists"])
         self.assertFalse(card["configured"])
@@ -158,6 +158,17 @@ class ConnectApiTest(unittest.TestCase):
         self.assertEqual(card["snippet"]["provider"]["mantiq"]["npm"], "@ai-sdk/openai-compatible")
         self.assertGreater(card["target"]["input_limit"], 0)
         self.assertIn("opencode.json", card["path"])
+
+    def test_status_hermes_card_shape(self):
+        code, data = self.call("GET", "/api/connect/status")
+        self.assertEqual(code, 200)
+        card = data["harnesses"]["hermes"]
+        self.assertIn("config.yaml", card["path"])
+        self.assertIn("hermes", card["path"].lower())   # %LOCALAPPDATA%\hermes\ on Windows, ~/.hermes else
+        entry = card["snippet"]["providers"]["mantiq"]
+        self.assertTrue(entry["api"].endswith("/v1"))
+        self.assertEqual(entry["models"][0]["id"], entry["default_model"])
+        self.assertGreater(entry["models"][0]["context_length"], 0)   # what Hermes honors per model
 
     def test_apply_invalid_harness_is_400(self):
         code, data = self.call("POST", "/api/connect/apply", {"harness": "cline"})

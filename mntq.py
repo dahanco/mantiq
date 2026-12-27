@@ -2095,10 +2095,10 @@ def main() -> int:
                     help="the same as --drafting on: draft with the drafter without measuring it")
     ap.add_argument("--config", type=Path, help="the installed JSON config to start (its run-mntq-<model>.sh does), or "
                                               "for --bench or --report (default: most recently used)")
-    ap.add_argument("--connect", choices=["opencode", "pi"], metavar="HARNESS",
-                    help="write Mantiq's provider into OpenCode's or Pi's own config (merged, with a timestamped "
-                         "backup); --url sets the server address, --dry-run only prints it")
-    ap.add_argument("--connect-check", choices=["opencode", "pi"], metavar="HARNESS",
+    ap.add_argument("--connect", choices=list(SUPPORTED_HARNESSES), metavar="HARNESS",
+                    help="write Mantiq's provider into OpenCode's, Pi's or Hermes' own config (merged, with a "
+                         "timestamped backup); --url sets the server address, --dry-run only prints it")
+    ap.add_argument("--connect-check", choices=list(SUPPORTED_HARNESSES), metavar="HARNESS",
                     help="check the saved harness config and probe the running server with one tool call "
                          "(--connect <harness> --check does the same)")
     ap.add_argument("--url", help="the server address for --connect/--connect-check (default: from the newest "

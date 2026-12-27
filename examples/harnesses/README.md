@@ -1,4 +1,4 @@
-# Mantiq with agentic coding harnesses (OpenCode, Pi, Cline, Claude Code)
+# Mantiq with agentic coding harnesses (OpenCode, Pi, Hermes, Cline, Claude Code)
 
 Mantiq serves an OpenAI-compatible API (`/v1/chat/completions`, `/v1/responses`)
 and an Anthropic-compatible one (`/v1/messages`) on port **7711** by default.
@@ -10,6 +10,10 @@ The presets in this directory point a harness at it:
 - `pi-agent.json` — merge the `providers.mantiq` block into
   `~/.pi/agent/models.json`, then run `pi --provider mantiq --model qwen35moe`.
   Headless: `pi -p --provider mantiq --model qwen35moe "your task"`.
+- `hermes.yaml` — merge the `providers.mantiq` block into Hermes' `config.yaml`
+  (`%LOCALAPPDATA%\hermes\config.yaml` on Windows, `$HERMES_HOME\config.yaml` if set, else
+  `~/.hermes/config.yaml`), then run `hermes --provider mantiq -m qwen35moe`.
+  (The dashboard's Connect page and `mntq.py --connect hermes` write this for you.)
 
 ## Launch
 

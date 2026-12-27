@@ -905,7 +905,8 @@ function watchAddLocal() {
 // no bar - the pulse on the pill is the progress).  The label says what the bar is, so it never reads as the
 // whole add's share.
 function AddBar(a, label) {
-  if (!a.total) return null;
+  if (!a.total) return html`<div class="bar mdl-add__bar is-indeterminate" role="progressbar" aria-label=${label}><span></span></div>
+    <span class="mdl-dl__txt">${label}: working…</span>`;
   const pct = Math.min(100, Math.round(100 * a.done / a.total));
   return html`<div class="bar mdl-add__bar" role="progressbar" aria-valuenow=${pct} aria-valuemin="0" aria-valuemax="100"
     aria-label=${label}><span style=${`width:${pct}%`}></span></div>
@@ -1058,14 +1059,18 @@ const Spin = () => html`<span class="mdl-mtp__spin" aria-hidden="true"><${Icon} 
 // The build's stage in the user's words (the server's job.stage: starting, stopping, building, applying,
 // restarting, done).  The converter's own lines are shown under it as they arrive.
 function mtpStageText(job) {
-  switch (job && job.stage) {
-    case "stopping": return "Stopping model…";
-    case "building": return "Building MTP drafter (~25s)…";
-    case "applying": return "Putting the drafter in place…";
-    case "restarting": return "Restarting model…";
-    case "done": return "Done.";
-    default: return "Starting…";
-  }
+  const base = (() => {
+    switch (job && job.stage) {
+      case "stopping": return "Stopping model…";
+      case "building": return "Building MTP drafter…";
+      case "applying": return "Putting the drafter in place…";
+      case "restarting": return "Restarting model…";
+      case "done": return "Done.";
+      default: return "Starting…";
+    }
+  })();
+  const secs = job && job.started ? Math.max(0, Math.round(Date.now() / 1000 - job.started)) : 0;
+  return secs >= 3 && job.stage !== "done" ? `${base} (${secs}s)` : base;
 }
 // ------------------------------------------------ the DFlash2 drafter (the SAME Draft dialog as MTP, lower half)
 // The native Qwen (CUDA / HIP) engine can draft with DFlash2 instead of MTP: --draft dflash2 names a DF2P pack
@@ -1089,6 +1094,13 @@ async function applyDflash(m, off) {
   if (MS.dflashApplying || adding(MS.dflashJob)) return;
   MS.dflashApplying = true;
   MS.dflashErr = null;
+  // (name the pending drafter on the card at once - before the server's first answer and any progress:
+  // the card's Draft chip reads the active job, so this optimistic entry renames it immediately; the
+  // POST's own snapshot replaces it, and a refused POST clears it below)
+  const picked = off ? null : MS.dflashPath;
+  MS.dflashJob = {file: m.file, path: picked,
+                  name: picked ? String(picked).split(/[\\/]/).pop() : null, off: !!off,
+                  state: "working", stage: "starting", started: Date.now() / 1000, log: []};
   emit();
   try {
     MS.dflashJob = (await api("api/models/dflash", {method: "POST",
@@ -1098,6 +1110,7 @@ async function applyDflash(m, off) {
       try { MS.dflashJob = (await api("api/models/dflash/status")).dflash; } catch (ignored) { /* the next poll got it */ }
       if (!adding(MS.dflashJob)) MS.dflashErr = e.message;
     } else {
+      MS.dflashJob = null;    // (nothing was started: the card's name goes back to the saved drafter)
       MS.dflashErr = e.message;
     }
   }
@@ -1142,13 +1155,33 @@ function resumeDflash() {
 }
 // The change's stage in the user's words (the server's job.stage: starting, stopping, applying, restarting, done).
 function dflashStageText(job) {
-  switch (job && job.stage) {
-    case "stopping": return "Stopping model…";
-    case "applying": return job.off ? "Using the file beside the model…" : "Pointing the model at the drafter…";
-    case "restarting": return "Restarting model…";
-    case "done": return "Done.";
-    default: return "Starting…";
-  }
+  const base = (() => {
+    switch (job && job.stage) {
+      case "stopping": return "Stopping model…";
+      case "applying": return job.off ? "Using the file beside the model…" : "Pointing the model at the drafter…";
+      case "restarting": return "Restarting model…";
+      case "done": return "Done.";
+      default: return "Starting…";
+    }
+  })();
+  const secs = job && job.started ? Math.max(0, Math.round(Date.now() / 1000 - job.started)) : 0;
+  return secs >= 3 && job.stage !== "done" ? `${base} (${secs}s)` : base;
+}
+// The running external-MTP build as a card on this page (the dialog closed/hidden, or another window):
+// stage + elapsed, the experts bar, the converter's last lines, and the reload's load bar - the build
+// goes on either way (watchMtp polls it), so its progress must be visible somewhere, not only in the dialog.
+function MtpJobCard() {
+  const job = MS.mtpJob;
+  if (!adding(job) || MS.mtpFor === job.file) return null;   // (its dialog shows it)
+  const lines = (job.log || []).slice(-6);
+  return html`<section class="card mdl-add" aria-label="Building the MTP drafter">
+    <div class="mdl-add__head"><b>Building the MTP drafter${job.name ? html` from <code>${esc(job.name)}</code>` : ""}</b>
+      <span class="mdl-add__pills"><span class="pill pill--info" role="status"><i class="status__dot is-pulse"></i>${mtpStageText(job)}</span>
+      <button type="button" class="btn btn--ghost btn--sm" onClick=${() => openMtp({file: job.file})}>Show</button></span></div>
+    ${!(job.stage === "restarting" && job.load) ? AddBar(job, "MTP drafter") : null}
+    ${job.stage === "restarting" && job.load ? html`<${LoadBar} l=${job.load} cls="loadbar--inline"/>` : null}
+    ${lines.length ? html`<pre class="mdl-setup__log mdl-mtp__log">${lines.join("\n")}</pre>` : null}
+  </section>`;
 }
 function MtpDialog() {
   const box = useRef(null);
@@ -1180,7 +1213,8 @@ function MtpDialog() {
           DFlash (.pack or .gguf, below), or not at all - the same four choices as Settings &gt; Drafting.</p>
         <p class="mdl-dl__txt" role="status">Active now: <b>${active}</b></p>
         ${busy ? html`<div class="mdl-mtp__status" role="status" aria-live="polite"><${Spin}/><span>${mtpStageText(activeJob)}</span></div>
-          ${activeJob ? AddBar(activeJob, "MTP drafter") : null}
+          ${activeJob && !(activeJob.stage === "restarting" && activeJob.load) ? AddBar(activeJob, "MTP drafter") : null}
+          ${activeJob && activeJob.stage === "restarting" && activeJob.load ? html`<${LoadBar} l=${activeJob.load} cls="loadbar--inline"/>` : null}
           ${lines.length ? html`<pre class="mdl-setup__log mdl-mtp__log">${lines.join("\n")}</pre>` : null}` : null}
         ${MS.mtpPath ? html`<p class="mdl-dl__txt">Chosen: <code>${esc(MS.mtpPath)}</code></p>` : null}
         <p class="mdl-dl__txt">An external file must be a standalone NextN (MTP) GGUF for this model: same
@@ -1193,8 +1227,10 @@ function MtpDialog() {
           MTP is off while it drafts, and its memory goes to the expert pool. The file is a DF2P pack (.pack; a
           DFlash2 GGUF also works); applying stops the model if it is running and loads it again.</p>
         <p class="mdl-dl__txt" role="status">Active now: <b>${dActive}</b></p>
+        <p class="mdl-dl__txt">On heavily quantized models (Q1), late taps <code>19,23,27,31,35</code> draft steadier than a file's own late tap at layer 36 - add <code>--dflash-tap-override "19,23,27,31,35"</code> to the engine args (Engine settings). A load warning names any early (&lt;10) taps a file carries.</p>
         ${dBusy ? html`<div class="mdl-mtp__status" role="status" aria-live="polite"><${Spin}/><span>${dflashStageText(dActiveJob)}</span></div>
-          ${dActiveJob ? AddBar(dActiveJob, "DFlash2 drafter") : null}
+          ${dActiveJob && !(dActiveJob.stage === "restarting" && dActiveJob.load) ? AddBar(dActiveJob, "DFlash2 drafter") : null}
+          ${dActiveJob && dActiveJob.stage === "restarting" && dActiveJob.load ? html`<${LoadBar} l=${dActiveJob.load} cls="loadbar--inline"/>` : null}
           ${dLines.length ? html`<pre class="mdl-setup__log mdl-mtp__log">${dLines.join("\n")}</pre>` : null}` : null}
         ${MS.dflashPath ? html`<p class="mdl-dl__txt">Chosen: <code>${esc(MS.dflashPath)}</code></p>` : null}
         ${MS.dflashErr ? html`<div class="mdl-warn mdl-warn--err" role="alert">${esc(MS.dflashErr)}</div>` : null}
@@ -1418,7 +1454,18 @@ function Card({m}) {
   const draftGgml = ["metal", "cpu", "vulkan"].includes(m.backend);   // (the ggml builds have no DFlash)
   const vs = m.vision_source || {};
   const dfs = m.dflash_source || {};
-  const draftValue = s.draft === "dflash2" ? (dfs.label ? `DFlash · ${dfs.label}` : "DFlash")
+  // (a drafter change running for THIS card: the chip already names the drafter being set - the
+  // saved config only catches up at the change's applying stage, and the card must not keep showing
+  // the old drafter while the new one is being applied/loaded.  DFlash takes precedence: it runs
+  // alone, replacing whatever MTP was drafting)
+  const dflashJob = adding(MS.dflashJob) && MS.dflashJob.file === m.file ? MS.dflashJob : null;
+  const mtpJob = adding(MS.mtpJob) && MS.mtpJob.file === m.file ? MS.mtpJob : null;
+  const draftValue = dflashJob
+    ? (dflashJob.off ? "DFlash · beside model (applying…)"
+                     : `DFlash · ${dflashJob.name || "chosen file"} (applying…)`)
+    : mtpJob
+    ? (mtpJob.revert ? "MTP-In (building…)" : `MTP · ${mtpJob.name || "external file"} (building…)`)
+    : s.draft === "dflash2" ? (dfs.label ? `DFlash · ${dfs.label}` : "DFlash")
     : s.draft === "mtp" ? (mtps.active === "external" ? `MTP · ${mtps.label}` : "MTP")
     : s.draft === "mtp-in" ? "MTP-In" : DRAFTS[s.draft] || s.draft;
   const imagesValue = s.images ? (vs.active === "encoder" ? `on · ${vs.label}` : "on") : "off";
@@ -1455,13 +1502,21 @@ function Card({m}) {
           <${MenuItem} label="MTP" sub=${mtps.active === "external" ? (mtps.label || "external file") : "choose a .gguf, then rebuild"}
             checked=${s.draft === "mtp"} onClick=${() => pickMtpChip(m)}/>
           ${draftGgml ? null : html`<${MenuItem} label="DFlash" sub=${s.draft === "dflash2" ? ((s.dflash_kind === "gguf" ? ".gguf" : ".pack") + " drafter") : "choose a .pack or .gguf"}
-            checked=${s.draft === "dflash2"} onClick=${() => pickDflashChip(m)}/>`}
+            checked=${s.draft === "dflash2" || !!dflashJob} onClick=${() => pickDflashChip(m)}/>`}
         <//></span>`
       : k === "Images" && vs.can_change
       ? html`<button type="button" class="mdl-chip mdl-chip--btn" title="Choose an image encoder (mmproj)"
           aria-haspopup="dialog" onClick=${() => openVision(m)}><span>${k}</span><b>${v}</b></button>`
       : html`<span class="mdl-chip"><span>${k}</span><b>${v}</b></span>`)}</div>
-    ${S.load && S.load.state !== "done" && (loading || (m.running && !(r && r.why === "switch")))
+    ${dflashJob ? html`<div class="mdl-mtp__status" role="status"><${Spin}/><span>${dflashStageText(dflashJob)}</span>
+        <button type="button" class="btn btn--ghost btn--sm" onClick=${() => openMtp(m)}>Show</button></div>
+      ${!(dflashJob.stage === "restarting" && dflashJob.load) ? AddBar(dflashJob, "DFlash2 drafter") : null}
+      ${dflashJob.stage === "restarting" && dflashJob.load ? html`<${LoadBar} l=${dflashJob.load} cls="loadbar--inline"/>` : null}` : null}
+    ${mtpJob ? html`<div class="mdl-mtp__status" role="status"><${Spin}/><span>${mtpStageText(mtpJob)}</span>
+        <button type="button" class="btn btn--ghost btn--sm" onClick=${() => openMtp(m)}>Show</button></div>
+      ${!(mtpJob.stage === "restarting" && mtpJob.load) ? AddBar(mtpJob, "MTP drafter") : null}
+      ${mtpJob.stage === "restarting" && mtpJob.load ? html`<${LoadBar} l=${mtpJob.load} cls="loadbar--inline"/>` : null}` : null}
+    ${S.load && S.load.state !== "done" && !dflashJob && !mtpJob && (loading || (m.running && !(r && r.why === "switch")))
       ? html`<${LoadBar} l=${S.load} cls="loadbar--inline" onCancel=${(r || MS.loadHere) ? cancelBar : null}/>` : null}
     ${m.missing && !m.running ? html`<div class="mdl-warn">It can't start: ${m.missing}. Run the setup again to repair it (<code>./mntq.sh --setup</code>).</div>` : null}
     <div class="mdl-card__foot">
@@ -1502,6 +1557,7 @@ export function ModelsPage() {
             onClick=${addLocalModel}><${Icon} name="folder-plus" sm/>${MS.picking ? "Choosing…" : "Add Local Model"}</button></div>
       </div>
       <${AddLocal}/>
+      <${MtpJobCard}/>
       ${r ? html`<div class="callout callout--info" role="status"><${Icon} name="info" sm/><span>
           <b>${r.why === "switch" ? `Switching to ${r.name}.` : r.why === "delete-last" ? `Deleting ${r.name} and stopping.`
             : `Restarting ${r.name} with the new engine settings.`}</b>

@@ -1,6 +1,15 @@
-/* Mantiq UI - the Connect page: one card per coding agent (OpenCode, Pi), its saved-config state, a
+/* Mantiq UI - the Connect page: one card per coding agent (OpenCode, Pi, Hermes), its saved-config state, a
    live probe's steps, and the provider JSON to copy.  Card/chip/button styles come from models.css and
    components.css; this file only adds the page's own rows. */
+
+/* harness logos: a bigger tile than the model cards' 25px logo, so the detailed marks (Hermes'
+   caduceus trace, Pi, OpenCode) stay legible instead of mush at small size */
+.cn .model-logo { width: 52px; height: 52px; }
+.cn .model-logo svg { display: block; }
+/* Hermes brand badge, as in Hermes' own desktop app: the nous-girl mark on its app-icon
+   squircle - always the original black on white (icon-master.svg), in both dashboard themes
+   (the dashboard's default is dark; inverting here read as a photographic negative). */
+:root { --hermes-tile-bg: #ffffff; --hermes-girl: #000000; }
 
 .cn-steps { display: flex; flex-direction: column; gap: 6px; }
 .cn-step { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; font-size: var(--st-fs-sm); }

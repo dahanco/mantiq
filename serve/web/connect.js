@@ -1,4 +1,4 @@
-// serve/web/connect.js - the Connect page: point an external coding agent (OpenCode, Pi) at this server.
+// serve/web/connect.js - the Connect page: point an external coding agent (OpenCode, Pi, Hermes) at this server.
 // GET /api/connect/status says what is saved where; POST /api/connect/apply writes the provider (merged,
 // backed up); POST /api/connect/check audits the saved config and probes the server with one tool call.
 // All the logic lives in mantiq_core/connect.py; this page only presents it.
@@ -24,7 +24,7 @@ export async function loadConnect() {
   return CN.data;
 }
 
-const TITLES = {opencode: "OpenCode", pi: "Pi"};
+const TITLES = {opencode: "OpenCode", pi: "Pi", hermes: "Hermes"};
 const STATE_BADGE = {
   "connected": ["ok", "Connected"],
   "needs-update": ["warn", "Needs update"],
@@ -73,9 +73,9 @@ const Steps = ({h}) => {
   </div>`;
 };
 
-// the harness's own logo in the square the model cards use for a model's logo (sprite.svg: i-opencode, i-pi)
+// the harness's own logo in the square the model cards use for a model's logo (sprite.svg: i-opencode, i-pi, i-hermes)
 const HarnessLogo = ({h}) => html`<span class="model-logo" aria-hidden="true">
-  <svg viewBox=${h === "pi" ? "0 0 800 800" : "0 0 24 24"} width="25" height="25"><use href=${`${SPRITE}#i-${h}`}/></svg></span>`;
+  <svg viewBox=${h === "pi" ? "0 0 800 800" : h === "hermes" ? "0 0 1024 1024" : "0 0 24 24"} width="44" height="44"><use href=${`${SPRITE}#i-${h}`}/></svg></span>`;
 
 function Card({h}) {
   const c = CN.data.harnesses[h];
@@ -126,13 +126,13 @@ export function ConnectPage() {
         <button type="button" class="icon-btn" aria-label="New chat" title="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button></div></header>` : null}
     <div class="mon__scroll"><div class="mon__page mdl__page">
       <div class="mon__head">
-        <div><h1>Connect</h1><p>Point a coding agent — OpenCode or Pi — at this server. Connect writes its
+        <div><h1>Connect</h1><p>Point a coding agent — OpenCode, Pi or Hermes — at this server. Connect writes its
           provider into the agent's own config (merged, with a backup); Test Connection proves the saved
           config reaches this server and comes back with a tool call.</p></div>
       </div>
       ${CN.err && !D ? html`<div class="card mon__wait">${CN.err}</div>`
         : !D ? html`<div class="card mon__wait">Reading the connection state…</div>`
-        : ["opencode", "pi"].map((h) => html`<${Card} h=${h} key=${h}/>`) }
+        : Object.keys(D.harnesses).map((h) => html`<${Card} h=${h} key=${h}/>`) }
       <p class="mdl-foot"><${Icon} name="info" sm/><span>On this machine the config is written for you. From
         another device, use View / Copy JSON and paste the entry into the harness's config there — the
         server address in it is this machine's, so it must be reachable from that device.</span></p>

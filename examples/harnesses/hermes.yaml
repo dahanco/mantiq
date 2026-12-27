@@ -1,0 +1,15 @@
+# Hermes Agent preset: merge this `providers.mantiq` entry into Hermes' config.yaml
+# (%LOCALAPPDATA%\hermes\config.yaml on Windows, $HERMES_HOME\config.yaml if set, else ~/.hermes/config.yaml),
+# then run: hermes --provider mantiq -m qwen35moe
+# (or just use the dashboard's Connect page / `mntq.py --connect hermes`, which writes
+# and merges exactly this entry for you, with a backup.)
+# Hermes reads `api` as the base URL and `default_model`/`models` as its model list
+# (hermes_cli/config_providers.py); `api_key` is sent as the Bearer key.
+providers:
+  mantiq:
+    api: http://127.0.0.1:7711/v1
+    api_key: mantiq-local
+    name: Mantiq (local)
+    default_model: qwen35moe
+    models:
+      - qwen35moe

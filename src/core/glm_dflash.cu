@@ -621,6 +621,7 @@ struct GlmDflash::Impl {
     float eps = 1e-6f, rope_base = 10000.0f;
     int mask_tok = -1;
     std::vector<int> tl;               // target layers
+    std::vector<int> tap_override;     // set_tap_override's layers (empty: the GGUF's dflash.target_layers)
     // weights
     struct Mat {
         const void* w = nullptr;
@@ -672,8 +673,10 @@ struct GlmDflash::Impl {
     float* conf = nullptr;
     int* tok_h = nullptr;
     float* conf_h = nullptr;
-    float* emb_h = nullptr;            // pinned: the block's embedding rows
-    cudaEvent_t emb_ev = nullptr;      // ... their last copy to the device
+    float* emb_h = nullptr;            // pinned: the block's embedding rows (2 slots, alternated per draft)
+    cudaEvent_t emb_ev[2] = {nullptr, nullptr};  // ... each slot's last copy to the device
+    int emb_slot = 0;                  // the slot the next draft fills (the other may still be copying)
+    int emb_stride = 0;                // rows per slot at allocation (m.block)
     std::vector<float> mask_row;
     int head_mma = -1;                 // the head's several columns on the tensor cores (-1: not decided yet)
     const void* head_mma_w = nullptr;  // ... for this head's weights
@@ -715,7 +718,8 @@ GlmDflash::~GlmDflash() {
     if (d_->tok_h) cudaFreeHost(d_->tok_h);
     if (d_->conf_h) cudaFreeHost(d_->conf_h);
     if (d_->emb_h) cudaFreeHost(d_->emb_h);
-    if (d_->emb_ev) cudaEventDestroy(d_->emb_ev);
+    for (cudaEvent_t e : d_->emb_ev)
+        if (e) cudaEventDestroy(e);
     for (cudaEvent_t e : d_->head_ev)
         if (e) cudaEventDestroy(e);
     if (d_->ds) cudaStreamDestroy(d_->ds);
@@ -753,6 +757,7 @@ cudaStream_t GlmDflash::stream() {
 int GlmDflash::block() const { return d_->block; }
 int GlmDflash::ctx() const { return d_->window; }
 const std::vector<int>& GlmDflash::target_layers() const { return d_->tl; }
+void GlmDflash::set_tap_override(const std::vector<int>& taps) { d_->tap_override = taps; }
 size_t GlmDflash::bytes() const {
     const Impl& m = *d_;
     return m.arena_bytes + m.buf_bytes + (size_t) 2 * m.n_layer * m.ring * m.n_kv * kHeadDim * sizeof(__half) +
@@ -813,6 +818,29 @@ bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
     m.causal = num("attention.causal", 0) != 0.0 ? 1 : 0;
     if (const auto* tlv = G.get("dflash.target_layers"); tlv != nullptr && tlv->type == strata::MetaType::ARRAY)
         for (const auto& it : tlv->items) m.tl.push_back((int) it.num());
+    if (!m.tap_override.empty()) {   // (--dflash-tap-override: same count, validated here and in bind())
+        if (m.tap_override.size() != m.tl.size()) {
+            err = "glm dflash: --dflash-tap-override names " + std::to_string(m.tap_override.size()) +
+                  " layers, but this drafter reads " + std::to_string(m.tl.size()) + " taps (" +
+                  path + ")";
+            return false;
+        }
+        m.tl = m.tap_override;
+    }
+    {   // (early taps - the embedding-adjacent layers - carry little beyond the token itself and draft
+        //  poorly; warn so a file built with them (e.g. taps 0,3,...) is not mistaken for a slow engine)
+        std::string early, all_taps;
+        for (size_t i = 0; i < m.tl.size(); ++i) {
+            all_taps += (i ? "," : "") + std::to_string(m.tl[i]);
+            if (m.tl[i] < 10) early += (early.empty() ? "" : ",") + std::to_string(m.tl[i]);
+        }
+        if (!early.empty())
+            std::fprintf(stderr,
+                         "[mntq] warning: DFlash2 GGUF %s taps trunk layers [%s], including early layer(s) "
+                         "%s (<10), which predict poorly - late semantic taps (e.g. 20,24,28,32,36) draft "
+                         "far better; override with --dflash-tap-override \"l1,l2,...\" (same count)\n",
+                         path.c_str(), all_taps.c_str(), early.c_str());
+    }
     if (const auto* mt = G.get("tokenizer.ggml.mask_token_id"); mt != nullptr && mt->is_num()) m.mask_tok = (int) mt->u;
     m.K = (int) m.tl.size();
     if (m.E <= 0 || m.n_layer <= 0 || m.n_head <= 0 || m.n_kv <= 0 || m.n_ff <= 0 || m.K <= 0 || m.K > 32 ||
@@ -1016,8 +1044,9 @@ bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
     if (!ck(cudaHostAlloc((void**) &m.stage, (size_t) m.ring * KE * f4, cudaHostAllocPortable), "the staging", err) ||
         !ck(cudaHostAlloc((void**) &m.tok_h, (size_t) B * sizeof(int), cudaHostAllocPortable), "pinned", err) ||
         !ck(cudaHostAlloc((void**) &m.conf_h, (size_t) B * f4, cudaHostAllocPortable), "pinned", err) ||
-        !ck(cudaHostAlloc((void**) &m.emb_h, (size_t) B * m.E * f4, cudaHostAllocPortable), "pinned", err))
+        !ck(cudaHostAlloc((void**) &m.emb_h, (size_t) 2 * B * m.E * f4, cudaHostAllocPortable), "pinned", err))
         return false;
+    m.emb_stride = B;   // (2 pinned slots: a draft fills the idle one while the other's copy may still fly)
     m.kv_pos_h.assign((size_t) m.ring, -1);
     m.st_pos.assign((size_t) m.ring, -1);
     m.st_mask.assign((size_t) m.ring, 0u);
@@ -1241,14 +1270,18 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
         m.mask_row.resize((size_t) E);
         tt->to_float(emb + (size_t) m.mask_tok * row_b, m.mask_row.data(), E);
     }
-    // emb_h may still feed the previous draft's copy: wait for that copy alone (the whole stream would wait for the
-    // injection queued just before - the host then enqueued the draft ~0.3 ms late each round)
-    if (m.emb_ev == nullptr) cudaEventCreateWithFlags(&m.emb_ev, cudaEventDisableTiming);
-    cudaEventSynchronize(m.emb_ev);
-    tt->to_float(emb + (size_t) anchor * row_b, m.emb_h, E);
-    for (int t = 1; t < B; ++t) std::memcpy(m.emb_h + (size_t) t * E, m.mask_row.data(), (size_t) E * sizeof(float));
-    cudaMemcpyAsync(m.h, m.emb_h, (size_t) B * E * sizeof(float), cudaMemcpyHostToDevice, s);
-    cudaEventRecord(m.emb_ev, s);
+    // the block's embedding rows go up from a pinned slot: wait only for THIS slot's last copy (the whole
+    // stream would wait for the injection queued just before - the host then enqueued the draft ~0.3 ms
+    // late each round).  Two slots alternate, so the wait is normally already satisfied (the verify window
+    // that ran since the last draft took far longer than the copy).
+    float* emb_dst = m.emb_h + (size_t) m.emb_slot * (size_t) m.emb_stride * E;
+    if (m.emb_ev[m.emb_slot] == nullptr) cudaEventCreateWithFlags(&m.emb_ev[m.emb_slot], cudaEventDisableTiming);
+    cudaEventSynchronize(m.emb_ev[m.emb_slot]);
+    tt->to_float(emb + (size_t) anchor * row_b, emb_dst, E);
+    for (int t = 1; t < B; ++t) std::memcpy(emb_dst + (size_t) t * E, m.mask_row.data(), (size_t) E * sizeof(float));
+    cudaMemcpyAsync(m.h, emb_dst, (size_t) B * E * sizeof(float), cudaMemcpyHostToDevice, s);
+    cudaEventRecord(m.emb_ev[m.emb_slot], s);
+    m.emb_slot ^= 1;
     DTRACE_("draft_start: emb uploaded\n");
     // (x: the float rows xq was quantized from, w.n_in apart - what F32 / BF16 weights read: xf_for)
     const auto job = [](const Impl::Mat& w, const void* xq, const float* x, float* y) {

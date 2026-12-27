@@ -411,6 +411,8 @@ struct Options {
     std::string draft_fallback;    ///< --draft-fallback mtp|none (empty: none with --draft dflash2, as Flash2)
     std::string mtp_draft_vocab;   ///< --mtp-draft-vocab FILE (default <mtp>/draft_vocab.bin)
     double draft_conf = 0.0;       ///< --draft-conf P: the window ends where the product of the selector's probabilities falls below P
+    bool draft_conf_set = false;   ///< --draft-conf was given (0 then means "no cumulative gate"; unset: the GGUF --dflash path defaults it to 0.7, like the pack configs the dashboard writes)
+    std::vector<int> dflash_taps;  ///< --dflash-tap-override "l,l,...": the GGUF drafter's target (tap) layers, replacing dflash.target_layers from its metadata
     /// --lookup-max-t N (up to DraftPolicy::kMaxT): how wide a suffix-lookup verify window may be.  The MTP keeps
     /// --mtp-max-t rows; only a lookup that the policy expects to pay uses the wider window.  0 keeps the old rule,
     /// -1 (default) reads MNTQ_LOOKUP_MAX_T and, when that is unset, enables 12 on one-GPU CUDA with --suffix-draft
@@ -473,6 +475,10 @@ void usage() {
                  "                       A cap only narrows the block, so verification stays lossless.\n"
                  "  --spec-draft-p-min P  (--dflash) the same confidence gate as --spec-min-p, llama.cpp's name for\n"
                  "                       it: the walk stops at the first selector confidence below P (0 = none).\n"
+                 "  --dflash-tap-override L,...  (--dflash) read these target layers instead of the GGUF's\n"
+                 "                       dflash.target_layers (same count; e.g. late semantic taps\n"
+                 "                       \"20,24,28,32,36\" for a file built with early ones like 0,3,...,\n"
+                 "                       which predict poorly - the load warns when a tap is below layer 10)\n"
                  "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK (a DF2P\n"
                  "                       pack, tools/dflash2_pack.py) and drafts instead of the MTP (CLI + serve)\n"
                  "  --draft-model PACK   (--draft dflash2) the pack file\n"
@@ -4975,10 +4981,25 @@ int main(int argc, char** argv) {
         else if (a == "--spec-split") o.spec_split = 1;
         else if (a == "--layer-split") o.layer_split = next("--layer-split");
         else if (a == "--dflash") o.dflash = next("--dflash");
+        else if (a == "--dflash-tap-override") {
+            const std::string v = next("--dflash-tap-override");
+            o.dflash_taps.clear();
+            size_t pos = 0;
+            while (pos <= v.size()) {
+                const size_t comma = v.find(',', pos);
+                const std::string tok = v.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                if (!tok.empty()) {
+                    const bool numeric = tok.find_first_not_of("-0123456789") == std::string::npos;
+                    o.dflash_taps.push_back(numeric ? std::atoi(tok.c_str()) : -1);   // (-1: GlmDflash::load refuses it by name)
+                }
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+        }
         else if (a == "--draft") o.draft = next("--draft");
         else if (a == "--draft-model") o.draft_model = next("--draft-model");
         else if (a == "--draft-tap") o.draft_tap = next("--draft-tap");
-        else if (a == "--draft-conf") o.draft_conf = std::atof(next("--draft-conf"));
+        else if (a == "--draft-conf") { o.draft_conf = std::atof(next("--draft-conf")); o.draft_conf_set = true; }
         else if (a == "--draft-fallback") o.draft_fallback = next("--draft-fallback");
         else if (a == "--mtp-draft-vocab") o.mtp_draft_vocab = next("--mtp-draft-vocab");
         else if (a == "--split-device") o.split_device = next("--split-device");
@@ -6015,6 +6036,22 @@ int main(int argc, char** argv) {
     // Secure MTP's CUDA0 allocations before the large host arena is registered with both CUDA contexts.
     // In particular WDDM can refuse the draft weights after mapping tens of GiB of host pages.
     strata::core::MtpDrafter mtp;
+    // VRAM hygiene: the MTP layer's weights (hundreds of MiB) are only worth their allocation when the
+    // MTP actually drafts.  A solo DF2P pack (--draft-fallback none) and a bound GGUF --dflash never
+    // draft with it, so its load is deferred to the bind sites below (ensure_mtp_loaded) and skipped
+    // entirely on those paths - the freed VRAM goes to the auto expert cache sized just below.
+    bool mtp_loaded = false;
+    const bool mtp_deferred = (o.draft == "dflash2" && o.draft_fallback != "mtp") || !o.dflash.empty();
+    const strata::core::ModelGeometry& mtp_geometry = g0;
+    auto ensure_mtp_loaded = [&]() -> bool {
+        if (mtp_loaded || o.mtp.empty()) return true;
+        const strata::core::OnDevice on_mtp(last_st ? last_st->dev : -1);
+        const int mtp_rows = o.mtp_load_t > 0 ? o.mtp_load_t : o.spec;
+        if (!mtp.load(o.mtp, mtp_geometry, last_st ? last_st->ss : ss, mtp_rows, err, o.mtp_window))
+            return false;
+        mtp_loaded = true;
+        return true;
+    };
     if (!o.mtp.empty()) {
         if (o.spec < 2) {
             std::fprintf(stderr, "mntq generate: --mtp is ignored without --spec T (T >= 2)\n");
@@ -6039,7 +6076,8 @@ int main(int argc, char** argv) {
         // with a layer split across GPUs the drafter reads the last stage's residual: it lives on that device
         const strata::core::OnDevice on_mtp(last_st ? last_st->dev : -1);
         const int mtp_rows = o.mtp_load_t > 0 ? o.mtp_load_t : o.spec;   // pre-lookup --spec: narrow MMVQ graphs
-        if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st ? last_st->ss : ss, mtp_rows, err, o.mtp_window)) { std::fprintf(stderr, "mntq generate: %s\n", err.c_str()); return 1; }
+        (void) mtp_rows;
+        if (!o.mtp.empty() && !mtp_deferred && !ensure_mtp_loaded()) { std::fprintf(stderr, "mntq generate: %s\n", err.c_str()); return 1; }
     }
     // Create the additional contexts after MTP has secured CUDA0 memory, but
     // before the host arena maps its expert pages into their address spaces.
@@ -6334,14 +6372,27 @@ int main(int argc, char** argv) {
     const bool auto_cache = o.expert_cache < 0;
     // A serve that runs the verify window and its captured graphs needs real free VRAM once the expert cache is
     // written, not only the OS reserve: with --vram-reserve-mib 700 the window capture failed "out of memory" and
-    // left the thread's capture state broken ("the context reset failed").  Keep 500 MiB free for that on a
-    // native-pack serve (lowered from the historical 1.5 GiB: heavy quants - e.g. Q8_K_XL's 3.4 GiB dense pack
+    // left the thread's capture state broken ("the context reset failed").  Keep 350 MiB free for that on a
+    // native-pack serve (lowered from the historical 1.5 GiB, then 500 MiB: heavy quants - e.g. Q8_K_XL's 3.4 GiB dense pack
     // on an 8 GB card - sized the auto expert cache to 0 slots under 1.5 GiB and refused --spec; the borrow
     // clamp below still reserves the prompt arena and its post-cache allocations against this floor); the
     // user's reserve still bounds the sizing above it (STRATA_SERVE_FREE_FLOOR_MIB overrides).
     const int64_t serve_floor_mib = std::getenv("STRATA_SERVE_FREE_FLOOR_MIB")
-                                        ? std::atoll(std::getenv("STRATA_SERVE_FREE_FLOOR_MIB")) : 500;
-    const int64_t reserve_eff_mib = std::max<int64_t>(o.vram_reserve_mib, (o.serve && native_pack) ? serve_floor_mib : 0);
+                                        ? std::atoll(std::getenv("STRATA_SERVE_FREE_FLOOR_MIB")) : 350;
+    // (the effective reserve the autosizer honors: the user's --vram-reserve-mib clamped to
+    // [300, max(floor, 350)] - the old setup default of 500 therefore sizes at 350 now, a lower
+    // user value is respected down to the 300 MiB hard safety floor, and STRATA_SERVE_FREE_FLOOR_MIB
+    // above 350 raises the cap for rigs that want the old margin)
+    const int64_t reserve_cap_mib = std::max<int64_t>(serve_floor_mib, 350);
+    const int64_t reserve_eff_mib = (o.serve && native_pack)
+        ? std::max<int64_t>(300, std::min<int64_t>(o.vram_reserve_mib, reserve_cap_mib))
+        : o.vram_reserve_mib;
+    bool small_card_8g = false;   // (<= 8.5 GiB total: auto prefill chunk caps at 2048 - see the fits below)
+    {
+        size_t fb0 = 0, tb0 = 0;
+        if (cudaMemGetInfo(&fb0, &tb0) == cudaSuccess)
+            small_card_8g = tb0 <= (size_t) (8.5 * 1024.0 * 1024.0 * 1024.0);
+    }
     if (o.expert_cache < 0) {
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
@@ -6351,7 +6402,8 @@ int main(int argc, char** argv) {
             // it (default 256) so a larger prefill chunk is tried on a tight card; allocation still fails loudly.
             const int64_t min_slots =
                 (std::getenv("MNTQ_QM_PREFILL_MIN_SLOTS") ? std::atoll(std::getenv("MNTQ_QM_PREFILL_MIN_SLOTS")) : 256);
-            const int64_t ceiling = o.prefill_auto ? 8192 : std::min<int64_t>(o.prefill_chunk, 8192);
+            const int64_t ceiling = o.prefill_auto ? (small_card_8g ? 2048 : 8192)
+                                                   : std::min<int64_t>(o.prefill_chunk, 8192);
             // borrowing: the cache the VRAM holds with the reserve alone, and the slots a chunk's arena takes
             const int64_t full_slots = ((int64_t) free_b - (reserve_eff_mib << 20)) / blob;
             auto lend_for = [&](int64_t c) -> int64_t {
@@ -6523,7 +6575,7 @@ int main(int argc, char** argv) {
         // what a first request creates later (cuBLAS state, window graphs: ~100 MiB measured) ran the card out of
         // memory - "verify arena does not fit", cuBLAS status 14, "round capture".  So when the buffers will be the
         // prompt path's own, they come out of the cache's share, down to the floor the load line asks (STRATA_
-        // SERVE_FREE_FLOOR_MIB, default 500 MiB free once everything is loaded).  A card that can lend (or has the
+        // SERVE_FREE_FLOOR_MIB, default 350 MiB free once everything is loaded).  A card that can lend (or has the
         // room) is untouched: the floor only binds when the cache would eat into it.
         //
         // The qwen4 serve path never borrows (the repl's can_borrow is false - over borrowed slots later reads
@@ -6548,14 +6600,23 @@ int main(int argc, char** argv) {
                 return false;
             };
             if (q4_own || !can_lend(slots)) {
-                const int64_t own_mib = (int64_t) (strata::prefill::Prefill::bytes_needed(g, ss, o.prefill_auto ? 1024 : o.prefill_chunk) >> 20);
+                const int64_t own_mib = (int64_t) (strata::prefill::Prefill::bytes_needed(g, ss, o.prefill_auto ? 1024 : o.prefill_chunk) >> 20);   // (the 1024 basis the clamp always used: plan_lend picks the real chunk at request time within the cap above, and reserving its full arena here costs more slots than the capped chunk earns)
                 // (measured on an 8 GB card at --prefill 512 --spec 4: the prompt path took its bytes_needed + ~180 MiB of
                 // cuBLAS and staging state, the verify window ~90 MiB, the host-registered expert tiers' tables ~110 MiB)
                 const int64_t verify_mib = 16 * ((int64_t) o.spec + 2);
                 // --draft dflash2 loads AFTER the cache (serve setup: pack, buffers, K/V ring, draft head -
                 // "~1.2 GiB of VRAM in all", see the dflash2 bind failure note below); it comes out of the same
-                // free VRAM, so at sizing time it is charged here automatically.
-                const int64_t other_mib = 192 + 112 + (o.draft == "dflash2" ? 1229 : 0);
+                // free VRAM, so at sizing time it is charged here automatically.  The GGUF drafter's arena
+                // and buffers (~320 MiB) and a lazily-loaded MTP fallback (~360 MiB, only when the MTP was
+                // deferred and can still load after sizing) are charged the same way - the pack's 1229 MiB
+                // is measured (232 weights + 515 head + ~174 codebooks + ring/buffers/graphs).
+                int64_t drafter_mib = 0;
+                if (o.draft == "dflash2") drafter_mib += 1229;
+                if (!o.dflash.empty()) drafter_mib += 320;
+                if (mtp_deferred && !o.mtp.empty() &&
+                    !(o.draft == "dflash2" && o.draft_fallback != "mtp"))
+                    drafter_mib += 360;
+                const int64_t other_mib = 192 + 112 + drafter_mib;
                 const int64_t floor_mib = serve_floor_mib;
                 const int64_t post_mib = own_mib + verify_mib + other_mib;
                 const int64_t by_floor = ((int64_t) (free_b >> 20) - post_mib - floor_mib) * (1ll << 20) / blob;
@@ -7751,6 +7812,7 @@ int main(int argc, char** argv) {
         auto slots_for = lend_slots;
         if (o.prefill_auto) {
             for (const int64_t c : kAutoChunks) {
+                if (small_card_8g && c > 2048) continue;   // (<= 8.5 GiB: the arena at 4096+ costs more slots than the chunk earns)
                 const int64_t k = slots_for(c);
                 if (k + 128 <= xcache.slots() && k * 100 <= kAutoLendPct * xcache.slots()) {
                     chunk = c;
@@ -7858,10 +7920,7 @@ int main(int argc, char** argv) {
         int32_t* d_hist = nullptr;
         std::vector<int32_t> hist_stage(kHistSlots, -1);
         const int hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
-        if (const strata::core::OnDevice on_h(hist_dev); cudaMalloc(&d_hist, kHistSlots * sizeof(int32_t)) != cudaSuccess) {
-            std::fprintf(stderr, "mntq serve: the penalty-history allocation failed\n");
-            return 1;
-        }
+        // (allocated lazily at the first penalty-bearing request below: most serves never allocate it)
         strata::core::Verifier ver;
         strata::core::VerifyHits vh;
         vh.d_res = thits.d_res;
@@ -7942,6 +8001,7 @@ int main(int argc, char** argv) {
         const uint8_t* dflash_emb = nullptr;
         int dflash_emb_type = -1;
         std::vector<int32_t> dfl_out;
+        if (!o.dflash_taps.empty()) dflash.set_tap_override(o.dflash_taps);
         if (!o.dflash.empty() && n_stages == 1) {
             const strata::core::NativeEmbed* ne = strata::core::native_embed();
             if (!native_head.loaded() || ne == nullptr) {
@@ -8021,7 +8081,14 @@ int main(int argc, char** argv) {
             if (!dflash.draft_start(anchor, N, room, p_min, dflash_head, dflash_emb, dflash_emb_type, dflash.stream(), e))
                 return -1;
             dfl_out.clear();
-            if (!dflash.draft_finish(dfl_out, e, nullptr, 0, 0.0f)) return -1;
+            // (the cumulative-confidence gate, as the pack path sizes its window: draft_finish stops
+            // the walk once the product of selector confidences falls below --draft-conf - unset:
+            // STRATA_GLM_DFLASH_CUM, else 0.7; an explicit --draft-conf 0 disables it)
+            static const float dflash_env_cum = std::getenv("STRATA_GLM_DFLASH_CUM")
+                ? (float) std::atof(std::getenv("STRATA_GLM_DFLASH_CUM")) : -1.0f;
+            const float p_cum = o.draft_conf_set ? (float) o.draft_conf
+                                                 : (dflash_env_cum >= 0.0f ? dflash_env_cum : 0.7f);
+            if (!dflash.draft_finish(dfl_out, e, nullptr, 0, p_cum)) return -1;
             const int n = (int) std::min<size_t>(dfl_out.size(), (size_t) room);
             for (int i = 0; i < n; ++i) d[i] = dfl_out[i];
             return n;
@@ -8029,8 +8096,15 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2pak) ver.set_taps(df2pak.tap_layers(), df2pak_block_input);  // before init, as set_dflash above
 #endif
-        if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, ver_max_t, err) ||
-            !mtp.bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head, ver.final_R_all(), err)) {
+        if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, ver_max_t, err)) {
+            std::fprintf(stderr, "mntq serve: %s\n", err.c_str());
+            return 1;
+        }
+        // (the MTP layer binds - and its deferred load happens - only when it can actually draft: not
+        // behind a solo pack, not behind a bound GGUF drafter; a failed GGUF load falls back to it here)
+        if (!(use_df2pak && df2_solo_srv) && !use_dflash &&
+            (!ensure_mtp_loaded() ||
+             !mtp.bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head, ver.final_R_all(), err))) {
             std::fprintf(stderr, "mntq serve: %s\n", err.c_str());
             return 1;
         }
@@ -8469,7 +8543,7 @@ int main(int argc, char** argv) {
             cudaMemGetInfo(&free_b, &total_b);
             std::printf("INFO context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld spec=%d "
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
-                        "spec_min_p=%.2f engine=" STRATA_VERSION "\n",
+                        "spec_min_p=%.2f dflash=%d engine=" STRATA_VERSION "\n",
                         (long long) o.max_context, o.kv.c_str(),
                         (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[0].kv_mode == 1
                                          ? ss.qsa_states[0].n_slots * 4 : 0),
@@ -8478,17 +8552,18 @@ int main(int argc, char** argv) {
                         // (the RAM the experts take: with them read from the GGUF, the RAM tier's - sized to fit)
                         (long long) ((from_gguf ? gguf_src.resident_bytes() : strata::kernels::cpu::expert_layout().total)
                                      >> 20), pool.workers(), o.pcie_frac,
-                        o.spec_min_p);
+                        o.spec_min_p, (use_dflash || use_df2pak) ? 1 : 0);
             // (v1.1.32) the expert tiers, as the GLM engine's INFO names them: the Monitor's "where the experts live"
             const int64_t all_experts = (int64_t) g.n_layers * g.n_expert;
             const int64_t ram_experts = from_gguf ? gguf_src.resident_blobs() : all_experts;
             std::printf("INFO engine_kind=qwen experts=%lld vram_slots=%lld vram_gb=%.1f ram_slots=%lld ram_gb=%.1f mtp=%d"
-                        " vision_lend=%llu\n",
+                        " dflash=%d vision_lend=%llu\n",
                         (long long) all_experts, (long long) xcache.slots(), (double) xcache.bytes() / 1073741824.0,
                         (long long) ram_experts,
                         (double) (from_gguf ? gguf_src.resident_bytes() : strata::kernels::cpu::expert_layout().total) /
                             1073741824.0,
-                        o.mtp.empty() ? 0 : 1, (unsigned long long) vis_cap);
+                        o.mtp.empty() ? 0 : 1, (use_dflash || use_df2pak) ? 1 : 0,
+                        (unsigned long long) vis_cap);
         }
         start_serve_watchdog(60);   // one step (a prompt layer, a verify window) takes seconds
         std::printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
@@ -8956,6 +9031,10 @@ int main(int argc, char** argv) {
             // KV streaming: the drafter's ring may hold cells past `resume` from a longer turn; the main layers'
             // host copies and slots are always current (every writer writes both), so they need nothing
             if (resume > 0 && reread_to <= 0) mtp.kv_restore(resume);
+            // (the GGUF drafter's ring on a fresh read: positions from a previous lineage must not be
+            // skipped by inject() as "already there" - stale taps draft from the wrong conversation,
+            // worst on heavily quantized models; a checkpoint resume (resume > 0, same lineage) keeps it)
+            if (use_dflash && (reread_to > 0 || resume == 0)) dflash.reset(0);
 #if defined(STRATA_HAVE_DFLASH2)
             if (use_df2pak && !df2pak_dead) {
                 // The drafter's ring for this request: rebuild the window the checkpoint resume leaves
@@ -9195,6 +9274,28 @@ int main(int argc, char** argv) {
                     return df2pak.context(taps, rows, p0, ee);
                 };
             }
+            // (the GGUF drafter, chunked-prefill priming parity with the pack: capture the taps during
+            // the batched read into its pinned staging (the callback runs stream-synchronized per chunk),
+            // then inject below - without it a batched prompt read leaves the ring empty and the first
+            // rounds draft from nothing: early rejections and drift, worst on heavily quantized models)
+            if (use_dflash && !multi_gpu) {
+                sp.set_taps(dflash.target_layers(), read_from, 2048, false);
+                sp.on_taps = [&](const float* taps, int64_t rows, int64_t p0, std::string& ee) -> bool {
+                    const int64_t K = (int64_t) dflash.target_layers().size();
+                    const int64_t N = g.n_embd;
+                    for (int64_t r = 0; r < rows; ++r)
+                        for (int64_t k = 0; k < K; ++k) {
+                            float* dst = dflash.stage_row(p0 + r, (int) k);
+                            if (cudaMemcpy(dst, taps + ((size_t) r * (size_t) K + (size_t) k) * (size_t) N,
+                                           (size_t) N * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                                ee = "dflash prime: tap staging copy failed";
+                                return false;
+                            }
+                            dflash.staged(p0 + r, (int) k);
+                        }
+                    return true;
+                };
+            }
 #endif
             int64_t at = read_from;
             bool read_failed = false;
@@ -9245,6 +9346,16 @@ int main(int argc, char** argv) {
                     cancelled = true;   // stopped while reading the prompt: refill the lent slots below, then DONE cancel
                     break;
                 }
+                if (!win && use_dflash) {   // (the batched read primed the staging above: ring it now)
+                    if (!dflash.inject(at, to, dflash.stream(), err)) {
+                        std::fprintf(stderr, "mntq serve: %s\n", err.c_str());
+                        std::printf("ERR priming the DFlash2 drafter failed\n");
+                        std::fflush(stdout);
+                        if (cuda_context_broken(err)) return 1;
+                        read_failed = true;
+                        break;
+                    }
+                }
                 at = to;
                 if ((to == turn_at || to == root_at) && !checkpoint_at(to)) {
                     std::printf("ERR saving a conversation checkpoint failed\n");
@@ -9253,7 +9364,7 @@ int main(int argc, char** argv) {
                 }
             }
 #if defined(STRATA_HAVE_DFLASH2)
-            if (use_df2pak) sp.clear_taps();
+            if (use_df2pak || use_dflash) sp.clear_taps();
 #endif
             if (read_failed) {
                 // The expert cache is whole again (the lent slots hold their experts), and the next request reads
@@ -9304,6 +9415,12 @@ int main(int argc, char** argv) {
                                  e.c_str());
                     df2pak_dead = true;
                     df2pak.reset();
+                    if (!mtp_loaded && !o.mtp.empty()) {   // (solo pack: its MTP was never loaded - bring it up now, the fallback it always was)
+                        std::string le;
+                        if (ensure_mtp_loaded())
+                            mtp.bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
+                                     ver.final_R_all(), le);
+                    }
                     return true;
                 }
                 df2pak_ndraft = 0;
@@ -9370,11 +9487,13 @@ int main(int argc, char** argv) {
                     int room = (int) std::min<int64_t>((int64_t) (S - 1), (int64_t) (o.max_context - p - 1));
                     if (o.spec_draft_n_max > 0 && room > o.spec_draft_n_max) room = o.spec_draft_n_max;  // --spec-draft-n-max
                     if (room > 0) {
-                        // The gate is OFF unless --spec-min-p asks for it: `draft_finish` cuts the block at the FIRST
-                        // position whose selector confidence is below p_min, and that confidence is a softmax over the
-                        // row's 16 candidates (typically 0.3-0.9), so the old 0.95 fallback threw the whole block away
-                        // (measured: 0.48 drafts offered a round while the drafter still paid its full 8-row cost) and
-                        // DFlash ran at ~non-speculative speed.  Verify is lossless, so a wider block can only help.
+                        // The per-token gate is OFF unless --spec-min-p asks for it: `draft_finish` cuts the block at
+                        // the FIRST position whose selector confidence is below p_min, and that confidence is a softmax
+                        // over the row's 16 candidates (typically 0.3-0.9), so the old 0.95 fallback threw the whole
+                        // block away (measured: 0.48 drafts offered a round while the drafter still paid its full 8-row
+                        // cost) and DFlash ran at ~non-speculative speed.  The cumulative gate (product of confidences
+                        // >= --draft-conf, default 0.7 - the pack path's window rule) is applied inside draft_finish
+                        // instead, so unaffordable drafts are never offered to the verifier at all.
                         const float pmin = req_spec_min_p > 0.0 ? (float) req_spec_min_p : 0.0f;
                         const int n = dflash_round(x, p, room, pmin, drafts.data(), err);
                         if (n < 0) std::fprintf(stderr, "mntq serve: dflash draft: %s\n", err.c_str());
@@ -9433,6 +9552,15 @@ int main(int argc, char** argv) {
                 drive.d.experts = 0;
                 drive.d.failed = false;
                 apply_pending_lagged();
+                if (hist_n > 0 && d_hist == nullptr) {   // (the penalty-history buffer: first use only)
+                    const strata::core::OnDevice on_h(hist_dev);
+                    if (cudaMalloc(&d_hist, kHistSlots * sizeof(int32_t)) != cudaSuccess) {
+                        std::fprintf(stderr, "mntq serve: the penalty-history allocation failed\n");
+                        std::printf("ERR the penalty-history allocation failed\n");
+                        std::fflush(stdout);
+                        return 1;
+                    }
+                }
                 if (hist_n > 0) {
                     // the tails the penalties count over, ONE PER ROW: the tokens the state has consumed, the
                     // fed-back head `x` (it joins `consumed` only after this window commits), then the drafts
@@ -9766,6 +9894,7 @@ int main(int argc, char** argv) {
     const uint8_t* dflash_emb = nullptr;
     int dflash_emb_type = -1;
     std::vector<int32_t> dfl_out;
+    if (!o.dflash_taps.empty()) dflash.set_tap_override(o.dflash_taps);
     if (!o.dflash.empty()) {
         const strata::core::NativeEmbed* ne = strata::core::native_embed();
         const char* vle0 = std::getenv("MNTQ_VER_LE");
@@ -9904,8 +10033,8 @@ int main(int argc, char** argv) {
         // prompt).  qwen35moe's drafter is fed the chunk's rows directly (`mtp.prefill`, the way its verify
         // windows feed it): `draft_kv` relayouts the G2 artifact's shared K/V and is not this model's.
         std::function<bool(const float*, int64_t, int64_t, std::string&)> mtp_chunk;
-        if (!o.mtp.empty() && !(use_df2pak && df2_solo)) {
-            if (!mtp.bind(wt, &native_head, nullptr, err)) {
+        if (!o.mtp.empty() && !use_dflash && !(use_df2pak && df2_solo)) {
+            if (!ensure_mtp_loaded() || !mtp.bind(wt, &native_head, nullptr, err)) {
                 std::fprintf(stderr, "mntq generate: %s\n", err.c_str());
                 return 1;
             }
@@ -10279,7 +10408,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         const bool use_mtp = !o.mtp.empty() && vle == nullptr && !(use_df2pak && df2_solo);
-        if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
+        if (use_mtp && (!ensure_mtp_loaded() || !mtp.bind(wt, &native_head, ver.final_R_all(), err))) {
             std::fprintf(stderr, "mntq generate: %s\n", err.c_str());
             return 1;
         }
@@ -10325,7 +10454,14 @@ int main(int argc, char** argv) {
             if (!dflash.draft_start(anchor, N, room, p_min, dflash_head, dflash_emb, dflash_emb_type, dflash.stream(), e))
                 return -1;
             dfl_out.clear();
-            if (!dflash.draft_finish(dfl_out, e, nullptr, 0, 0.0f)) return -1;
+            // (the cumulative-confidence gate, as the pack path sizes its window: draft_finish stops
+            // the walk once the product of selector confidences falls below --draft-conf - unset:
+            // STRATA_GLM_DFLASH_CUM, else 0.7; an explicit --draft-conf 0 disables it)
+            static const float dflash_env_cum = std::getenv("STRATA_GLM_DFLASH_CUM")
+                ? (float) std::atof(std::getenv("STRATA_GLM_DFLASH_CUM")) : -1.0f;
+            const float p_cum = o.draft_conf_set ? (float) o.draft_conf
+                                                 : (dflash_env_cum >= 0.0f ? dflash_env_cum : 0.7f);
+            if (!dflash.draft_finish(dfl_out, e, nullptr, 0, p_cum)) return -1;
             const int n = (int) std::min<size_t>(dfl_out.size(), (size_t) room);
             for (int i = 0; i < n; ++i) d[i] = dfl_out[i];
             return n;
@@ -11990,12 +12126,12 @@ int main(int argc, char** argv) {
             const int row_parallel = row_parallel_env != nullptr ? std::atoi(row_parallel_env) : 1;
             const int row_cap = std::min(row_parallel, 4);
             if (native_serve) {
-                std::printf("INFO context=%lld kv=%s spec=%d mtp_max=%d lookup=%d lookup_max=%d engine=" STRATA_VERSION "\n",
+                std::printf("INFO context=%lld kv=%s spec=%d mtp_max=%d lookup=%d lookup_max=%d dflash=%d engine=" STRATA_VERSION "\n",
                             (long long) o.max_context, o.kv.c_str(), o.spec, o.mtp_max_t, o.suffix_draft,
-                            o.lookup_max_t);
-                std::printf("INFO engine_kind=qwen experts=%lld vram_slots=%lld mtp=%d vision_lend=0\n",
+                            o.lookup_max_t, (use_dflash || use_df2pak) ? 1 : 0);
+                std::printf("INFO engine_kind=qwen experts=%lld vram_slots=%lld mtp=%d dflash=%d vision_lend=0\n",
                             (long long) (g.n_layers * g.n_expert), (long long) xcache.slots(),
-                            o.mtp.empty() ? 0 : 1);
+                            o.mtp.empty() ? 0 : 1, (use_dflash || use_df2pak) ? 1 : 0);
                 std::fflush(stdout);
                 if (!ctx_reset()) {
                     turn_failed("the context reset failed");
@@ -13046,6 +13182,10 @@ int main(int argc, char** argv) {
                                      ee.c_str());
                         df2pak_dead = true;
                         df2pak.reset();
+                        if (!mtp_loaded && !o.mtp.empty()) {   // (solo pack: its MTP was never loaded - bring it up now, the fallback it always was)
+                            std::string le;
+                            if (ensure_mtp_loaded()) mtp.bind(wt, &native_head, ver.final_R_all(), le);
+                        }
                         return true;
                     }
                     df2pak_ndraft = 0;
@@ -13098,7 +13238,7 @@ int main(int argc, char** argv) {
                                                          (int64_t) (o.max_context - p - 1));
                         if (o.spec_draft_n_max > 0 && room > o.spec_draft_n_max) room = o.spec_draft_n_max;  // --spec-draft-n-max
                         if (room > 0) {
-                            // No confidence gate unless --spec-min-p sets one (see the serve loop).
+                            // No per-token gate unless --spec-min-p sets one; the cumulative gate is inside dflash_round (see the serve loop).
                             const float pmin = o.spec_min_p > 0.0 ? (float) o.spec_min_p : 0.0f;
                             const int n = dflash_round(x, p, room, pmin, drafts.data(), e);
                             if (n < 0) std::fprintf(stderr, "mntq repl: dflash draft: %s\n", e.c_str());

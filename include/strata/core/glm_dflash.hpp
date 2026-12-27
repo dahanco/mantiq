@@ -44,6 +44,9 @@ public:
     /// Reads the GGUF and puts its weights, its K/V ring and its buffers on CUDA device `dev` (the device of the
     /// target's last part: its output head).  Before the target's expert pool is sized, so the pool leaves room.
     bool load(const std::string& path, int dev, std::string& err);
+    /// Replace the GGUF's dflash.target_layers at load (--dflash-tap-override): the same count, each a target
+    /// layer.  Call before load(); load() refuses a count mismatch, bind() the out-of-range layers.
+    void set_tap_override(const std::vector<int>& taps);
     /// Checks the drafter against the target it serves (hidden size, vocabulary, the trunk layers it reads).
     bool bind(int target_embd, int target_vocab, int target_layers, std::string& err);
     int dev() const;

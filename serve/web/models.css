@@ -7,6 +7,9 @@
 /* adding a model (Add Local Model) */
 .mdl-add { gap: 10px; padding: 16px 18px; }
 .mdl-add__bar { width: 100%; }
+/* no count named yet (an MTP build before its first experts line): a full-width pulsing bar, so the
+   wait reads as working - never an empty track that looks finished/stuck */
+.mdl-add__bar.is-indeterminate > span { width: 100%; animation: pulse 1.2s ease-in-out infinite; }
 .mdl-add__head { display: flex; justify-content: space-between; gap: 12px; }
 .mdl-add__pills { display: flex; align-items: center; gap: 8px; }
 .mdl-add > span { font-size: var(--st-fs-sm); color: var(--st-ink-muted); }

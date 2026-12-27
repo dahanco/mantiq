@@ -1,8 +1,15 @@
-"""`mntq.py --connect <harness>`: write Mantiq's provider into OpenCode's or Pi's own config file, and
-`--connect-check`: prove the saved config reaches this server and that a tool call comes back shaped the
-way the harness sends it.  Adapted from Strata's `strata connect` (terminal/strata_cli/launch/harness.py
-and check.py): same merge/backup discipline and probe shape, scoped to the two harnesses Mantiq presets
-(examples/harnesses/) and to Mantiq's own config conventions.  Standard library only.
+"""`mntq.py --connect <harness>`: write Mantiq's provider into OpenCode's, Pi's or Hermes' own config
+file, and `--connect-check`: prove the saved config reaches this server and that a tool call comes back
+shaped the way the harness sends it.  Adapted from Strata's `strata connect`
+(terminal/strata_cli/launch/harness.py and check.py): same merge/backup discipline and probe shape,
+scoped to the harnesses Mantiq presets (examples/harnesses/) and to Mantiq's own config conventions.
+
+Hermes (`config.yaml` in the Hermes home) is YAML, the odd one out: it is read/written through PyYAML when
+that is importable (the dashboard's bundled Python has it); without it, `--connect hermes` says so instead
+of guessing at the file.  The home is resolved the way Hermes itself does (hermes_constants:
+`$HERMES_HOME`, else the `hermes` folder under LOCALAPPDATA on Windows, else `~/.hermes`) - writing
+`~/.hermes` on
+Windows lands in a file the CLI never reads ("Unknown provider").  Everything else here is stdlib only.
 
 Layering: depends on constants (ME, say/ok/warn) and utils (atomic_write_json, extract_flag_int) only.
 """
@@ -11,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -40,7 +48,8 @@ __all__ = [
     "write_connect_config",
 ]
 
-SUPPORTED_HARNESSES = ("opencode", "pi")
+SUPPORTED_HARNESSES = ("opencode", "pi", "hermes")
+HARNESS_TITLES = {"opencode": "OpenCode", "pi": "Pi", "hermes": "Hermes"}
 PLACEHOLDER_KEY = "mantiq-local"      # the key written when the server config names none (not a secret)
 OUTPUT_CAP = 4096                     # the output cap the tested harness configs used
 DEFAULT_CONTEXT = 32768
@@ -111,15 +120,30 @@ def resolve_target(url: str | None = None, config_dicts: Sequence[dict] = ()) ->
                          api_key=str(cfg.get("api_key") or PLACEHOLDER_KEY))
 
 
-def config_path_for(harness: str, *, home: Path | None = None, xdg_config_home: str | None = None) -> Path:
+def config_path_for(harness: str, *, home: Path | None = None, xdg_config_home: str | None = None,
+                    hermes_home: str | Path | None = None) -> Path:
     """Where the harness keeps its user config: OpenCode under $XDG_CONFIG_HOME/opencode/ (or
-    ~/.config/opencode/ on every platform, Windows included), Pi under ~/.pi/agent/."""
+    ~/.config/opencode/ on every platform, Windows included), Pi under ~/.pi/agent/, Hermes in its
+    home ($HERMES_HOME, else %LOCALAPPDATA%\\hermes on Windows, else ~/.hermes - hermes_constants'
+    _platform_default_hermes_home; ~/.hermes on Windows is a file the CLI never reads)."""
     home = Path(home) if home is not None else Path.home()
     if harness == "opencode":
         base = Path(xdg_config_home) if xdg_config_home else home / ".config"
         return base / "opencode" / "opencode.json"
     if harness == "pi":
         return home / ".pi" / "agent" / "models.json"
+    if harness == "hermes":
+        if hermes_home:
+            return Path(hermes_home) / "config.yaml"
+        env_home = os.environ.get("HERMES_HOME", "").strip()
+        if env_home:
+            return Path(os.path.expandvars(os.path.expanduser(env_home))) / "config.yaml"
+        suffix = os.environ.get("HERMES_DATA_DIR_SUFFIX", "")
+        if sys.platform == "win32":
+            local = os.environ.get("LOCALAPPDATA", "").strip()
+            base = Path(local) if local else home / "AppData" / "Local"
+            return base / ("hermes" + suffix) / "config.yaml"
+        return home / (".hermes" + suffix) / "config.yaml"
     raise ValueError(f"unknown harness {harness!r}: expected one of {', '.join(SUPPORTED_HARNESSES)}")
 
 
@@ -158,6 +182,20 @@ def provider_config(harness: str, target: ConnectTarget) -> dict:
                 "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
             }],
         }}}
+    if harness == "hermes":
+        # Hermes' providers.<key> shape (hermes_cli/config_providers.py): `api` is the base URL,
+        # `api_key`/`default_model` are first-class keys, `models` is a list of ids (or objects).
+        # The per-model object carries context_length: Hermes honors
+        # custom_providers[].models.<id>.context_length over endpoint discovery/fallback
+        # (hermes_cli/model_switch.py), so a bare [id] would show Hermes' guessed window -
+        # the placeholder's 32768 while loading, or its fallback - not this server's context.
+        return {"providers": {"mantiq": {
+            "api": target.base_url,
+            "api_key": target.api_key,
+            "name": "Mantiq (local)",
+            "default_model": target.model,
+            "models": [{"id": target.model, "context_length": target.context}],
+        }}}
     raise ValueError(f"unknown harness {harness!r}: expected one of {', '.join(SUPPORTED_HARNESSES)}")
 
 
@@ -170,29 +208,88 @@ def _merge(old, new):
     return new
 
 
+def _yaml_module():
+    """PyYAML, imported lazily: only Hermes' config.yaml needs it, and the JSON harnesses must not
+    depend on it.  The dashboard's bundled Python carries PyYAML; a bare `python mntq.py` may not."""
+    try:
+        import yaml
+    except ImportError as e:
+        raise RuntimeError(
+            "Hermes keeps its config in YAML (~/.hermes/config.yaml), which Mantiq reads/writes "
+            "through PyYAML - this Python has none: install it (`pip install pyyaml`) or run the "
+            "bundled dashboard Python, then run the connect again") from e
+    return yaml
+
+
+def _load_harness_config(path: Path, harness: str):
+    """The saved config as a dict, or None when the file is not a JSON/YAML object (the caller then
+    replaces it, backed up).  An empty Hermes file reads as {} (nothing to preserve, nothing lost)."""
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    if harness == "hermes":
+        data = _yaml_module().safe_load(text) or {}
+        return data if isinstance(data, dict) else None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _dump_harness_config(data: dict, harness: str) -> str:
+    if harness == "hermes":
+        return _yaml_module().safe_dump(data, sort_keys=False, default_flow_style=False)
+    return json.dumps(data, indent=2) + "\n"
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def merge_provider_config(old: dict, harness: str, fragment: dict) -> dict:
     """Deep-merge the mantiq fragment into the user's config (new wins on the mantiq keys, everything
-    else preserved).  OpenCode also gets a default model when none is set."""
+    else preserved).  OpenCode also gets a default model when none is set; Hermes gets the mantiq
+    defaults filled into its `model:` section only where that section leaves them unset (an existing
+    Ollama default keeps winning - `--provider mantiq` still selects this entry)."""
     merged = _merge(old, fragment)
     if harness == "opencode" and not merged.get("model"):
         model = next(iter((fragment.get("provider") or {}).get("mantiq", {}).get("models") or {}), None)
         if model:
             merged["model"] = f"mantiq/{model}"
+    if harness == "hermes":
+        entry = (fragment.get("providers") or {}).get("mantiq") or {}
+        model = entry.get("default_model")
+        if model:
+            cur = merged.get("model")
+            if cur is None:
+                first = (entry.get("models") or [{}])[0]
+                ctx = first.get("context_length") if isinstance(first, dict) else None
+                merged["model"] = {"provider": "mantiq", "default": model,
+                                   "base_url": entry.get("api"), "api_key": entry.get("api_key"),
+                                   **({"context_length": ctx} if isinstance(ctx, int) else {})}
+            elif isinstance(cur, dict):
+                cur.setdefault("provider", "mantiq")
+                cur.setdefault("default", model)
+                if cur.get("provider") == "mantiq":
+                    cur.setdefault("base_url", entry.get("api"))
+                    cur.setdefault("api_key", entry.get("api_key"))
     return merged
 
 
 def write_connect_config(harness: str, target: ConnectTarget, *, dry_run: bool = False,
                          home: Path | None = None, xdg_config_home: str | None = None,
+                         hermes_home: str | Path | None = None,
                          now: str | None = None) -> ConnectWriteResult:
     """Write (or, dry-run, only plan) the merged config.  An existing file is copied to
     `<name>.bak.<YYYYMMDD-HHMMSS>` first; a file that is not JSON is replaced (still backed up)."""
-    path = config_path_for(harness, home=home, xdg_config_home=xdg_config_home)
+    path = config_path_for(harness, home=home, xdg_config_home=xdg_config_home, hermes_home=hermes_home)
     fragment = provider_config(harness, target)
     existed = path.is_file()
     merged: dict[str, Any] = merge_provider_config({}, harness, fragment)
     if existed:
         try:
-            old = json.loads(path.read_text(encoding="utf-8-sig"))
+            old = _load_harness_config(path, harness)
         except (OSError, ValueError):
             old = None
         if isinstance(old, dict):
@@ -202,7 +299,7 @@ def write_connect_config(harness: str, target: ConnectTarget, *, dry_run: bool =
             action = "replaced"
     else:
         action = "created"
-    text = json.dumps(merged, indent=2) + "\n"
+    text = _dump_harness_config(merged, harness)
     if existed and path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n") == text:
         return ConnectWriteResult(path, None, "unchanged")
     stamp = now or time.strftime("%Y%m%d-%H%M%S")
@@ -212,7 +309,11 @@ def write_connect_config(harness: str, target: ConnectTarget, *, dry_run: bool =
     path.parent.mkdir(parents=True, exist_ok=True)
     if backup is not None:
         shutil.copy2(path, backup)
-    atomic_write_json(path, merged, indent=2)
+    if harness == "hermes":
+        _atomic_write_text(path, text)      # YAML (comments in the old file do not survive a rewrite;
+                                            # the .bak copy above keeps them)
+    else:
+        atomic_write_json(path, merged, indent=2)
     try:
         os.chmod(path, 0o600)          # it can hold the API key (best effort, POSIX semantics)
     except OSError:
@@ -230,11 +331,15 @@ def audit_config(harness: str, path: Path, model: str | None = None) -> tuple[Ch
     if not path.is_file():
         return CheckResult("config", False, f"no config at {path}: {hint}"), None
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data = _load_harness_config(path, harness)
+    except RuntimeError as e:
+        return CheckResult("config", False, str(e)), None
     except (OSError, ValueError) as e:
-        return CheckResult("config", False, f"{path} is not valid JSON ({e}): {hint}"), None
+        kind = "YAML" if harness == "hermes" else "JSON"
+        return CheckResult("config", False, f"{path} is not valid {kind} ({e}): {hint}"), None
     if not isinstance(data, dict):
-        return CheckResult("config", False, f"{path} is not a JSON object: {hint}"), None
+        kind = "YAML" if harness == "hermes" else "JSON"
+        return CheckResult("config", False, f"{path} is not a {kind} object: {hint}"), None
     if harness == "opencode":
         provider = ((data.get("provider") or {}).get("mantiq") or {})
         options = provider.get("options") or {}
@@ -249,6 +354,33 @@ def audit_config(harness: str, path: Path, model: str | None = None) -> tuple[Ch
         return (CheckResult("config", True, f"{path}: mantiq provider for {model} at {base}"),
                 ConnectTarget(base_url=_server_root(str(base)) + "/v1", model=str(model), context=context,
                               api_key=str(options.get("apiKey") or PLACEHOLDER_KEY)))
+    if harness == "hermes":
+        provider = ((data.get("providers") or {}).get("mantiq") or {})
+        if not isinstance(provider, dict):
+            return CheckResult("config", False, f"{path}: no usable mantiq provider (api/models): {hint}"), None
+        raw_models = provider.get("models") or []
+        ids: list[str] = []
+        ctx_by_id: dict[str, int] = {}
+        for m in raw_models if isinstance(raw_models, list) else []:
+            mid = m if isinstance(m, str) else (m.get("id") or m.get("name")) if isinstance(m, dict) else None
+            if mid:
+                ids.append(str(mid))
+                if isinstance(m, dict) and isinstance(m.get("context_length"), int):
+                    ctx_by_id[str(mid)] = m["context_length"]
+        model = model if model in ids else (str(provider.get("default_model") or "") or (ids[0] if ids else None))
+        base = provider.get("api") or provider.get("base_url") or provider.get("url")
+        if not base or not model:
+            return CheckResult("config", False, f"{path}: no usable mantiq provider (api/models): {hint}"), None
+        top = data.get("model") if isinstance(data.get("model"), dict) else {}
+        # The per-model context_length this entry saved (what Hermes honors) when there is one;
+        # the top-level model.context_length pin only counts when this entry is the default route.
+        context = ctx_by_id.get(str(model)) or (
+            top.get("context_length") if top.get("provider") == "mantiq" and isinstance(top.get("context_length"), int)
+            else DEFAULT_CONTEXT)
+        return (CheckResult("config", True, f"{path}: mantiq provider for {model} at {base}"),
+                ConnectTarget(base_url=_server_root(str(base)) + "/v1", model=str(model),
+                              context=int(context),
+                              api_key=str(provider.get("api_key") or top.get("api_key") or PLACEHOLDER_KEY)))
     provider = ((data.get("providers") or {}).get("mantiq") or {})
     models = provider.get("models") or []
     entries = [m for m in models if isinstance(m, dict)] if isinstance(models, list) else []
@@ -293,8 +425,16 @@ def probe_server(target: ConnectTarget, *, timeout: float = 5.0) -> CheckResult:
         data = _request(target.base_url + "/models", target, None, timeout)
     except Exception as e:  # noqa: BLE001 - a probe reports, it does not raise
         return CheckResult("server", False, _why(e))
-    ids = [m.get("id") for m in data.get("data") or [] if isinstance(m, dict)]
-    detail = f"{target.base_url}/models answered" + (f" (models: {', '.join(str(i) for i in ids[:4])})" if ids else " (no models listed)")
+    ids = [str(m.get("id") or "") for m in data.get("data") or [] if isinstance(m, dict)]
+    ids = [i for i in ids if i]
+    if not ids:
+        # The early dashboard answers with its placeholder engine before any model is loaded (its
+        # canned text then "calls" ping_workspace with {}): a failed check here must say to finish
+        # the load, not blame the tool call.
+        return CheckResult("server", False,
+                           "the server answered but no model is loaded yet (the dashboard's placeholder "
+                           "is serving) - finish the setup / load a model in the Mantiq window, then test again")
+    detail = f"{target.base_url}/models answered (models: {', '.join(ids[:4])})"
     return CheckResult("server", True, detail)
 
 
@@ -393,12 +533,13 @@ def probe_tool_call(harness: str, target: ConnectTarget, *, timeout: float = 240
 
 def run_connect(harness: str, *, check: bool = False, url: str | None = None, dry_run: bool = False,
                 config_dicts: Sequence[dict] = (), home: Path | None = None,
-                xdg_config_home: str | None = None, timeout: float = 240.0) -> int:
+                xdg_config_home: str | None = None, hermes_home: str | Path | None = None,
+                timeout: float = 240.0) -> int:
     """`--connect` (write/merge the provider), `--connect-check` / `--connect --check` (audit + probe).
     Returns the process exit code: 0 only when the step(s) succeeded."""
     target = resolve_target(url, config_dicts)
     if check:
-        path = config_path_for(harness, home=home, xdg_config_home=xdg_config_home)
+        path = config_path_for(harness, home=home, xdg_config_home=xdg_config_home, hermes_home=hermes_home)
         results: list[CheckResult] = []
         config_result, saved = audit_config(harness, path, target.model)
         results.append(config_result)
@@ -416,18 +557,18 @@ def run_connect(harness: str, *, check: bool = False, url: str | None = None, dr
     # limits would otherwise be written from DEFAULT_CONTEXT and the harness would compact far too early.
     target = live_target(target)
     result = write_connect_config(harness, target, dry_run=dry_run, home=home,
-                                  xdg_config_home=xdg_config_home)
+                                  xdg_config_home=xdg_config_home, hermes_home=hermes_home)
     verb = {"created": "created", "merged": "merged into", "replaced": "replaced (not JSON) ",
             "would_create": "would create", "would_merge": "would merge into",
             "would_replace": "would replace (not JSON) ", "unchanged": "already up to date: "}[result.action]
     say(f"{verb} {result.path}" + (f"  (backup: {result.backup})" if result.backup else ""))
     if dry_run:
-        lines = json.dumps(provider_config(harness, target), indent=2).splitlines()
+        lines = _dump_harness_config(provider_config(harness, target), harness).splitlines()
         say("Dry run: nothing was written. The mantiq entry:")
         for line in lines:
             say("  " + line)
     else:
-        ok("restart the harness (OpenCode / Pi) to pick it up" if result.action != "unchanged"
+        ok(f"restart {HARNESS_TITLES.get(harness, harness)} to pick it up" if result.action != "unchanged"
            else "the config already held exactly this entry")
         say(f"  then check it any time: {ME} --connect-check {harness}")
     return 0

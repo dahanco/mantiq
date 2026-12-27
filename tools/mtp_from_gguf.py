@@ -149,12 +149,16 @@ def main() -> int:
         gu_t, d_t = tens[f"blk.{b}.ffn_gate_exps.weight"], tens[f"blk.{b}.ffn_down_exps.weight"]
         u_t = tens[f"blk.{b}.ffn_up_exps.weight"]
         # ---- the experts: the block's own blocks, gate/up rows then down rows, one expert after another
+        print(f"  experts 0/{NE} (0 s)", flush=True)   # (the dashboard's bar starts now, not at the first chunk)
+        t0 = time.time()
         with open(out / "experts.bin.tmp", "wb") as f:
             g_raw, u_raw, dn_raw = raw("ffn_gate_exps.weight"), raw("ffn_up_exps.weight"), raw("ffn_down_exps.weight")
             for e in range(NE):
                 f.write(g_raw[e].tobytes())
                 f.write(u_raw[e].tobytes())
                 f.write(dn_raw[e].tobytes())
+                if (e + 1) % 32 == 0:
+                    print(f"  experts {e + 1}/{NE} ({time.time() - t0:.0f} s)", flush=True)
         (out / "experts.bin.tmp").replace(out / "experts.bin")
         (out / "experts.txt").write_text(
             f"{int(gu_t.tensor_type)} {int(u_t.tensor_type)} {int(d_t.tensor_type)} {H} {FF}\n", encoding="utf-8")
@@ -189,6 +193,7 @@ def main() -> int:
         # ---- the experts: per expert, so the whole block never sits in RAM as float32
         gate_t, up_t, down_t = (tens[f"blk.{b}.ffn_{k}_exps.weight"] for k in ("gate", "up", "down"))
         raw3 = [np.asarray(t.data) for t in (gate_t, up_t, down_t)]
+        print(f"  experts 0/{NE} (0 s)", flush=True)   # (the dashboard's bar starts now, not at expert 128)
         with open(out / "experts.bin.tmp", "wb") as f:
             for e in range(NE):
                 g = dequantize(raw3[0][e], gate_t.tensor_type).reshape(FF, H)
@@ -197,7 +202,7 @@ def main() -> int:
                 gu = q2_0(np.concatenate([g, u], axis=0)).reshape(2 * FF, H // 64 * 18)
                 dn = q2_0(d).reshape(H, FF // 64 * 18)
                 f.write(blob_of_g(gu, dn, H, FF))
-                if (e + 1) % 128 == 0:
+                if (e + 1) % 32 == 0:
                     print(f"  experts {e + 1}/{NE} ({time.time() - t0:.0f} s)", flush=True)
         (out / "experts.bin.tmp").replace(out / "experts.bin")
         eh = f32("nextn.eh_proj.weight")                     # (H, 2H): rows out, columns in

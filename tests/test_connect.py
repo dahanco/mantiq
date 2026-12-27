@@ -16,6 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from mantiq_core.connect import (
+    SUPPORTED_HARNESSES,
     ConnectTarget,
     audit_config,
     config_path_for,
@@ -23,6 +24,12 @@ from mantiq_core.connect import (
     run_connect,
     write_connect_config,
 )
+
+try:
+    import yaml
+except ImportError:                      # Hermes is YAML; without PyYAML its tests skip, not fail
+    yaml = None
+needs_yaml = unittest.skipUnless(yaml is not None, "PyYAML not installed (Hermes config is YAML)")
 
 
 def target(base="http://127.0.0.1:7711/v1", model="qwen35moe", context=32768):
@@ -44,8 +51,10 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    blank_id = False       # the early dashboard's placeholder: /v1/models with an empty id
+
     def do_GET(self):
-        model = {"id": "qwen35moe"}
+        model = {"id": "" if Handler.blank_id else "qwen35moe"}
         if Handler.context:
             model["context_length"] = Handler.context
         self._send({"object": "list", "data": [model]})
@@ -98,6 +107,21 @@ class PathResolutionTest(unittest.TestCase):
     def test_pi_path(self):
         home = Path("/home/tester")
         self.assertEqual(config_path_for("pi", home=home), home / ".pi" / "agent" / "models.json")
+
+    def test_hermes_path_and_supported_list(self):
+        # Hermes' own resolution (hermes_constants): $HERMES_HOME wins, else %LOCALAPPDATA%\hermes
+        # on Windows, else ~/.hermes. (Writing ~/.hermes on Windows produced "Unknown provider 'mantiq'"
+        # live: the CLI reads the LOCALAPPDATA config only.)
+        import os as _os
+        from unittest import mock
+        home = Path("/home/tester")
+        with mock.patch.dict(_os.environ, {"HERMES_HOME": "/hh"}, clear=False):
+            self.assertEqual(config_path_for("hermes", home=home), Path("/hh/config.yaml"))
+        with mock.patch.dict(_os.environ, {"HERMES_HOME": "", "LOCALAPPDATA": "/lad"}, clear=False):
+            self.assertEqual(config_path_for("hermes", home=home),
+                             Path("/lad/hermes/config.yaml") if _os.name == "nt"
+                             else home / ".hermes" / "config.yaml")
+        self.assertEqual(SUPPORTED_HARNESSES, ("opencode", "pi", "hermes"))
 
     def test_unknown_harness_raises(self):
         with self.assertRaises(ValueError):
@@ -182,6 +206,64 @@ class WriteConfigTest(unittest.TestCase):
             self.assertEqual(data["providers"]["mantiq"]["api"], "openai-completions")
             self.assertTrue((path.parent / "models.json.bak.20260101-120000").is_file())
 
+    @needs_yaml
+    def test_hermes_merge_preserves_defaults_and_other_providers(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            path = home / ".hermes" / "config.yaml"
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                "model:\n"
+                "    api_key: ollama\n"
+                "    base_url: http://127.0.0.1:11434/v1\n"
+                "    default: gemma4\n"
+                "    provider: ollama-launch\n"
+                "providers:\n"
+                "    ollama-launch:\n"
+                "        api: http://127.0.0.1:11434/v1\n"
+                "        default_model: gemma4\n"
+                "        models:\n"
+                "            - gemma4\n"
+                "        name: Ollama\n",
+                encoding="utf-8")
+            r = write_connect_config("hermes", target(), home=home, hermes_home=home / ".hermes", now="20260101-120000")
+            self.assertEqual(r.action, "merged")
+            self.assertEqual(r.backup.name, "config.yaml.bak.20260101-120000")
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+            self.assertEqual(data["providers"]["ollama-launch"]["default_model"], "gemma4")
+            entry = data["providers"]["mantiq"]
+            self.assertEqual(entry["api"], "http://127.0.0.1:7711/v1")
+            self.assertEqual(entry["default_model"], "qwen35moe")
+            self.assertEqual(entry["models"], [{"id": "qwen35moe", "context_length": 32768}])
+            self.assertEqual(entry["api_key"], "mantiq-local")
+            # the existing default route is untouched: mantiq is opt-in via --provider
+            self.assertEqual((data["model"]["provider"], data["model"]["default"]), ("ollama-launch", "gemma4"))
+            self.assertTrue((path.parent / "config.yaml.bak.20260101-120000").is_file())
+
+    @needs_yaml
+    def test_hermes_fresh_creation_sets_mantiq_defaults(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            r = write_connect_config("hermes", target(), home=home, hermes_home=home / ".hermes")
+            self.assertEqual(r.action, "created")
+            data = yaml.safe_load((home / ".hermes" / "config.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(data["providers"]["mantiq"]["models"],
+                             [{"id": "qwen35moe", "context_length": 32768}])
+            self.assertEqual(data["model"]["provider"], "mantiq")
+            self.assertEqual(data["model"]["default"], "qwen35moe")
+            self.assertEqual(data["model"]["context_length"], 32768)
+
+    @needs_yaml
+    def test_hermes_audit_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            write_connect_config("hermes", target("http://127.0.0.1:7712/v1", "qwen35moe", 65536), home=home, hermes_home=home / ".hermes")
+            result, saved = audit_config("hermes", home / ".hermes" / "config.yaml")
+            self.assertTrue(result.ok, result.detail)
+            self.assertEqual((saved.base_url, saved.model, saved.api_key),
+                             ("http://127.0.0.1:7712/v1", "qwen35moe", "mantiq-local"))
+            self.assertEqual(saved.context, 65536)   # read back from the entry's per-model context_length
+
     def test_dry_run_writes_nothing(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
@@ -200,7 +282,8 @@ class WriteConfigTest(unittest.TestCase):
 
 class RunConnectCheckTest(unittest.TestCase):
     def _write(self, home, base, harness="opencode"):
-        return write_connect_config(harness, target(base), home=home)
+        kw = {"hermes_home": home / ".hermes"} if harness == "hermes" else {}
+        return write_connect_config(harness, target(base), home=home, **kw)
 
     def test_missing_config_fails_with_hint(self):
         with tempfile.TemporaryDirectory() as td:
@@ -208,6 +291,19 @@ class RunConnectCheckTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("[FAIL] config", out)
         self.assertIn("--connect opencode", out)
+
+    def test_placeholder_server_says_not_loaded(self):
+        # the dashboard is up before the model loads: /v1/models answers with an empty id and the
+        # placeholder engine would fake a {} tool call - the check must name the real cause
+        with MockServer() as srv:
+            Handler.blank_id = True
+            try:
+                from mantiq_core.connect import probe_server
+                r = probe_server(target(f"http://127.0.0.1:{srv.port}/v1"))
+            finally:
+                Handler.blank_id = False
+        self.assertFalse(r.ok)
+        self.assertIn("no model is loaded yet", r.detail)
 
     def test_server_offline_fails(self):
         with tempfile.TemporaryDirectory() as td:
@@ -230,6 +326,18 @@ class RunConnectCheckTest(unittest.TestCase):
         self.assertIn("[OK] server", out)
         self.assertIn("[OK] tool call", out)
         self.assertIn("ping_workspace", out)
+
+    @needs_yaml
+    def test_hermes_valid_tool_call_passes(self):
+        with MockServer() as srv:
+            Handler.mode = "ok"
+            with tempfile.TemporaryDirectory() as td:
+                home = Path(td)
+                self._write(home, f"http://127.0.0.1:{srv.port}/v1", harness="hermes")
+                rc, out = run_capture(harness="hermes", check=True, home=home, hermes_home=home / ".hermes")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("[OK] config", out)
+        self.assertIn("[OK] tool call", out)
 
     def test_wrong_tool_and_bad_json_fail(self):
         with MockServer() as srv:
