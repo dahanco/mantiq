@@ -55,6 +55,9 @@ td.log
 
 # whisper.cpp speech models: downloaded on demand into models_cfg/whisper/, never bundled or tracked
 ggml-*.bin
+# the whisper-cli runtime binaries (downloaded beside the sources for the pack; artifacts, not source)
+tools/whisper/*.dll
+tools/whisper/whisper-cli.exe
 
 # image encoder (setup.py --vision): build output and the generated build script
 build-vision*/

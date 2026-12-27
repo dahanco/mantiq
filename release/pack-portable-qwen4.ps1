@@ -4,7 +4,7 @@ $src = 'C:\tmp3\project-mantiq'
 $dst = 'C:\tmp3\dist\Mantiq-Portable-CUDA'
 $py  = 'C:\Users\doko\AppData\Local\Programs\Python\Python314'
 $cpuPy = 'C:\tmp3\portable-runtime\python'   # the portable Python both packages ship (interpreter + packages)
-$cudaBin = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4\bin\x64'
+$cudaBin = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\bin\x64'
 
 if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
 New-Item -ItemType Directory -Path $dst | Out-Null
