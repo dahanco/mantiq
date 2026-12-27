@@ -304,13 +304,23 @@ function MemoryTiers({m}) {
   const rMax = rTotal ? Math.round(rTotal * 0.96 * 10) / 10 : null;
   const vFloor = Math.max(0.5, ((vram.static_bytes || 0) + (vram.kv_bytes || 0)) / GIB);
   const r1 = (x) => Math.round(x * 10) / 10;
-  const seed = () => ({
-    mode: mt.tier_mode === "manual" ? "manual" : "auto",
-    vram: String(mt.manual_vram_target_gb ?? (vram.used_bytes ? r1(vram.used_bytes / GIB) : vMax ? r1(vMax * 0.94) : 7.5)),
-    ram: String(mt.manual_ram_target_gb ?? (ram.tier_bytes ? r1(ram.tier_bytes / GIB) : rMax ? Math.min(12, rMax) : 12))});
+  const savedManual = mt.tier_mode === "manual";
+  // the live allocations Auto is actually using right now (the bars' headline figures), clamped to the
+  // sliders' safe bounds: VRAM used on the card, system RAM used on the machine
+  const liveSeed = () => {
+    const clamp = (x, lo, hi) => String(r1(Math.min(hi ?? x, Math.max(lo, x))));
+    return {
+      vram: clamp(vram.used_bytes ? vram.used_bytes / GIB : vMax ? vMax * 0.94 : 7.5, vFloor, vMax),
+      ram: clamp(ram.system_used_bytes ? ram.system_used_bytes / GIB : rMax ? Math.min(12, rMax) : 12, 0, rMax)};
+  };
+  // seed: the saved manual targets only when the server is already running manual; from Auto, the live
+  // allocations above - never a stale manual_* left in the config from an earlier manual spell
+  const seed = () => (savedManual
+    ? {mode: "manual", vram: String(mt.manual_vram_target_gb ?? liveSeed().vram),
+       ram: String(mt.manual_ram_target_gb ?? liveSeed().ram)}
+    : {mode: "auto", ...liveSeed()});
   const d = draft || seed();
   const edit = (patch) => { setDraft({...d, ...patch}); setErr(""); };
-  const savedManual = mt.tier_mode === "manual";
   const changed = draft != null && (d.mode !== (savedManual ? "manual" : "auto")
     || (d.mode === "manual" && (+d.vram !== +mt.manual_vram_target_gb || +d.ram !== +mt.manual_ram_target_gb)));
   const badNum = (x) => x === "" || x == null || Number.isNaN(+x) || +x < 0;
@@ -394,7 +404,13 @@ function MemoryTiers({m}) {
         ? ` · manual allocation${mt.manual_vram_target_gb != null ? ` · ${fmt(mt.manual_vram_target_gb, 1)} GB VRAM` : ""}${mt.manual_ram_target_gb != null ? ` · ${fmt(mt.manual_ram_target_gb, 1)} GB RAM` : ""}` : ""}</span>
       <${Seg} label="Memory tiering mode" value=${d.mode}
         options=${[{id: "auto", label: "Auto (Calibrated)"}, {id: "manual", label: "Manual"}]}
-        onChange=${(v2) => { if (busy || !mt.loaded) return; setOpen(true); edit({mode: v2}); }}/></div>
+        onChange=${(v2) => {
+          if (busy || !mt.loaded) return;
+          setOpen(true); setErr("");
+          // (Auto -> Manual starts from what Auto is using right now, freshly read - not an earlier draft)
+          if (v2 === "manual" && !savedManual) setDraft({mode: "manual", ...liveSeed()});
+          else edit({mode: v2});
+        }}/></div>
     ${open ? html`<div class="mtier__edit" aria-label="Manual memory tier allocation">
       ${d.mode === "manual" ? html`
       <div class="mtier__ctl">
