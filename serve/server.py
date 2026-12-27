@@ -55,7 +55,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve import ds4_vision, gpu_map, loop_guard, memory_tiers, mm3_vision, model_add, model_api, model_pull, models, savings, sessioncache  # noqa: E402
+from serve import ds4_vision, gpu_map, loop_guard, memory_tiers, mm3_vision, model_add, model_api, model_pull, models, savings, sessioncache, tier_alloc  # noqa: E402
 
 ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision)   # the engines that run their vision tower themselves
 from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, ChatTemplate, Event, OutputParser,  # noqa: E402
@@ -2889,10 +2889,12 @@ VRAM_RESERVE_FLOOR_MB = 500        # Windows: VRAM kept free of the expert pool 
                                    # refused --spec; the engine's own post-cache accounting still guards the rest)
 
 
-def _raise_vram_reserve(args) -> list[str]:
+def _raise_vram_reserve(args, floor_mb=None) -> list[str]:
     """Windows: raise an engine reserve flag already present (--vram-reserve-mib / --reserve-mib) to at least
-    VRAM_RESERVE_FLOOR_MB, so the pool never pushes allocation into slow PCIe shared-memory fallback and stalls
-    dwm.  A flag the config does not carry is not invented (engines differ in what they accept)."""
+    the floor (VRAM_RESERVE_FLOOR_MB, or tier_alloc.MIN_RESERVE_MIB in manual tiering), so the pool never
+    pushes allocation into slow PCIe shared-memory fallback and stalls dwm.  A flag the config does not
+    carry is not invented (engines differ in what they accept)."""
+    floor = VRAM_RESERVE_FLOOR_MB if floor_mb is None else floor_mb
     out = list(args or [])
     if os.name != "nt":
         return out
@@ -2904,10 +2906,24 @@ def _raise_vram_reserve(args) -> list[str]:
                     value = int(out[i + 1])
                 except (TypeError, ValueError):
                     value = 0
-                if value < VRAM_RESERVE_FLOOR_MB:
-                    out[i + 1] = str(VRAM_RESERVE_FLOOR_MB)
+                if value < floor:
+                    out[i + 1] = str(floor)
             break
     return out
+
+
+def manual_launch(cfg: dict):
+    """(args to set, env to set) for a config's manual tiering, recomputed against this machine now -
+    so a calibrated reserve/expert-cache/RAM cap in the config can never override the user's targets
+    at launch either.  ({}, {}) outside manual mode."""
+    if not tier_alloc.is_manual(cfg):
+        return {}, {}
+    picked = [g for g in models.machine_gpus(str(cfg.get("backend") or "cuda"))
+              if g.get("index") in set(gpu_list(cfg))]
+    vram_total = sum(g["vram_gb"] for g in picked if g.get("vram_gb")) or None
+    clamped = tier_alloc.clamped_for_cfg(cfg, vram_total, tier_alloc.ram_total_gb())
+    set_args, set_env, _drop = tier_alloc.manual_flags(models.family(cfg), clamped)
+    return set_args, set_env
 
 
 def engine_args(cfg: dict) -> list[str]:
@@ -2916,7 +2932,11 @@ def engine_args(cfg: dict) -> list[str]:
     args = list(cfg["args"])
     if len(gpu_list(cfg)) > 1 and "--layer-split" not in args:
         args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
-    return clamp_engine_threads(_raise_vram_reserve(args))
+    set_args, _set_env = manual_launch(cfg)
+    for name, value in set_args.items():
+        args = models.set_flag(args, name, value)
+    floor = tier_alloc.MIN_RESERVE_MIB if tier_alloc.is_manual(cfg) else VRAM_RESERVE_FLOOR_MB
+    return clamp_engine_threads(_raise_vram_reserve(args, floor))
 
 
 def child_env(cfg: dict) -> dict:
@@ -2931,6 +2951,11 @@ def child_env(cfg: dict) -> dict:
     # engine settings the config carries (AMD: the GEMM tuning table), under BOTH names: env_in left the config with the
     # older STRATA_ one, and some of the engines' settings are read by their MNTQ_ name alone (issue #686)
     mntq_names.export_env(env, cfg.get("env"))
+    _set_args, set_env = manual_launch(cfg)   # (manual tiering's env, recomputed: it wins over the config's copies)
+    for k, v in set_env.items():
+        env[k] = v
+        for alias in mntq_names.both_names(k):
+            env[alias] = v
     dirs = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     if dirs:
         var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
@@ -4982,6 +5007,24 @@ class Service:
         self._model_bytes_cache = (key, size)
         return size
 
+    def _tier_cfg(self) -> dict:
+        """The running config's manual-tiering fields (the Monitor card's echo), cached on the config
+        file's mtime - /metrics polls this every second."""
+        p = getattr(self, "config_path", None)
+        if not p:
+            return {}
+        try:
+            stamp = Path(p).stat().st_mtime
+        except OSError:
+            return {}
+        hit = getattr(self, "_tier_cfg_cache", None)
+        if hit and hit[0] == (p, stamp):
+            return hit[1]
+        cfg = models.read(Path(p)) or {}
+        out = {k: cfg[k] for k in ("tier_mode", "manual_vram_target_gb", "manual_ram_target_gb") if k in cfg}
+        self._tier_cfg_cache = ((p, stamp), out)
+        return out
+
     def report(self) -> str:
         """A plain-text report for an issue (the dashboard's Copy report): versions, this PC, the engine's facts, the
         run config without its secrets, and the engine log's telling lines."""
@@ -5175,6 +5218,7 @@ class Service:
         # read-only counters only - nothing here touches the engine's decode loop
         tiers_fill = memory_tiers.build({**engine, **dict(getattr(self.engine, "tier_facts", {}) or {})}, stat, gmap, hw, self._model_size_bytes(),
                                         loaded=(not self.unloaded and bool(self.engine.max_context)), now=now)
+        tiers_fill.update(self._tier_cfg())   # (the saved manual split, echoed for the Monitor card)
         return {"engine": engine, "live": live, "tiers": tiers, "memory_tiers": tiers_fill, "gpu_map": gmap,
                 "requests": hist[::-1][:None if all_requests else 12],
                 "requests_kept": len(hist), "totals": totals, "loop_guard": guard, "hardware": hw,

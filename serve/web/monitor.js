@@ -1,12 +1,12 @@
 // serve/web/monitor.js - the Monitor: the model's speed and what it is doing now, where its experts live, what fills each
 // GPU, the hardware, and the recent requests - all from the server's /metrics (every second) and the engine's STAT lines.
-import {html, useRef, useState} from "./preact.js";
-import {GIB, ago, ctxfmt, fmt, gb, isPhone, kfmt, rate, store} from "./lib.js";
-import {S, copyText, emit, toast} from "./state.js";
+import {html, useEffect, useRef, useState} from "./preact.js";
+import {GIB, ago, api, ctxfmt, esc, fmt, gb, isPhone, kfmt, rate, store} from "./lib.js";
+import {S, confirmDialog, copyText, emit, toast} from "./state.js";
 import {fetchReport, reqAll, speculationView, tierShares} from "./server.js";
 import {newChat} from "./chats.js";
 import {setSide, status} from "./sidebar.js";
-import {Icon} from "./ui.js";
+import {Icon, Seg} from "./ui.js";
 
 // ------------------------------------------------------------------ a sparkline (nothing drawn when idle: all zeros)
 function sparkPath(values, max) {
@@ -276,9 +276,80 @@ function Tiers({t, eng}) {
 // still on the SSD), the model's split across the three, and the expert cache's slot occupancy - live from the
 // engine's STAT lines and the hardware sampler; with no model loaded the hardware bars stay and the split waits
 function MemoryTiers({m}) {
-  const mt = m.memory_tiers;
+  const mt0 = m.memory_tiers;
+  // the inline tier editor's draft: seeded from the saved split, then owned by the user - the one-second
+  // /metrics poll re-renders this card around it but never re-seeds it (draft stays null until an edit,
+  // and an edit survives every poll until Apply or Cancel)
+  const [open, setOpen] = useState(!!(mt0 && mt0.tier_mode === "manual"));
+  const [draft, setDraft] = useState(null);
+  const [busy, setBusy] = useState("");                   // "" | "saving" | "reloading"
+  const [err, setErr] = useState("");
+  const fileRef = useRef(null);                           // {file, setup} of the running model, fetched on demand
+  const mt = mt0;
+  // a finished reload lands on the applied split: clear the draft so the card follows the server again
+  useEffect(() => {
+    if (busy !== "reloading" || !mt) return;
+    const applied = draft && (draft.mode === "manual"
+      ? mt.tier_mode === "manual" && +mt.manual_vram_target_gb === +draft.vram && +mt.manual_ram_target_gb === +draft.ram
+      : mt.tier_mode !== "manual");
+    if (applied) { setBusy(""); setDraft(null); setErr(""); toast("success", "Model reloaded", "The new memory split is in effect."); }
+    else if (m.load && m.load.state === "failed") { setBusy(""); setErr(m.load.label || "The reload failed: the engine did not start with these settings."); }
+  }, [busy, mt && mt.tier_mode, mt && mt.manual_vram_target_gb, mt && mt.manual_ram_target_gb, draft, m.load]);
   if (!mt) return null;                                   // (an older server, without the field)
   const {vram, ram, ssd, distribution: dist, expert_slots: slots} = mt;
+  // bounds and defaults for the editor, from this machine's live totals (serve/tier_alloc.py clamps again on save)
+  const vTotal = vram.total_bytes ? vram.total_bytes / GIB : null;
+  const rTotal = ram.system_total_bytes ? ram.system_total_bytes / GIB : null;
+  const vMax = vTotal ? Math.round(vTotal * 0.96 * 10) / 10 : null;
+  const rMax = rTotal ? Math.round(rTotal * 0.96 * 10) / 10 : null;
+  const vFloor = Math.max(0.5, ((vram.static_bytes || 0) + (vram.kv_bytes || 0)) / GIB);
+  const r1 = (x) => Math.round(x * 10) / 10;
+  const seed = () => ({
+    mode: mt.tier_mode === "manual" ? "manual" : "auto",
+    vram: String(mt.manual_vram_target_gb ?? (vram.used_bytes ? r1(vram.used_bytes / GIB) : vMax ? r1(vMax * 0.94) : 7.5)),
+    ram: String(mt.manual_ram_target_gb ?? (ram.tier_bytes ? r1(ram.tier_bytes / GIB) : rMax ? Math.min(12, rMax) : 12))});
+  const d = draft || seed();
+  const edit = (patch) => { setDraft({...d, ...patch}); setErr(""); };
+  const savedManual = mt.tier_mode === "manual";
+  const changed = draft != null && (d.mode !== (savedManual ? "manual" : "auto")
+    || (d.mode === "manual" && (+d.vram !== +mt.manual_vram_target_gb || +d.ram !== +mt.manual_ram_target_gb)));
+  const badNum = (x) => x === "" || x == null || Number.isNaN(+x) || +x < 0;
+  const modelGb = dist ? dist.total_bytes / GIB : null;
+  const weightsGb = Math.min(+d.vram || 0, Math.max((vram.static_bytes || 0) / GIB, (+d.vram || 0) - (vram.kv_bytes || 0) / GIB - 300 / 1024));
+  // (RAM weights are the target capped by the experts there are: a 12 GB target over a 6.9 GB arena holds 6.9)
+  const ramWeightsGb = ram.tier_bytes != null ? Math.min(+d.ram || 0, ram.tier_bytes / GIB) : (+d.ram || 0);
+  const ssdGb = modelGb != null && d.mode === "manual" ? Math.max(0, modelGb - weightsGb - ramWeightsGb) : null;
+  const ensureFile = async () => {
+    if (fileRef.current) return fileRef.current;
+    const lst = await api("api/models");
+    const run = ((lst && lst.models) || []).find((x) => x.running);
+    fileRef.current = run ? {file: run.file, setup: run.setup || {}} : null;
+    return fileRef.current;
+  };
+  const cancel = () => { setDraft(null); setErr(""); setOpen(savedManual); };
+  const apply = async () => {
+    const f = await ensureFile();
+    if (!f) { setErr("No running model config found to save into."); return; }
+    const manual = d.mode === "manual";
+    const ok = await confirmDialog(manual ? "Apply this manual split?" : "Return to Auto (Calibrated)?",
+      `<p>Mantiq saves the memory tiering into <code>${esc(f.file)}</code> and loads the model again with it. That takes a few minutes.</p>` +
+      `<ul><li>Your chats stay here; the next answer reads the chat again.</li>` +
+      `<li>Apps using the API get a try again until it is back.</li>${S.busy ? "<li>The answer being written finishes first.</li>" : ""}</ul>` +
+      (manual ? `<p>Target: <b>${esc(fmt(+d.vram, 1))} GB VRAM</b> and <b>${esc(fmt(+d.ram, 1))} GB RAM</b>; the rest of the model stays on the SSD.</p>` : ""),
+      "Apply & Reload Model");
+    if (!ok) return;
+    setBusy("saving"); setErr("");
+    try {
+      const settings = manual
+        ? {tier_mode: "manual", manual_vram_target_gb: +d.vram, manual_ram_target_gb: +d.ram}
+        : {tier_mode: "auto",
+           ...(f.setup.reserve_mib != null ? {reserve_mib: f.setup.reserve_mib} : {}),
+           ...(f.setup.ram_gb !== undefined ? {ram_gb: f.setup.ram_gb} : {})};
+      const out = await api("api/models/settings", {method: "POST", body: {file: f.file, settings}});
+      if (out.restarts) setBusy("reloading");
+      else { setBusy(""); setDraft(null); toast("success", "Tiering saved", "It applies from Mantiq's next start."); }
+    } catch (e) { setBusy(""); setErr(e.message); }
+  };
   const pc = (v) => (v == null ? "–" : `${fmt(v, v < 10 ? 1 : 0)}%`);
   const gbOf = (b) => (b == null ? "–" : `${gb(b)} GB`);
   // a tier's row: label, its segmented track (grow shares of the tier's own total), the figures, and a sub-line
@@ -319,7 +390,47 @@ function MemoryTiers({m}) {
     ssd.mb_s != null ? `${rate(ssd.mb_s)} streamed for experts` : null].filter(Boolean).join(" · ");
   return html`<section class="card" aria-label="Model tiering and memory fill">
     <div class="card__head"><span class="card__title">Model Tiering & Memory Fill</span>
-      <span class="card__sub">${mt.loaded ? (mt.live ? "live" : "this model's tiers") : "no model loaded"}</span></div>
+      <span class="card__sub">${mt.loaded ? (mt.live ? "live" : "this model's tiers") : "no model loaded"}${mt.tier_mode === "manual"
+        ? ` · manual allocation${mt.manual_vram_target_gb != null ? ` · ${fmt(mt.manual_vram_target_gb, 1)} GB VRAM` : ""}${mt.manual_ram_target_gb != null ? ` · ${fmt(mt.manual_ram_target_gb, 1)} GB RAM` : ""}` : ""}</span>
+      <${Seg} label="Memory tiering mode" value=${d.mode}
+        options=${[{id: "auto", label: "Auto (Calibrated)"}, {id: "manual", label: "Manual"}]}
+        onChange=${(v2) => { if (busy || !mt.loaded) return; setOpen(true); edit({mode: v2}); }}/></div>
+    ${open ? html`<div class="mtier__edit" aria-label="Manual memory tier allocation">
+      ${d.mode === "manual" ? html`
+      <div class="mtier__ctl">
+        <span class="mtier__ctl-label">Target VRAM <b class="num">${badNum(d.vram) ? "–" : fmt(+d.vram, 1)} GB</b>
+          <small>${vTotal ? `of ${fmt(vTotal, vTotal < 10 ? 1 : 0)} GB GPU · at most ${fmt(vMax, 1)} GB (96%) · at least ${fmt(vFloor, 1)} GB (static + KV)` : "at most 96% of the GPU"}</small></span>
+        <input type="range" class="range mtier__range" aria-label="Target VRAM usage in GB" disabled=${!!busy}
+          min=${vFloor} max=${vMax ?? 16} step="0.1" value=${badNum(d.vram) ? vFloor : +d.vram}
+          onInput=${(e) => edit({vram: e.target.value})}/>
+        <span class="mdl-num"><input class=${`input input--num${badNum(d.vram) ? " is-bad" : ""}`} inputmode="decimal" disabled=${!!busy}
+          aria-label="Target VRAM usage in GB" value=${d.vram}
+          onInput=${(e) => edit({vram: e.target.value.replace(",", ".")})}/><span>GB</span></span>
+      </div>
+      <div class="mtier__ctl">
+        <span class="mtier__ctl-label">Target System RAM <b class="num">${badNum(d.ram) ? "–" : fmt(+d.ram, 1)} GB</b>
+          <small>${rTotal ? `of ${fmt(rTotal, 0)} GB system RAM · at most ${fmt(rMax, 1)} GB (96%)` : "at most 96% of system RAM"}</small></span>
+        <input type="range" class="range mtier__range" aria-label="Target System RAM usage in GB" disabled=${!!busy}
+          min="0" max=${rMax ?? 32} step="0.5" value=${badNum(d.ram) ? 0 : +d.ram}
+          onInput=${(e) => edit({ram: e.target.value})}/>
+        <span class="mdl-num"><input class=${`input input--num${badNum(d.ram) ? " is-bad" : ""}`} inputmode="decimal" disabled=${!!busy}
+          aria-label="Target System RAM usage in GB" value=${d.ram}
+          onInput=${(e) => edit({ram: e.target.value.replace(",", ".")})}/><span>GB</span></span>
+      </div>
+      <p class="mtier__ssd num">${ssdGb == null ? "SSD remainder: the model's total size is not known yet."
+        : html`SSD remainder: <b>${fmt(ssdGb, 1)} GB (${fmt(modelGb ? (100 * ssdGb) / modelGb : 0, 0)}%)</b> stays on the NVMe SSD \
+          <small>(${fmt(modelGb, 1)} GB model − ${fmt(weightsGb, 1)} GB VRAM weights − ${fmt(ramWeightsGb, 1)} GB RAM)</small>`}</p>`
+      : html`<p class="mtier__ssd">Auto (Calibrated): the setup's measured split sizes the tiers. Applying returns this model to it and reloads.</p>`}
+      ${badNum(d.vram) && d.mode === "manual" ? html`<p class="callout callout--warn" role="status">Target VRAM: a number of GB.</p>` : null}
+      ${err ? html`<p class="callout callout--danger" role="alert">${err}</p>` : null}
+      ${busy === "reloading" ? html`<p class="card__note" role="status">Reloading the model with the new split… the bars follow the engine as it comes back.</p>` : null}
+      <div class="mtier__btns">
+        <button type="button" class="btn btn--primary" disabled=${!changed || !!busy || (d.mode === "manual" && (badNum(d.vram) || badNum(d.ram)))}
+          onClick=${apply}>${busy === "saving" ? "Saving…" : busy === "reloading" ? "Reloading…" : "Apply & Reload Model"}</button>
+        <button type="button" class="btn btn--ghost" disabled=${!!busy} onClick=${cancel}>Cancel / Reset</button>
+        <span class="mtier__btns-note">${changed ? "Unsaved: the 1-second live figures keep updating around your edit." : "Saved split shown; touch a slider to change it."}</span>
+      </div>
+    </div>` : null}
     ${dist ? html`<div>
       <div class="tierbar" role="img" aria-label=${`model split: ${pc(dist.vram_pct)} in VRAM, ${pc(dist.ram_pct)} in RAM, ${pc(dist.ssd_pct)} on the SSD`}>
         <span class="tierbar__vram" style=${`flex-grow:${dist.vram_bytes}`}></span><span class="tierbar__ram" style=${`flex-grow:${dist.ram_bytes}`}></span><span class="tierbar__disk" style=${`flex-grow:${dist.ssd_bytes}`}></span></div>

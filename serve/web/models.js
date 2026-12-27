@@ -264,7 +264,7 @@ function closeEditor() {
 
 // the draft as the server takes it: "" -> the default (null), a number typed -> a number
 const NUMS = ["context", "parallel", "reserve_mib", "expert_cache", "prefill", "kv_resident", "tp", "prefill_chunk", "cpu_threads"];
-const DECS = ["reserve_gb", "cache_gb", "dspark_conf"];   // (a decimal: 0.7, 1.5)
+const DECS = ["reserve_gb", "cache_gb", "dspark_conf", "manual_vram_target_gb", "manual_ram_target_gb"];   // (a decimal: 0.7, 1.5)
 function toSend(d) {
   const out = {...d};
   for (const k of [...NUMS, ...DECS]) {

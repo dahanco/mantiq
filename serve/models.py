@@ -31,6 +31,10 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+try:
+    from serve import tier_alloc  # noqa: E402
+except ImportError:  # (loaded as a loose module, beside tier_alloc.py)
+    import tier_alloc  # type: ignore[no-redef]  # noqa: E402
 import mntq_names  # noqa: E402  (tools/) a setting under either of its names
 import mntq_quants  # noqa: E402  (tools/) the quants' names users see, and each config's family
 
@@ -57,14 +61,15 @@ ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 SECRET = re.compile(r"key|token|secret|password", re.I)   # (the server's report: the same names left out)
 MASK = "***"
 ENV_LOADER = re.compile(r"^(?:LD_\w*|DYLD_\w*|PYTHON\w*|PATH|PATHEXT|BASH_ENV|ENV|IFS|COMSPEC|SYSTEMROOT)$", re.I)
+TIER_KEYS = ("tier_mode", "manual_vram_target_gb", "manual_ram_target_gb")   # (serve/tier_alloc.py)
 GLM_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "parallel", "draft", "expert_cache", "prefill",
-            "kv_streaming", "kv_resident")
+            "kv_streaming", "kv_resident", *TIER_KEYS)
 DS4_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "parallel", "draft", "tp", "mmap", "prefill_chunk",
-            "cpu_threads", "prompt_lookup", "dspark_conf")
+            "cpu_threads", "prompt_lookup", "dspark_conf", *TIER_KEYS)
 MM3_KEYS = ("context", "images", "gpus", "env", "parallel", "draft", "tp", "kv_cache", "kv_streaming", "kv_resident",
-            "cpu_threads", "reserve_gb", "prefill_chunk", "cache_gb", "dspark_conf")
+            "cpu_threads", "reserve_gb", "prefill_chunk", "cache_gb", "dspark_conf", *TIER_KEYS)
 QWEN_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "draft", "mtp_drafts", "dflash_drafts", "dflash_kind",
-             "draft_conf", "prompt_lookup", "expert_cache", "prefill", "kv", "ram_gb")
+             "draft_conf", "prompt_lookup", "expert_cache", "prefill", "kv", "ram_gb", *TIER_KEYS)
 
 
 # ------------------------------------------------------------------ the engine's arguments
@@ -623,7 +628,10 @@ def settings_of(cfg: dict) -> dict:
     context = flag(args, "--max-context")
     if str(cfg.get("engine") or "") == "llama":        # (llama-server's own context flag; no MoE pack settings)
         context = flag(args, "-c") or flag(args, "--ctx-size") or flag(args, "--context") or context
-    out = {"context": _int(context, 32768), "gpus": gpus_of(cfg), "env": env}
+    out = {"context": _int(context, 32768), "gpus": gpus_of(cfg), "env": env,
+           "tier_mode": str(cfg.get("tier_mode") or "auto"),
+           "manual_vram_target_gb": _float(cfg.get("manual_vram_target_gb")),
+           "manual_ram_target_gb": _float(cfg.get("manual_ram_target_gb"))}
     if family(cfg) == "minimax":                       # (mntq-mm3's own defaults where the config names none)
         vision, kvs = flag(args, "--vision"), flag(args, "--kv-streaming")
         out.update(images=vision == "on" or (vision is None and mm3_pack_has(cfg, "vision.hidden_size")),
@@ -1121,6 +1129,46 @@ def apply(cfg: dict, settings: dict) -> dict:
         kr = _num(s, "kv_resident", 1024, 1048576, "Positions kept in VRAM")
         args = set_flag(args, "--kv-resident", kr) if kr is not None and s.get("kv_streaming") else \
             drop_flag(args, "--kv-resident")
+    # manual memory tiering (serve/tier_alloc.py): the mode and its clamped targets are stored on the
+    # config, and the flags/env they imply are written last, so neither the calibrated reserve/expert
+    # cache nor a stale page payload can override them.  Auto removes them again (the settings above -
+    # reserve, expert cache, the RAM tier - then rule as before).
+    tier_mode = str(s.get("tier_mode") or "auto")
+    if tier_mode not in ("auto", "manual"):
+        raise ValueError("Memory tiering: Auto (Calibrated) or Manual Allocation")
+    env_final = dict(out.get("env") or {})
+    if tier_mode == "manual":
+        vram_req = _dec(s, "manual_vram_target_gb", 0.5, 4096, "Target VRAM usage")
+        if vram_req is None:
+            raise ValueError("Target VRAM usage: a number of GB is needed in Manual Allocation")
+        ram_req = _dec(s, "manual_ram_target_gb", 0, 65536, "Target System RAM usage")
+        picked = [g for g in machine_gpus(str(cfg.get("backend") or "cuda")) if g.get("index") in set(gpus)]
+        vram_total = sum(g["vram_gb"] for g in picked if g.get("vram_gb")) or None
+        clamped = tier_alloc.clamp_targets(vram_req, ram_req, vram_total, tier_alloc.ram_total_gb())
+        set_args, set_env, _drop = tier_alloc.manual_flags(fam, clamped)
+        for name, value in set_args.items():
+            args = set_flag(args, name, value)
+        env_final.update(set_env)
+        out["tier_mode"] = "manual"
+        out["manual_vram_target_gb"] = clamped["vram_gb"]
+        if clamped["ram_gb"] is not None:
+            out["manual_ram_target_gb"] = clamped["ram_gb"]
+        else:
+            out.pop("manual_ram_target_gb", None)
+    else:
+        for key in TIER_KEYS:
+            out.pop(key, None)
+        for name in mntq_names.both_names("STRATA_SERVE_FREE_FLOOR_MIB"):   # (manual's autosizer cap, either name)
+            env_final.pop(name, None)
+        if fam == "glm":                                      # (the GLM lane's RAM cap is manual's alone)
+            for name in mntq_names.both_names("MNTQ_EXPERT_RAM_GB"):
+                env_final.pop(name, None)
+        if ds4:
+            args = drop_flag(args, "--ssd-cache")             # (manual's RAM store; auto is the engine's off/auto)
+    if env_final:
+        out["env"] = env_final
+    else:
+        out.pop("env", None)
     out["args"] = args
     return out
 
@@ -1286,7 +1334,9 @@ def listing(root: Path, running: str | None) -> dict:
             if i not in seen:
                 seen.add(i)
                 gpus.append({"index": i, "name": None, "vram_gb": None})
-    return {"models": models, "gpus": sorted(gpus, key=lambda g: g["index"]), "contexts": CONTEXTS}
+    ram_gb = tier_alloc.ram_total_gb()      # (the Memory Tiering sliders' System RAM total)
+    return {"models": models, "gpus": sorted(gpus, key=lambda g: g["index"]), "contexts": CONTEXTS,
+            "ram_gb": round(ram_gb, 1) if ram_gb else None}
 
 
 def own_defaults(path: Path) -> bool:
