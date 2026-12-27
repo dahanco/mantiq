@@ -21,5 +21,7 @@ Two self-contained builds. Extract, then run `START-MNTQ.bat`.
 
 | File | SHA-256 |
 | --- | --- |
-| `Mantiq-Portable-CPU.zip` | `AED3925C1A1A0B2FA8839F9649C92032B0D28D608D187648BB1FCE08A8D6D3E3` |
-| `Mantiq-Portable-CUDA.zip` | `53190B529444F7E4EF22C4B4B8E327AF7776E981A9BC4416B573AADBE073B0BB` |
+| `Mantiq-Portable-CPU.zip` | `14BF8FFBF48CCD921CB0BBFCB7FAF19C0638F26509189660198594DAAC489BA1` |
+| `Mantiq-Portable-CUDA.zip` | `2F0D05005AB8DAC857D7101476BD5E54A2D6BCA0638A8968F80E24965F3A2AD1` |
+
+Assets refreshed after first publish with the Hermes prompt-reuse fix (session affinity + checkpoint retention pin, commit `2871a8f`); engine binaries unchanged apart from that fix's rebuild.
