@@ -55,7 +55,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve import ds4_vision, gpu_map, loop_guard, mm3_vision, model_add, model_api, model_pull, models, savings, sessioncache  # noqa: E402
+from serve import ds4_vision, gpu_map, loop_guard, memory_tiers, mm3_vision, model_add, model_api, model_pull, models, savings, sessioncache  # noqa: E402
 
 ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision)   # the engines that run their vision tower themselves
 from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, ChatTemplate, Event, OutputParser,  # noqa: E402
@@ -1630,6 +1630,7 @@ class StrataEngine:
         self._tls = threading.local()                   # the request this thread is generating (pause())
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
+        self.tier_facts = {}             # GB figures from this start's log, for lanes INFO/STAT do not report (Monitor)
         self.vram = []                   # VRAM lines: what each part holds on its GPU (the Monitor's GPU map)
         self._prefill_tok_s_mean = None
         self._progress = None            # (read, total, reuse, ms) prompt progress while a prompt is read, from PP lines
@@ -1698,6 +1699,23 @@ class StrataEngine:
         if per:
             self.info["kv_ctx"] = max(c for c, _ in per.values())
             self.info["kv_gb"] = round(sum(g for _, g in per.values()), 3)
+        # the tiering widget's fallback facts (serve/memory_tiers.py): lanes whose INFO carries no GB
+        # (the Qwen native serve lane) and which emit no STAT still log their load's sizes once -
+        # the expert cache's GiB, the experts loaded into RAM, the static weights' MiB.  Read here,
+        # once, from this start's own log; INFO/STAT figures where an engine reports them win.
+        facts = {}
+        cache = list(re.finditer(r"expert cache (\d+) slots, ([\d.]+) (GiB|GB) of VRAM", text))
+        if cache and "vram_gb" not in self.info:
+            facts["vram_gb"] = float(cache[-1].group(2)) * (1.0 if cache[-1].group(3) == "GiB" else 1e9 / 2**30)
+        loaded = list(re.finditer(r"\bloaded ([\d.]+) (GiB|GB) at [\d.]+", text))
+        if loaded and "ram_gb" not in self.info:
+            facts["ram_gb"] = float(loaded[-1].group(1)) * (1.0 if loaded[-1].group(2) == "GiB" else 1e9 / 2**30)
+        weights = sum(float(m.group(1)) / (1024 if m.group(2) == "MiB" else 1)
+                      for m in re.finditer(r"([\d.]+) (MiB|GiB|GB) of weights(?: loaded|\s*$)", text, re.M))
+        if weights:
+            facts["static_gb"] = round(weights, 3)
+        if facts:
+            self.tier_facts = facts
 
     def set_context(self, n: int):
         """The next start's context: --max-context in the command (restart() runs it)."""
@@ -4943,6 +4961,27 @@ class Service:
         p = self.weights_file or self.model_dir
         return str(p) if p else None
 
+    def _model_size_bytes(self) -> int | None:
+        """The model file's total size (every shard of a split GGUF, else load_total_bytes' files), for the
+        Monitor's tiering widget: cached per path, since /metrics polls it every second and the loaded
+        model's files do not change.  None when no file is named (the mock engine, a remote folder)."""
+        key = self.model_file()
+        hit = getattr(self, "_model_bytes_cache", None)
+        if hit and hit[0] == key:
+            return hit[1]
+        size = None
+        try:
+            if self.weights_file:
+                size = _gguf_group_bytes(Path(self.weights_file))
+            elif self.model_dir:
+                d = Path(self.model_dir)
+                size = load_total_bytes(["--pack", str(d)]) or \
+                    (sum(p.stat().st_size for p in d.glob("*.gguf")) or None)
+        except (OSError, ValueError):
+            size = None
+        self._model_bytes_cache = (key, size)
+        return size
+
     def report(self) -> str:
         """A plain-text report for an issue (the dashboard's Copy report): versions, this PC, the engine's facts, the
         run config without its secrets, and the engine log's telling lines."""
@@ -5131,7 +5170,12 @@ class Service:
                                                "cpu", "ram", "disk_mb", "engram_ms")}}   # (the last four: DeepSeek's)
         hw = dict(tel["now"])
         cards = hw.pop("vram", None)                      # (each card's processes: for the GPU map only)
-        return {"engine": engine, "live": live, "tiers": tiers, "gpu_map": self._gpu_map(cards),
+        gmap = self._gpu_map(cards)
+        # the tiering widget's join-up (serve/memory_tiers.py): INFO + STAT + GPU map + hardware,
+        # read-only counters only - nothing here touches the engine's decode loop
+        tiers_fill = memory_tiers.build({**engine, **dict(getattr(self.engine, "tier_facts", {}) or {})}, stat, gmap, hw, self._model_size_bytes(),
+                                        loaded=(not self.unloaded and bool(self.engine.max_context)), now=now)
+        return {"engine": engine, "live": live, "tiers": tiers, "memory_tiers": tiers_fill, "gpu_map": gmap,
                 "requests": hist[::-1][:None if all_requests else 12],
                 "requests_kept": len(hist), "totals": totals, "loop_guard": guard, "hardware": hw,
                 "sessions": self.sessions.stats() if getattr(self, "sessions", None) is not None else None,

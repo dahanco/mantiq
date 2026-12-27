@@ -271,6 +271,80 @@ function Tiers({t, eng}) {
   </section>`;
 }
 
+// ------------------------------------------------------------------ model tiering & memory fill (/metrics memory_tiers)
+// each tier's fill against its own capacity (VRAM's parts, the RAM tier inside system RAM, what of the model is
+// still on the SSD), the model's split across the three, and the expert cache's slot occupancy - live from the
+// engine's STAT lines and the hardware sampler; with no model loaded the hardware bars stay and the split waits
+function MemoryTiers({m}) {
+  const mt = m.memory_tiers;
+  if (!mt) return null;                                   // (an older server, without the field)
+  const {vram, ram, ssd, distribution: dist, expert_slots: slots} = mt;
+  const pc = (v) => (v == null ? "–" : `${fmt(v, v < 10 ? 1 : 0)}%`);
+  const gbOf = (b) => (b == null ? "–" : `${gb(b)} GB`);
+  // a tier's row: label, its segmented track (grow shares of the tier's own total), the figures, and a sub-line
+  const row = (label, sw, segs, total, nums, sub, aria) => html`<div class="mtier__row">
+    <span class="mtier__label"><i class=${`sw ${sw}`}></i>${label}</span>
+    <div class="mtier__main">
+      <div class="mtier__track" role="img" aria-label=${aria}>${segs.map((s) => html`<span class=${`mtier__seg mtier__seg--${s.k}`} style=${`flex-grow:${s.bytes}`}></span>`)}</div>
+      ${sub ? html`<div class="mtier__sub num">${sub}</div>` : null}
+    </div>
+    <span class="mtier__nums num">${nums}</span></div>`;
+  const vSegs = [
+    {k: "static", bytes: vram.static_bytes || 0}, {k: "kv", bytes: vram.kv_bytes || 0},
+    {k: "cache", bytes: vram.expert_cache_bytes || 0},
+    {k: "other", bytes: vram.other_bytes != null ? vram.other_bytes
+      : Math.max(0, (vram.used_bytes || 0) - (vram.static_bytes || 0) - (vram.kv_bytes || 0) - (vram.expert_cache_bytes || 0))},
+    {k: "free", bytes: Math.max(0, (vram.total_bytes || 0) - (vram.used_bytes || 0))}].filter((s) => s.bytes > 0);
+  const slotTxt = slots.total != null
+    ? `expert cache ${slots.used != null ? `${fmt(slots.used)} / ` : ""}${fmt(slots.total)} slots${slots.pct != null ? ` (${pc(slots.pct)})` : ""}` : "";
+  const vParts = [
+    vram.static_bytes ? `static weights ${gbOf(vram.static_bytes)}` : null,
+    vram.kv_bytes ? `KV cache ${gbOf(vram.kv_bytes)}` : null,
+    vram.expert_cache_bytes ? `expert cache ${gbOf(vram.expert_cache_bytes)}` : null,
+    slotTxt || null].filter(Boolean).join(" · ");
+  const ramSegs = [
+    {k: "tier", bytes: ram.tier_bytes || 0},
+    {k: "used", bytes: Math.max(0, (ram.system_used_bytes || 0) - (ram.tier_bytes || 0))},
+    {k: "free", bytes: Math.max(0, (ram.system_total_bytes || 0) - (ram.system_used_bytes || 0))}].filter((s) => s.bytes > 0);
+  const ramSub = [
+    ram.tier_bytes != null ? `model tier ${gbOf(ram.tier_bytes)} (${pc(ram.tier_pct_of_system)} of system RAM)` : null,
+    ram.experts_resident != null ? `${fmt(ram.experts_resident)} experts resident in RAM` : null,
+    ram.serve_share != null ? `RAM serves ${pc(100 * ram.serve_share)} of the non-VRAM experts` : null].filter(Boolean).join(" · ");
+  const ssdSegs = dist ? [{k: "disk", bytes: dist.ssd_bytes || 0},
+                          {k: "free", bytes: Math.max(0, dist.total_bytes - (dist.ssd_bytes || 0))}].filter((s) => s.bytes > 0)
+    : ssd.remaining_bytes ? [{k: "disk", bytes: ssd.remaining_bytes}] : [];
+  const ssdSub = [
+    ssd.disk_read_mb_s != null ? `disk read ${rate(ssd.disk_read_mb_s)}` : null,
+    ssd.experts_per_tok != null ? `${fmt(ssd.experts_per_tok, 2)} experts/token from the SSD` : null,
+    ssd.mb_s != null ? `${rate(ssd.mb_s)} streamed for experts` : null].filter(Boolean).join(" · ");
+  return html`<section class="card" aria-label="Model tiering and memory fill">
+    <div class="card__head"><span class="card__title">Model Tiering & Memory Fill</span>
+      <span class="card__sub">${mt.loaded ? (mt.live ? "live" : "this model's tiers") : "no model loaded"}</span></div>
+    ${dist ? html`<div>
+      <div class="tierbar" role="img" aria-label=${`model split: ${pc(dist.vram_pct)} in VRAM, ${pc(dist.ram_pct)} in RAM, ${pc(dist.ssd_pct)} on the SSD`}>
+        <span class="tierbar__vram" style=${`flex-grow:${dist.vram_bytes}`}></span><span class="tierbar__ram" style=${`flex-grow:${dist.ram_bytes}`}></span><span class="tierbar__disk" style=${`flex-grow:${dist.ssd_bytes}`}></span></div>
+      <div class="legend legend--sm mtier__split">
+        <span><i class="sw sw--vram"></i>VRAM <b class="num">${pc(dist.vram_pct)} · ${gbOf(dist.vram_bytes)}</b></span>
+        <span><i class="sw sw--ram"></i>RAM <b class="num">${pc(dist.ram_pct)} · ${gbOf(dist.ram_bytes)}</b></span>
+        <span><i class="sw sw--disk"></i>SSD <b class="num">${pc(dist.ssd_pct)} · ${gbOf(dist.ssd_bytes)}</b></span>
+        <span>Model <b class="num">${gbOf(dist.total_bytes)}</b></span></div></div>` : null}
+    ${row("VRAM", "sw--vram", vSegs, vram.total_bytes,
+      html`<b>${gb(vram.used_bytes)}</b> / ${gb(vram.total_bytes, 0)} GB · ${pc(vram.pct)}`,
+      vParts || null,
+      `VRAM: ${gbOf(vram.used_bytes)} used of ${gbOf(vram.total_bytes)} (${pc(vram.pct)})`)}
+    ${row("System RAM", "sw--ram", ramSegs, ram.system_total_bytes,
+      html`<b>${gb(ram.system_used_bytes)}</b> / ${gb(ram.system_total_bytes, 0)} GB · ${pc(ram.system_pct)}`,
+      ramSub || null,
+      `System RAM: ${gbOf(ram.system_used_bytes)} used of ${gbOf(ram.system_total_bytes)} (${pc(ram.system_pct)})`)}
+    ${row("NVMe SSD", "sw--disk", ssdSegs, dist ? dist.total_bytes : ssd.remaining_bytes,
+      ssd.remaining_bytes != null ? html`<b>${gb(ssd.remaining_bytes)}</b> GB on disk${ssd.pct_of_model != null ? ` · ${pc(ssd.pct_of_model)} of the model` : ""}` : "–",
+      ssdSub || null,
+      `On the SSD: ${gbOf(ssd.remaining_bytes)}${ssd.pct_of_model != null ? `, ${pc(ssd.pct_of_model)} of the model` : ""}`)}
+    ${!mt.loaded ? html`<p class="card__note">No model is loaded: the tier split and expert cache appear here while a model runs. The bars above are this machine's current use.</p>`
+      : !dist ? html`<p class="card__note">This engine does not report its tier split yet: the model's VRAM / RAM / SSD shares appear while an answer runs.</p>` : null}
+  </section>`;
+}
+
 // ------------------------------------------------------------------ what fills the GPUs (/metrics gpu_map)
 // a row a GPU, its bar the whole card; with several, the parts' colours once above the rows with their GB over all of
 // them, each row's load, power, temperature and PCIe link under its bar, and a row opened (a click) shows its parts with a
@@ -561,6 +635,7 @@ export function MonitorPage() {
         <${Banners} m=${m}/>
         <div class="mon__top"><${Throughput} m=${m}/><${RightNow} m=${m}/></div>
         <${ContextCard} m=${m}/>
+        <${MemoryTiers} m=${m}/>
         <${Tiers} t=${m.tiers} eng=${m.engine || {}}/>
         <${GpuMap} m=${m}/>
         <${Hardware} m=${m} gpuEach=${gpuEach}/>

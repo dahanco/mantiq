@@ -112,6 +112,25 @@
 .tile__sub { font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
 .tile .spark { margin-top: 4px; height: 26px; }
 
+/* model tiering & memory fill: each tier's fill against its own capacity */
+.mtier__split { margin-top: 8px; }
+.mtier__row { display: grid; grid-template-columns: 118px minmax(0, 1fr) auto; align-items: center; gap: 6px 16px; }
+.mtier__label { display: inline-flex; align-items: center; gap: 8px; font-size: var(--st-fs-md); font-weight: 600; white-space: nowrap; }
+.mtier__main { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.mtier__track { display: flex; gap: 2px; height: 14px; border-radius: var(--st-r-pill); overflow: hidden; background: var(--st-surface-3); }
+.mtier__seg { flex: 0 1 0; min-width: 0; transition: flex-grow 400ms var(--st-ease); }
+.mtier__seg--static { background: var(--st-accent); }
+.mtier__seg--kv { background: var(--st-ok); }
+.mtier__seg--cache { background: var(--st-info); }
+.mtier__seg--other { background: color-mix(in srgb, var(--st-ink-muted) 55%, var(--st-surface-3)); }
+.mtier__seg--tier { background: var(--st-info); }
+.mtier__seg--used { background: color-mix(in srgb, var(--st-info) 45%, var(--st-surface-3)); }
+.mtier__seg--disk { background: var(--st-warn); }
+.mtier__seg--free { background: transparent; }
+.mtier__sub { font-size: var(--st-fs-sm); color: var(--st-ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mtier__nums { font-size: var(--st-fs-sm); color: var(--st-ink-muted); white-space: nowrap; }
+.mtier__nums b { font-size: var(--st-fs-md); font-weight: 600; color: var(--st-ink); }
+
 /* what fills the GPUs: one hue a part, in the bar's order (each next to the next told apart under the three colour
    blindnesses, on both themes); the expert pool keeps the experts' VRAM colour, the CUDA context a neutral grey, free the
    bare track */
@@ -194,4 +213,7 @@ button.gpurow__line:hover, .gpurow.is-open button.gpurow__line { background: var
   .stat--spec { grid-column: 1 / -1; }
   .gpurow__line { grid-template-columns: minmax(0, 1fr) auto; }
   .gpurow__track { grid-column: 1 / -1; grid-row: 2; }
+  .mtier__row { grid-template-columns: minmax(0, 1fr) auto; }
+  .mtier__main { grid-column: 1 / -1; grid-row: 2; }
+  .mtier__sub { white-space: normal; }
 }
