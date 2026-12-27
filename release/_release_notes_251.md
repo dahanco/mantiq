@@ -21,5 +21,5 @@ Two self-contained builds. Extract, then run `START-MNTQ.bat`.
 
 | File | SHA-256 |
 | --- | --- |
-| `Mantiq-Portable-CPU.zip` | `PENDING` |
-| `Mantiq-Portable-CUDA.zip` | `PENDING` |
+| `Mantiq-Portable-CPU.zip` | `AED3925C1A1A0B2FA8839F9649C92032B0D28D608D187648BB1FCE08A8D6D3E3` |
+| `Mantiq-Portable-CUDA.zip` | `53190B529444F7E4EF22C4B4B8E327AF7776E981A9BC4416B573AADBE073B0BB` |
