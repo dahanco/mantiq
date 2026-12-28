@@ -34,9 +34,26 @@ public:
     /// over the shared `wt` / `hits` / `head`.  `dev` is the device to allocate on and `stream` the stream
     /// `session_zero` runs on.  Frees any previous rows first.  `tap_layers`, when non-empty, configures each
     /// row verifier's DFlash2-pack taps (set_taps must precede Verifier::init, which allocates tap_dev_).
+    /// Partial success is step-down: if a later row's session does not fit, the rows that did are kept and
+    /// true is returned with size() < n_rows (false only when not even row 0 fits).
     bool init(const WeightTable& wt, const ModelGeometry& g, const VerifyHits& hits, const NativeHead* head,
               int64_t max_cells, int64_t k, int n_rows, int max_t, int dev, void* stream, std::string& err,
               const std::vector<int>& tap_layers = {}, bool tap_block_input = false);
+
+    /// Phase 1 of init, for post-init cache sizing: allocate only the session arenas (the big per-row
+    /// VRAM), so the expert-cache autosizer measures them in its free-VRAM reading instead of estimating
+    /// them. Verifiers follow in init_verifiers once the cache (and its hits) exists. Same partial
+    /// step-down semantics as init.
+    bool init_sessions(const ModelGeometry& g, int64_t max_cells, int64_t k, int n_rows, int dev, void* stream,
+                       std::string& err);
+    /// Phase 2: one verifier per allocated session. False frees nothing - the caller drops all rows.
+    bool init_verifiers(const WeightTable& wt, const ModelGeometry& g, const VerifyHits& hits,
+                        const NativeHead* head, int max_t, const std::vector<int>& tap_layers,
+                        bool tap_block_input, std::string& err);
+    /// Free row `i` (its verifier's graphs/buffers die with it) and shift later rows down.
+    void free_row(int i);
+    /// Step down to at most `n` rows, freeing the tail rows.
+    void shrink_to(int n);
 
     bool ready() const { return !rows_.empty(); }
     int size() const { return (int) rows_.size(); }

@@ -3,15 +3,16 @@
 #include "strata/core/dflash2.hpp"
 #include "strata/core/progress.hpp"
 
+#include <cstdio>
+
 #include <cuda_runtime.h>
 
 namespace strata::core {
 
 QwenRows::~QwenRows() { free(); }
 
-bool QwenRows::init(const WeightTable& wt, const ModelGeometry& g, const VerifyHits& hits, const NativeHead* head,
-                    int64_t max_cells, int64_t k, int n_rows, int max_t, int dev, void* stream, std::string& err,
-                    const std::vector<int>& tap_layers, bool tap_block_input) {
+bool QwenRows::init_sessions(const ModelGeometry& g, int64_t max_cells, int64_t k, int n_rows, int dev,
+                             void* stream, std::string& err) {
     free();
     if (n_rows < 1) {
         err = "qwen rows: needs at least one row";
@@ -25,26 +26,67 @@ bool QwenRows::init(const WeightTable& wt, const ModelGeometry& g, const VerifyH
     }
     dev_ = dev;
     g_ = &g;
-    max_t_ = std::max(1, max_t);
     rows_.reserve((size_t) n_rows);
     for (int i = 0; i < n_rows; ++i) {
         auto r = std::make_unique<Row>();
         if (cudaMalloc(&r->arena, bytes) != cudaSuccess) {
             cudaGetLastError();
-            err = "qwen rows: session state " + std::to_string(i) + " (" + std::to_string(bytes >> 20) +
-                  " MB) did not fit on CUDA" + std::to_string(dev) + " - fewer rows (--parallel)";
-            return false;
+            if (i == 0) {
+                err = "qwen rows: session state 0 (" + std::to_string(bytes >> 20) +
+                      " MB) did not fit on CUDA" + std::to_string(dev);
+                return false;
+            }
+            std::fprintf(stderr, "mntq serve rows: row %d's session (%llu MiB) did not fit - stepping down "
+                                 "to %d row(s)\n", i, (unsigned long long) (bytes >> 20), i);
+            break;
         }
         if (session_init(g, max_cells, k, r->arena, r->ss) == 0) {
-            err = "qwen rows: session_init failed for row " + std::to_string(i);
-            return false;
+            cudaFree(r->arena);
+            if (i == 0) {
+                err = "qwen rows: session_init failed for row 0";
+                return false;
+            }
+            std::fprintf(stderr, "mntq serve rows: row %d's session_init failed - stepping down to %d row(s)\n",
+                         i, i);
+            break;
         }
         session_zero(r->ss, g, nullptr, stream);
-        if (!tap_layers.empty()) r->ver.set_taps(tap_layers, tap_block_input);
-        if (!r->ver.init(wt, g, r->ss, hits, head, max_t, err)) return false;
         rows_.push_back(std::move(r));
     }
+    return !rows_.empty();
+}
+
+bool QwenRows::init_verifiers(const WeightTable& wt, const ModelGeometry& g, const VerifyHits& hits,
+                              const NativeHead* head, int max_t, const std::vector<int>& tap_layers,
+                              bool tap_block_input, std::string& err) {
+    if (rows_.empty()) {
+        err = "qwen rows: no sessions allocated";
+        return false;
+    }
+    if (dev_ >= 0) cudaSetDevice(dev_);
+    max_t_ = std::max(1, max_t);
+    for (auto& r : rows_) {
+        if (!tap_layers.empty()) r->ver.set_taps(tap_layers, tap_block_input);
+        if (!r->ver.init(wt, g, r->ss, hits, head, max_t, err)) return false;
+    }
     return true;
+}
+
+bool QwenRows::init(const WeightTable& wt, const ModelGeometry& g, const VerifyHits& hits, const NativeHead* head,
+                    int64_t max_cells, int64_t k, int n_rows, int max_t, int dev, void* stream, std::string& err,
+                    const std::vector<int>& tap_layers, bool tap_block_input) {
+    if (!init_sessions(g, max_cells, k, n_rows, dev, stream, err)) return false;
+    return init_verifiers(wt, g, hits, head, max_t, tap_layers, tap_block_input, err);
+}
+
+void QwenRows::free_row(int i) {
+    if (i < 0 || i >= size()) return;
+    if (rows_[(size_t) i]->arena != nullptr) cudaFree(rows_[(size_t) i]->arena);
+    rows_.erase(rows_.begin() + i);   // (the Verifier dies with its Row: graphs and buffers freed)
+}
+
+void QwenRows::shrink_to(int n) {
+    while (size() > std::max(n, 0)) free_row(size() - 1);
 }
 
 bool QwenRows::run_rows(int n, const int32_t* tokens, const int64_t* pos, const int* seqs,

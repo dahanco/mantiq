@@ -6395,6 +6395,15 @@ int main(int argc, char** argv) {
         if (cudaMemGetInfo(&fb0, &tb0) == cudaSuccess)
             small_card_8g = tb0 <= (size_t) (8.5 * 1024.0 * 1024.0 * 1024.0);
     }
+    // (parallel rows: the objects are declared here so the rows attempt at serve setup can step down
+    // row by row; their sessions are sized by the autosizer charge below, not allocated yet - allocating
+    // them first was measured to starve the cache (the autosizer's modeled post-loads then double-count
+    // against the reduced free reading: 244 slots vs 2148 charged), so the charge stays, clones-only.)
+    strata::core::QwenRows rows;
+    std::vector<std::unique_ptr<strata::core::Dflash2Drafter>> row_df2;
+    std::vector<std::vector<float>> row_ple_host;
+    std::vector<void*> row_ple_dev;
+    bool rows_sessions_done = false;
     if (o.expert_cache < 0) {
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
@@ -6615,19 +6624,15 @@ int main(int argc, char** argv) {
                 int64_t drafter_mib = 0;
                 if (o.draft == "dflash2") drafter_mib += 1229;
                 if (!o.dflash.empty()) drafter_mib += 320;
-                // (parallel rows: each row's session + verifier buffers + DFlash2 clone load after the
-                // cache too - charged here so the autosized slots leave them room on an 8 GB card. Keyed
-                // on this start's --parallel, parsed above into the options: the environment's
-                // STRATA_GLM_SEQS can be stale from a previous engine in this server process.)
+                // (parallel rows: only the drafter clones are charged - measured on Q4_K_M and IQ1_S,
+                // the rows' sessions/verifiers fit the autosizer's existing slack (402/2455 slots
+                // pre-charge, init succeeds), while charging them cut IQ1_S's cache 2455->1841 slots and
+                // slowed lone requests ~23%. The clones are genuinely new allocations the baseline
+                // charge never modeled. Row-init failure and the post-init free-VRAM gate/step-down
+                // remain the protection at parallel=4.)
                 {
                     const int n_rows_pre = std::min(std::max(o.parallel, 1), 4);
                     if (n_rows_pre > 1 && o.serve && native_pack) {
-                        // (clones only are charged: measured on Q4_K_M and IQ1_S, the rows' sessions and
-                        // verifiers fit the autosizer's existing slack (402/2455 slots pre-charge, init
-                        // succeeds), while charging verifiers too cut IQ1_S's cache 2455->1841 slots and
-                        // slowed lone requests ~23%. The clones are genuinely new allocations the baseline
-                        // charge never modeled. Row-init failure and the post-init free-VRAM gate remain
-                        // the protection at parallel=4.)
                         const int64_t clone_mib = o.draft == "dflash2" ? 100 : 0;
                         const int64_t rows_mib = n_rows_pre * clone_mib;
                         drafter_mib += rows_mib;
@@ -10462,7 +10467,12 @@ int main(int argc, char** argv) {
             } else {
                 df2pak_maxd = std::min(o.spec, 8) - 1;   // the widest window minus the anchor row
                 df2pak.set_max_drafts(df2pak_maxd);
-                if (!df2pak.prepare(ver.tap_dev(), err)) {
+                if (o.parallel > 1 && native_serve && stages.empty()) {
+                    // (rows planned: each row's clone prepares its own graphs after rows init; the parent
+                    // stays unprepared - prepared on the fallback below if rows do not come up)
+                    std::fprintf(stderr, "mntq generate: DFlash2 pack drafter bound (%s) - parent prepare "
+                                         "deferred to the per-row clones\n", o.draft_model.c_str());
+                } else if (!df2pak.prepare(ver.tap_dev(), err)) {
                     if (!df2pak_fail("graph capture failed")) return 1;
                 } else {
                     std::fprintf(stderr, "mntq generate: DFlash2 pack drafter on (%s, graphs captured in %.0f ms)%s\n",
@@ -12156,21 +12166,26 @@ int main(int argc, char** argv) {
             // --parallel 1 (the default) never reaches the attempt: no rows allocated, READY carries no multi=,
             // and the single-sequence path below is byte-for-byte the pre-parallel one.
             const int row_cap = std::min(std::max(o.parallel, 1), 4);
-            strata::core::QwenRows rows;
-            std::vector<std::vector<float>> row_ple_host;   // (qwen4exp rows' PLE gather staging, per row)
-            std::vector<void*> row_ple_dev;                 // (their device buffers, freed at the loop's end)
-            // (per-row DFlash2 clones: each shares the parent pack/head and owns its ring, buffers and graphs)
-            std::vector<std::unique_ptr<strata::core::Dflash2Drafter>> row_df2;
+            // (rows/row_df2/row_ple_* are declared before the expert-cache autosize above: their sessions
+            // were allocated there so the autosizer measured them in free VRAM; verifiers/clones follow here)
             bool rows_active = false;
             // (rows need tap capture on their verifiers for the per-row clones (set_taps precedes init))
             const bool rows_want_df2 = use_df2pak && !qm_prompt;
             const std::vector<int> rows_taps = rows_want_df2 ? df2pak.tap_layers()
                                                               : std::vector<int>{};
             if (native_serve && row_cap > 1 && stages.empty()) {
-                if (rows.init(wt, g, vh, native_head.loaded() ? &native_head : nullptr, o.max_context, K,
-                              row_cap, ver_max_t, 0, main_cs, err, rows_taps, df2pak_block_input)) {
+                const bool rows_inited = rows_sessions_done
+                    ? rows.init_verifiers(wt, g, vh, native_head.loaded() ? &native_head : nullptr,
+                                          ver_max_t, rows_taps, df2pak_block_input, err)
+                    : rows.init(wt, g, vh, native_head.loaded() ? &native_head : nullptr, o.max_context, K,
+                                row_cap, ver_max_t, 0, main_cs, err, rows_taps, df2pak_block_input);
+                if (rows_inited) {
                     rows_active = true;
-                    for (int i = 0; i < row_cap; ++i) {
+                    const int rows_now = rows.size();
+                    if (rows_now < row_cap)
+                        std::fprintf(stderr, "mntq serve rows: %d of %d requested rows fit - running with %d\n",
+                                     rows_now, row_cap, rows_now);
+                    for (int i = 0; i < rows_now; ++i) {
                         rows.verifier(i).set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
                         rows.verifier(i).set_pcie_active(o.pcie_frac > 0.0);
                         rows.verifier(i).set_split(o.spec_split > 0);
@@ -12178,8 +12193,8 @@ int main(int argc, char** argv) {
                     if (!qm_prompt && ss.ple.ready()) {
                         // qwen4exp's PLE is per-session state (token window + conv history, in SessionState)
                         // over the shared table/weights: wire each row to its own state and gather buffers.
-                        row_ple_host.assign((size_t) row_cap, {});
-                        for (int i = 0; i < row_cap && rows_active; ++i) {
+                        row_ple_host.assign((size_t) rows_now, {});
+                        for (int i = 0; i < rows_now && rows_active; ++i) {
                             auto& rss = rows.state(i);
                             rss.ple = ss.ple;
                             rss.ple.token = &rss.ple_token;
@@ -12210,8 +12225,8 @@ int main(int argc, char** argv) {
                         // (one clone per row: shared read-only pack/head, own ring/buffers/graphs. A clone
                         // that does not fit disables drafting for its row only - that row then steps one
                         // token at a time, exactly as rows did before per-row drafting.)
-                        row_df2.resize((size_t) row_cap);
-                        for (int i = 0; i < row_cap; ++i) {
+                        row_df2.resize((size_t) rows_now);
+                        for (int i = 0; i < rows_now; ++i) {
                             auto& rss = rows.state(i);
                             rss.ple.table = ss.ple.table;
                             auto df = std::make_unique<strata::core::Dflash2Drafter>();
@@ -12232,7 +12247,7 @@ int main(int argc, char** argv) {
                         }
                         int drafting = 0;
                         for (auto& d : row_df2) drafting += d ? 1 : 0;
-                        std::fprintf(stderr, "mntq serve rows: DFlash2 drafting on %d of %d rows\n", drafting, row_cap);
+                        std::fprintf(stderr, "mntq serve rows: DFlash2 drafting on %d of %d rows\n", drafting, rows_now);
                     } else if (rows_active && use_dflash) {
                         std::fprintf(stderr, "mntq serve rows: parallel decoding runs without the drafter "
                                              "(one-token steps per row)\n");
@@ -12243,12 +12258,24 @@ int main(int argc, char** argv) {
                 }
                 if (rows_active) {
                     // (the rows fit at init, but their verify graphs allocate lazily on first windows:
-                    // with almost no VRAM left they would OOM mid-request - fall back before READY
-                    // advertises a multi= this card cannot actually run)
+                    // step down one row at a time until the 256 MiB reserve floor holds; READY then
+                    // advertises only the rows that genuinely run)
                     size_t free_b = 0, total_b = 0;
-                    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < (256ull << 20)) {
-                        std::fprintf(stderr, "mntq serve rows: only %.0f MiB VRAM free after %d rows - falling "
-                                             "back to one conversation\n", (double) (free_b >> 20), row_cap);
+                    while (rows.size() > 1 &&
+                           cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < (256ull << 20)) {
+                        const int last = rows.size() - 1;
+                        if (row_df2.size() > (size_t) last) row_df2.resize((size_t) last);
+                        while (row_ple_dev.size() > (size_t) (2 * last)) {
+                            cudaFree(row_ple_dev.back());
+                            row_ple_dev.pop_back();
+                        }
+                        if ((int) row_ple_host.size() > last) row_ple_host.pop_back();
+                        rows.shrink_to(last);
+                        std::fprintf(stderr, "mntq serve rows: only %.0f MiB VRAM free - stepped down to %d row(s)\n",
+                                     (double) (free_b >> 20), last);
+                    }
+                    if (rows.size() <= 1) {
+                        std::fprintf(stderr, "mntq serve rows: falling back to one conversation\n");
                         row_df2.clear();
                         for (void* p : row_ple_dev) cudaFree(p);
                         row_ple_dev.clear();
@@ -12256,6 +12283,25 @@ int main(int argc, char** argv) {
                         rows.free();
                         rows_active = false;
                     }
+                }
+                if (!rows_active && rows_want_df2 && use_df2pak && !df2pak_dead) {
+                    // (the parent prepare was skipped for the rows attempt: prepare it now for the
+                    // single-conversation fallback below)
+                    std::string perr;
+                    if (!df2pak.prepare(ver.tap_dev(), perr)) {
+                        std::fprintf(stderr, "mntq serve rows: parent drafter prepare failed (%s) - MTP drafts\n",
+                                     perr.c_str());
+                        df2pak_dead = true;
+                    }
+                }
+            }
+            if (!rows_active && o.parallel > 1 && native_serve && stages.empty() && use_df2pak && !df2pak_dead) {
+                // (rows were planned (parent prepare skipped for the clones) but did not come up: prepare
+                // the parent now for the one-conversation loop below)
+                std::string perr;
+                if (!df2pak.prepare(ver.tap_dev(), perr)) {
+                    std::fprintf(stderr, "mntq serve rows: parent drafter prepare failed (%s) - MTP drafts\n", perr.c_str());
+                    df2pak_dead = true;
                 }
             }
             if (native_serve) {
@@ -12271,7 +12317,7 @@ int main(int argc, char** argv) {
                     return 0;
                 }
                 start_serve_watchdog(60);   // one step (a prompt layer, a verify window) takes seconds
-                if (rows_active) std::printf("READY %lld stop multi=%d\n", (long long) o.max_context, row_cap);
+                if (rows_active) std::printf("READY %lld stop multi=%d\n", (long long) o.max_context, (int) rows.size());
                 else std::printf("READY %lld stop\n", (long long) o.max_context);
                 std::fflush(stdout);
             }
@@ -12279,7 +12325,7 @@ int main(int argc, char** argv) {
             // qwen4exp alike.  Each admitted GEN gets a row (its own SessionState + Verifier over the shared
             // weights/head/cache); each step feeds one token per row and emits `T <rid> <tok>`.
             if (rows_active) {
-                const int n_rows = row_cap;
+                const int n_rows = (int) rows.size();
                 struct RowReq {
                     int rid = -1;
                     int row = -1;
