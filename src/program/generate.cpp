@@ -6622,18 +6622,16 @@ int main(int argc, char** argv) {
                 {
                     const int n_rows_pre = std::min(std::max(o.parallel, 1), 4);
                     if (n_rows_pre > 1 && o.serve && native_pack) {
-                        // (incremental rows only: the baseline session/verifier are already accounted (the
-                        // session in free_b's measurement, the prompt/verify buffers in post_mib). The
-                        // device-side session remainder is session_bytes at 0 cells - the KV cells live in
-                        // pinned host memory under KV streaming and must not be charged to VRAM; measured:
-                        // charging full sessions collapsed the autosize to 8 slots while rows init in fact
-                        // fits the autosizer's slack at the full 402 slots.)
-                        const int64_t per_extra_row_mib = (int64_t) (strata::core::session_bytes(g, 0, K) >> 20) + 220;
+                        // (only the clones are charged: measured on Q4_K_M, the rows' sessions/verifiers
+                        // fit the autosizer's existing slack (402 slots at parallel=2 pre-charge, init
+                        // succeeds, ~0.9 GiB free after) - charging them collapsed the cache to 142 slots
+                        // and measurably slowed lone requests on cache-sensitive workloads. Row init
+                        // failure and the post-init free-VRAM gate remain the protection at parallel=4.)
                         const int64_t clone_mib = o.draft == "dflash2" ? 100 : 0;
-                        drafter_mib += (n_rows_pre - 1) * per_extra_row_mib + n_rows_pre * clone_mib;
-                        std::fprintf(stderr, "mntq generate: %d parallel rows reserve ~%lld MiB incremental "
-                                             "(extra sessions/verifiers + drafter clones)\n", n_rows_pre,
-                                     (long long) ((n_rows_pre - 1) * per_extra_row_mib + n_rows_pre * clone_mib));
+                        drafter_mib += n_rows_pre * clone_mib;
+                        std::fprintf(stderr, "mntq generate: %d parallel rows reserve ~%lld MiB for drafter "
+                                             "clones (sessions/verifiers fit the autosize slack)\n",
+                                     n_rows_pre, (long long) (n_rows_pre * clone_mib));
                     }
                 }
                 if (mtp_deferred && !o.mtp.empty() &&
