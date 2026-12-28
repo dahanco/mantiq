@@ -1755,12 +1755,12 @@ class StrataEngine:
                       for m in re.finditer(r"([\d.]+) (MiB|GiB|GB) of weights(?: loaded|\s*$)", text, re.M))
         if weights:
             facts["static_gb"] = round(weights, 3)
-        # the PLE table warmed into the file cache (--ple-io ram), whole or (a table bigger than the RAM
-        # budget) as a prefix: those pages are resident in RAM, so the tiering widget counts them in the
-        # RAM tier, not in the SSD remainder (serve/memory_tiers.py)
+        # the PLE table resident in RAM (--ple-io ram): warmed into the file cache whole or as a prefix,
+        # or pinned into a locked anonymous arena (full or prefix) on an explicit RAM budget - the first
+        # figure is the resident bytes either way, so the tiering widget counts them in the RAM tier,
+        # not in the SSD remainder (serve/memory_tiers.py)
         ple = [(m.end(), m) for m in re.finditer(
-            r"PLE table: ([\d.]+) (GiB|GB) of [\d.]+ (?:GiB|GB) partially warmed into the file cache", text)]
-        ple += [(m.end(), m) for m in re.finditer(r"PLE table: ([\d.]+) (GiB|GB) warmed into the file cache", text)]
+            r"PLE table: ([\d.]+) (GiB|GB)(?: of [\d.]+ (?:GiB|GB))? (?:partially )?(?:pinned|warmed)", text)]
         if ple:
             m = max(ple)[1]
             facts["ple_ram_gb"] = float(m.group(1)) * (1.0 if m.group(2) == "GiB" else 1e9 / 2**30)
