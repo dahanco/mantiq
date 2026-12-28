@@ -4140,7 +4140,7 @@ class Service:
             d = Path(self.config_path).resolve().parent
             if d not in (ROOT, ROOT / "models_cfg"):
                 return d
-        return ROOT
+        return getattr(self, "_models_root_override", None) or ROOT
 
     def models_info(self) -> dict:
         """The configs the setup wrote, the running one marked, each with its engine settings; whether a switch or a
@@ -4768,10 +4768,10 @@ class Service:
 
     def delete_model(self, name, files: bool = False, dry_run: bool = False, then=None) -> dict:
         """The Models page's Delete: the config `name` off the list (models.delete), with `files` what its setup
-        downloaded for it as well.  Not while Mantiq starts again.  The model running: Mantiq switches to `then` first,
-        and the next server deletes it (models.DELETE_FILE) once the engine that ran from it is gone - or, the last
-        model with no other to switch to, Mantiq stops and mntq.py deletes it and starts again with none.
-        dry_run: what would go (models.delete_plan), nothing deleted."""
+        downloaded for it as well.  Not while Mantiq starts again.  The model running: it is unloaded in place
+        (the engine ends, its VRAM/RAM comes back, the load cancel holds so nothing auto-loads again), the active
+        model state is cleared, and its files are deleted at once - no switch to another model, ever.  `then` is
+        accepted for old callers and ignored.  dry_run: what would go (models.delete_plan), nothing deleted."""
         p = self._model_path(name)
         running = self._is_running(p)
         if getattr(self, "model_restart", None):
@@ -4786,35 +4786,52 @@ class Service:
                                              for n in out["drafter_users"]), flush=True)
         return out
 
-    def _delete_running(self, p: Path, files: bool, then) -> dict:
-        if not os.environ.get("MNTQ_RESTART_ON_UPDATE"):
-            raise ValueError("this server was not started by mntq.sh or START-MNTQ.bat, so it cannot delete the model "
-                             f"running now by itself: stop Mantiq, then delete {p.name} by hand")
-        if not then:
-            # (no other model to switch to: Mantiq stops; mntq.py takes this one off the list and starts again with
-            #  nothing set up - the dashboard opens on the Models page)
-            others = [q for q in models.config_paths(self.models_root()) if q.resolve() != p.resolve()]
-            if others:
-                raise ValueError(f"pick the model Mantiq switches to first, then {p.name} is deleted")
-            self._stop_for_last(p, files)
-            print(f"[mntq] {p.name} is deleted: the last model, Mantiq starts again with none", flush=True)
-            return {"deleting": p.name, "to": None, "files": bool(files), "restarts": True}
-        if files:                                        # (checked now: the next server only reports)
+    def _delete_running(self, p: Path, files: bool, then=None) -> dict:
+        """Deleting the model running now, in place: under the FIFO (the request in flight finishes, new ones
+        wait behind us) the load cancel goes on first - so no request can reload it - the engine ends and the GPU
+        gives its memory back, the vision encoder stops (it can hold the model's own files open), the active
+        model state is cleared, and only then are the files deleted: the engine process is gone, so its Windows
+        file locks are released and the delete cannot race them.  No other model is loaded, and none auto-loads
+        after (the cancel holds until an explicit Load).  A failed file delete leaves the config on the list with
+        the engine unloaded, which Load/switch brings back."""
+        if files:                                        # (checked now: nothing is stopped for a refusal)
             plan = models.delete_plan(self.models_root(), p)
             if not plan["ok"]:
                 raise ValueError(plan["why"])
         cfg = models.read(p)                             # (its name, for the page once the config is gone)
-        note = self.models_root() / models.DELETE_FILE
-        note.write_text(json.dumps({"config": str(p.resolve()), "files": bool(files), "time": time.time(),
-                                    "model": cfg.get("model_name") or "", "quant": models.quant_label(cfg, p)}),
-                        encoding="utf-8")
-        try:
-            out = self.switch_model(then)                # (its checks: not this one, can start, not busy)
-        except BaseException:
-            note.unlink(missing_ok=True)
-            raise
-        print(f"[mntq] {p.name} is deleted once {out['to']} runs" + (", with its files" if files else ""), flush=True)
-        return {"deleting": p.name, "to": out["to"], "files": bool(files), "restarts": True}
+        root = self.models_root()
+        with self.fifo:
+            with self.status_lock:
+                busy = bool(self.status.get("busy") or self.status.get("queued") or self.active)
+            if busy:
+                raise ValueError("a request is running or waiting: stop it, then delete the running model")
+            self._load_cancelled = True                  # (no auto-reload from here on: ensure_engine refuses)
+            eng = self.engine
+            if eng is not None and hasattr(eng, "close") and hasattr(eng, "alive") and eng.alive():
+                eng.close()
+                eng.ended = True
+                pid = getattr(getattr(eng, "proc", None), "pid", None)
+                if pid is not None:
+                    wait_gpu_release(pid)
+            self.unloaded = True
+            if getattr(self, "vision", None) is not None:
+                try:
+                    self.vision.close()
+                except Exception:  # noqa: BLE001 - deleting anyway; a stuck encoder is ended with the server
+                    pass
+                with self.status_lock:
+                    self.vision = None
+            if root not in (ROOT, ROOT / "models_cfg"):
+                self._models_root_override = root        # (the listing keeps finding this folder once cleared)
+            self.config_path = None
+            self.model = ""
+            self.model_label = ""
+            out = models.delete(root, p, bool(files))
+        self.deleted = {**out, "model": cfg.get("model_name") or "", "quant": models.quant_label(cfg, p),
+                        "time": time.time()}
+        print(f"[mntq] {p.name} deleted" + (f", and its files ({out['freed'] / 2**30:.1f} GB)" if files else
+              " (its files stay)") + "; no model is loaded now", flush=True)
+        return {**out, "running": False, "unloaded": True}
 
     def _stop_for_last(self, p: Path, files: bool):
         """The only model is being deleted: the note mntq.py reads - it stops, takes it off the list (with its files
@@ -4904,12 +4921,11 @@ class Service:
 
     def delete_installed(self, name) -> dict:
         """DELETE /api/delete and the Models page: the model's config and its own files (models.delete_plan
-        never lists a file another config runs from).  Not the running model, not during a download."""
+        never lists a file another config runs from).  The running model too (delete_model unloads it in
+        place), but not during a download."""
         p = model_api.find_config(self.models_root(), name)
         if p is None:
             raise KeyError(name)
-        if self._is_running(p):
-            raise ValueError(f"{p.name} is the model running now: load another model first")
         if self.pull_slot().busy():
             raise ValueError("a model is downloading; delete when it is done")
         return self.delete_model(p.name, True)

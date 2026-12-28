@@ -697,18 +697,16 @@ function Editor({m}) {
 }
 
 // ------------------------------------------------------------------ deleting a model (POST /api/models/delete)
-// MS.del: the dialog ({m, plan: what its files are (a dry run), files: the box ticked, then: the model to switch to
-// when m is the one running, busy, err, from: the button}); MS.gone: what was deleted, said at the top of the page
+// MS.del: the dialog ({m, plan: what its files are (a dry run), files: the box ticked, busy, err, from: the
+// button}); MS.gone: what was deleted, said at the top of the page. The running model is stopped and unloaded
+// in place by the server - no other model is loaded instead.
 const bytes = (b) => (b >= 1e9 ? `${fmt(b / 1e9, b < 1e10 ? 1 : 0)} GB` : b >= 1e6 ? `${fmt(b / 1e6)} MB`
   : b >= 1e3 ? `${fmt(b / 1e3)} KB` : `${fmt(b || 0)} bytes`);
 const nameOf = (file) => { const x = MS.data && MS.data.models.find((m) => m.file === file); return x ? titleOf(x) : file; };
 const and = (xs) => (xs.length > 1 ? `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}` : xs[0] || "");
-// the models the running one can be switched to before it is deleted (the most recently used first)
-const startable = () => (MS.data ? MS.data.models.filter((x) => !x.running && x.ok) : []);
 
 async function askDelete(m) {
-  const d = {m, plan: null, files: false, then: m.running ? (startable()[0] || {}).file || null : null, busy: false,
-             err: null, from: document.activeElement};
+  const d = {m, plan: null, files: false, busy: false, err: null, from: document.activeElement};
   MS.del = d;
   emit();
   try {
@@ -734,13 +732,7 @@ async function deleteModel() {
   d.err = null;
   emit();
   try {
-    const out = await api("api/models/delete", {method: "POST", body: {file: d.m.file, files: d.files, then: d.then}});
-    if (out.deleting) {                              // (the running one: Mantiq switches - or, the last model, stops)
-      MS.del = null;
-      if (out.to) watchRestart({why: "switch", file: out.to, name: nameOf(out.to), fromName: titleOf(d.m)});
-      else watchRestart({why: "delete-last", file: null, name: titleOf(d.m)});
-      return;
-    }
+    const out = await api("api/models/delete", {method: "POST", body: {file: d.m.file, files: d.files}});
     MS.gone = {name: titleOf(d.m), files: d.files, freed: out.freed, folder: d.m.folder,
                users: (out.drafter_users || []).map(nameOf)};
     MS.del = null;
@@ -778,7 +770,6 @@ function DeleteDialog() {
   const can = !!(p && p.ok && p.items.length);
   const files = can && d.files;
   const users = (p && p.drafter_users || []).map(nameOf);
-  const to = m.running ? startable() : [];
   const keys = (e) => {
     if (e.key === "Tab") trapTab(e, box.current);
     else if (e.key === "Escape") { e.stopPropagation(); closeDelete(); }
@@ -789,14 +780,8 @@ function DeleteDialog() {
         <button type="button" class="icon-btn dialog__close" aria-label="Close" onClick=${closeDelete}><${Icon} name="close"/></button></div>
       <div class="dialog__body">
         <p>Mantiq takes it off this list: its config <code>${m.file}</code>${m.script ? html` and its start script <code>${m.script}</code>` : null}. Your chats stay.</p>
-        ${m.running && to.length ? html`<div class="mdl-del__to" role="radiogroup" aria-labelledby="mdl-del-to">
-          <p id="mdl-del-to">It is running now. Mantiq switches to another model first (a few minutes), then deletes it:</p>
-          ${to.map((x) => html`<button type="button" role="radio" aria-checked=${String(d.then === x.file)} key=${x.file} disabled=${d.busy}
-            class=${`mdl-del__box mdl-del__box--radio${d.then === x.file ? " is-on" : ""}`} onClick=${() => { d.then = x.file; emit(); }}>
-            <span class="mdl-del__check" aria-hidden="true"></span>
-            <span class="mdl-del__text"><span class="mdl-del__top"><b>${titleOf(x)}</b></span><code>${x.file}</code></span></button>`)}</div>`
-          : m.running ? html`<p class="mdl-del__note" role="status">It is running now and it is the only model set up:
-            Mantiq stops, takes it off the list, and opens again with nothing set up.</p>` : null}
+        ${m.running ? html`<p class="mdl-del__note" role="status">It is running now. Mantiq stops and unloads it
+          (its GPU and RAM come back), then deletes it. No other model is loaded.</p>` : null}
         ${!p ? html`<p class="mdl-del__note" role="status">Looking at its files…</p>`
           : can ? html`<button type="button" role="checkbox" aria-checked=${String(files)} class=${`mdl-del__box${files ? " is-on" : ""}`}
               disabled=${d.busy} onClick=${() => { d.files = !d.files; emit(); }}>
@@ -815,9 +800,9 @@ function DeleteDialog() {
       </div>
       <div class="dialog__actions">
         <button type="button" class="btn btn--secondary" disabled=${d.busy} onClick=${closeDelete}>Cancel</button>
-        <button type="button" class="btn btn--danger" disabled=${d.busy || !p || (m.running && to.length > 0 && !d.then)} onClick=${deleteModel}>
-          ${d.busy ? (m.running ? (to.length ? "Switching…" : "Stopping…") : "Deleting…")
-            : `${m.running ? (to.length ? "Switch, then delete " : "Stop and delete ") : "Delete "}${files ? `it and ${bytes(p.bytes)}` : "it from the list"}`}</button>
+        <button type="button" class="btn btn--danger" disabled=${d.busy || !p} onClick=${deleteModel}>
+          ${d.busy ? (m.running ? "Stopping…" : "Deleting…")
+            : `${m.running ? "Stop, unload and delete " : "Delete "}${files ? `it and ${bytes(p.bytes)}` : "it from the list"}`}</button>
       </div>
     </div></div>`;
 }
