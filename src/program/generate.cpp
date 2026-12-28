@@ -5753,8 +5753,8 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    void* sbuf = nullptr;
-    if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K)) != cudaSuccess) {
+    void* ss_arena = nullptr;   // (named so the suffix draft's local `sbuf` cannot shadow it downstream)
+    if (cudaMalloc(&ss_arena, strata::core::session_bytes(g, o.max_context, K)) != cudaSuccess) {
         std::fprintf(stderr, "mntq generate: session state allocation failed\n");
         return 1;
     }
@@ -5772,7 +5772,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     void* const main_cs = (void*) main_stream;
-    if (strata::core::session_init(g, o.max_context, K, sbuf, ss) == 0) {
+    if (strata::core::session_init(g, o.max_context, K, ss_arena, ss) == 0) {
         std::fprintf(stderr, "mntq generate: session_init failed\n");
         return 1;
     }
@@ -6611,10 +6611,10 @@ int main(int argc, char** argv) {
                 return false;
             };
             if (q4_own || !can_lend(slots)) {
-                const int64_t own_mib = (int64_t) (strata::prefill::Prefill::bytes_needed(g, ss, o.prefill_auto ? 1024 : o.prefill_chunk) >> 20);   // (the 1024 basis the clamp always used: plan_lend picks the real chunk at request time within the cap above, and reserving its full arena here costs more slots than the capped chunk earns)
+                int64_t own_mib = (int64_t) (strata::prefill::Prefill::bytes_needed(g, ss, o.prefill_auto ? 1024 : o.prefill_chunk) >> 20);   // (the 1024 basis the clamp always used: plan_lend picks the real chunk at request time within the cap above, and reserving its full arena here costs more slots than the capped chunk earns)
                 // (measured on an 8 GB card at --prefill 512 --spec 4: the prompt path took its bytes_needed + ~180 MiB of
                 // cuBLAS and staging state, the verify window ~90 MiB, the host-registered expert tiers' tables ~110 MiB)
-                const int64_t verify_mib = 16 * ((int64_t) o.spec + 2);
+                int64_t verify_mib = 16 * ((int64_t) o.spec + 2);
                 // --draft dflash2 loads AFTER the cache (serve setup: pack, buffers, K/V ring, draft head -
                 // "~1.2 GiB of VRAM in all", see the dflash2 bind failure note below); it comes out of the same
                 // free VRAM, so at sizing time it is charged here automatically.  The GGUF drafter's arena
@@ -6624,21 +6624,35 @@ int main(int argc, char** argv) {
                 int64_t drafter_mib = 0;
                 if (o.draft == "dflash2") drafter_mib += 1229;
                 if (!o.dflash.empty()) drafter_mib += 320;
-                // (parallel rows: only the drafter clones are charged - measured on Q4_K_M and IQ1_S,
-                // the rows' sessions/verifiers fit the autosizer's existing slack (402/2455 slots
-                // pre-charge, init succeeds), while charging them cut IQ1_S's cache 2455->1841 slots and
-                // slowed lone requests ~23%. The clones are genuinely new allocations the baseline
-                // charge never modeled. Row-init failure and the post-init free-VRAM gate/step-down
-                // remain the protection at parallel=4.)
+                // (parallel rows: charge the rows' REAL marginal footprint - session_bytes exact
+                // (kv-resident aware, so --kv-resident/--kv-streaming shrinks it), the verifier arena
+                // carve, and the measured ~100 MiB per drafter clone - instead of letting the rows
+                // init into VRAM the cache already spent and step down afterwards. The main session
+                // arena is already out of this free reading but is freed before the rows init in rows
+                // mode, so one session is credited back. xcache then scales to whatever genuinely
+                // remains; row-init partial step-down and the post-init 256 MiB gate stay as the
+                // safety net when N rows + a minimum cache still do not fit.)
                 {
                     const int n_rows_pre = std::min(std::max(o.parallel, 1), 4);
                     if (n_rows_pre > 1 && o.serve && native_pack) {
+                        const int64_t sess_mib = (int64_t) ((strata::core::session_bytes(g, o.max_context, K) + (1ull << 20) - 1) >> 20);
+                        int64_t nv = 0;
+                        if (const strata::core::WeightRef* wo = wt.find("output.weight")) nv = wo->ne1;
+                        const int64_t ver_mib = nv > 0
+                            ? (int64_t) ((strata::core::Verifier::arena_bytes_needed(g, o.max_context, K, ver_max_t, nv, 0) + (1ull << 20) - 1) >> 20)
+                            : 256;
                         const int64_t clone_mib = o.draft == "dflash2" ? 100 : 0;
-                        const int64_t rows_mib = n_rows_pre * clone_mib;
+                        const int64_t rows_mib = (n_rows_pre - 1) * sess_mib + n_rows_pre * (ver_mib + clone_mib);
                         drafter_mib += rows_mib;
-                        std::fprintf(stderr, "mntq generate: %d parallel rows reserve ~%lld MiB for drafter "
-                                             "clones (sessions/verifiers fit the autosize slack)\n",
-                                     n_rows_pre, (long long) rows_mib);
+                        own_mib = 0;      // (rows read prompts through their own verifiers: the single-loop
+                                          // prompt arena never allocates in rows mode; on the fallback its
+                                          // init failure degrades to smaller chunks / verify windows)
+                        verify_mib = 0;   // (the main verifier is released before the rows init)
+                        if (o.draft == "dflash2") drafter_mib -= 229;   // (parent prepare deferred: bind-only ~1.0 GiB, no captured parent graphs)
+                        std::fprintf(stderr, "mntq generate: %d parallel rows reserve ~%lld MiB (%lld MiB session + "
+                                             "%lld MiB verifier%s per row, main session credited)\n",
+                                     n_rows_pre, (long long) rows_mib, (long long) sess_mib, (long long) ver_mib,
+                                     clone_mib ? " + ~100 MiB clone" : "");
                     }
                 }
                 if (mtp_deferred && !o.mtp.empty() &&
@@ -10429,6 +10443,9 @@ int main(int argc, char** argv) {
             if (cudaMalloc((void**) &ver_hand_out, (size_t) hf * sizeof(float)) != cudaSuccess) return 1;
             ver.set_stage(0, std::atoll(vle), nullptr, ver_hand_out);
         }
+        // (rows planned (`--parallel > 1` serve): the main verifier still inits here - the seeded dummy
+        // prompt's windows run on it before the serve setup - and is RELEASED below once the rows are
+        // committed, its arena/graphs handed to the rows; the fallback re-inits it if they are not)
         if (use_dflash) ver.set_dflash(&dflash);   // before init: the window sizes its tap buffers from the drafter
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2pak && vle != nullptr) {
@@ -12174,6 +12191,22 @@ int main(int argc, char** argv) {
             const std::vector<int> rows_taps = rows_want_df2 ? df2pak.tap_layers()
                                                               : std::vector<int>{};
             if (native_serve && row_cap > 1 && stages.empty()) {
+                if (ver.arena_bytes() > 0) {   // (the main verifier served the seeded dummy prompt; in rows
+                              // mode it is dead weight - release its arena + captured graphs for the rows'
+                              // verifiers. The fallback below re-inits it if the rows do not come up.)
+                    std::fprintf(stderr, "mntq serve rows: released the main verifier (%llu MiB arena + graphs) for the rows\n",
+                                 (unsigned long long) (ver.arena_bytes() >> 20));
+                    ver.release();
+                }
+                if (ss_arena) {   // (rows mode's main session is dead weight: free its arena BEFORE the rows
+                              // allocate, so the autosizer's credited session is genuinely available to them
+                              // and the peak never holds cache + main session + all rows at once. The fallback
+                              // below re-creates it lazily if the rows do not come up.)
+                    std::fprintf(stderr, "mntq serve rows: freed the main session arena (%llu MiB) for the rows\n",
+                                 (unsigned long long) (strata::core::session_bytes(g, o.max_context, K) >> 20));
+                    cudaFree(ss_arena);
+                    ss_arena = nullptr;
+                }
                 const bool rows_inited = rows_sessions_done
                     ? rows.init_verifiers(wt, g, vh, native_head.loaded() ? &native_head : nullptr,
                                           ver_max_t, rows_taps, df2pak_block_input, err)
@@ -12295,14 +12328,26 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (!rows_active && o.parallel > 1 && native_serve && stages.empty() && use_df2pak && !df2pak_dead) {
-                // (rows were planned (parent prepare skipped for the clones) but did not come up: prepare
-                // the parent now for the one-conversation loop below)
-                std::string perr;
-                if (!df2pak.prepare(ver.tap_dev(), perr)) {
-                    std::fprintf(stderr, "mntq serve rows: parent drafter prepare failed (%s) - MTP drafts\n", perr.c_str());
-                    df2pak_dead = true;
+            if (!rows_active && o.parallel > 1 && native_serve && stages.empty()) {
+                // (rows were planned (main verifier init + parent prepare skipped for the clones, main
+                // session arena freed) but did not come up: bring the single-conversation path up now,
+                // lazily, exactly as it would have been built above - the parent drafter prepare above
+                // already ran for this fallback, so it is not repeated here)
+                if (!ss_arena) {
+                    if (cudaMalloc(&ss_arena, strata::core::session_bytes(g, o.max_context, K)) != cudaSuccess ||
+                        strata::core::session_init(g, o.max_context, K, ss_arena, ss) == 0) {
+                        std::fprintf(stderr, "mntq serve rows: fallback main session re-allocation failed\n");
+                        return 1;
+                    }
+                    if (ss.ple_hist) { ss.ple.hist = ss.ple_hist; ss.ple.prev = ss.ple_prev; }   // (session_init re-carved the PLE history)
+                    std::fprintf(stderr, "mntq serve rows: re-created the main session arena for the fallback\n");
                 }
+                if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, ver_max_t, err)) {
+                    std::fprintf(stderr, "mntq serve rows: fallback verifier init failed (%s)\n", err.c_str());
+                    return 1;
+                }
+                if (use_mtp && (!ensure_mtp_loaded() || !mtp.bind(wt, &native_head, ver.final_R_all(), err)))
+                    std::fprintf(stderr, "mntq serve rows: MTP bind on fallback failed (%s) - drafting off\n", err.c_str());
             }
             if (native_serve) {
                 std::printf("INFO context=%lld kv=%s spec=%d mtp_max=%d lookup=%d lookup_max=%d dflash=%d engine=" STRATA_VERSION "\n",
@@ -12312,7 +12357,7 @@ int main(int argc, char** argv) {
                             (long long) (g.n_layers * g.n_expert), (long long) xcache.slots(),
                             o.mtp.empty() ? 0 : 1, (use_dflash || use_df2pak) ? 1 : 0);
                 std::fflush(stdout);
-                if (!ctx_reset()) {
+                if (!rows_active && !ctx_reset()) {   // (rows mode: the main session/verifier do not exist; each row resets its own state)
                     turn_failed("the context reset failed");
                     return 0;
                 }
@@ -12325,7 +12370,7 @@ int main(int argc, char** argv) {
             // qwen4exp alike.  Each admitted GEN gets a row (its own SessionState + Verifier over the shared
             // weights/head/cache); each step feeds one token per row and emits `T <rid> <tok>`.
             if (rows_active) {
-                const int n_rows = (int) rows.size();
+                const int n_rows = (int) rows.size();   // (the main session arena was freed before the rows init)
                 struct RowReq {
                     int rid = -1;
                     int row = -1;
@@ -14012,7 +14057,7 @@ int main(int argc, char** argv) {
     cudaFree(d_logits);
     cudaFree(d_emb);
     cudaFree(d_parts);
-    cudaFree(sbuf);
+    cudaFree(ss_arena);   // (null if rows mode already freed it)
     cudaFree(arena);
     return 0;
 }

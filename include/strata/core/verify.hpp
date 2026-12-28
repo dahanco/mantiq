@@ -65,6 +65,18 @@ public:
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
               const NativeHead* head, int max_t, std::string& err);
 
+    /// The device arena `init` allocates for these parameters, counted without allocating (the same
+    /// carve arithmetic). Lets a caller size other allocations (the expert cache) around N verifiers
+    /// that do not exist yet. `n_taps` is the DFlash2 tap count (0 = none).
+    static uint64_t arena_bytes_needed(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t max_t,
+                                       int64_t n_vocab, int64_t n_taps);
+    /// The arena bytes this verifier actually allocated (0 before init).
+    uint64_t arena_bytes() const { return arena_bytes_; }
+    /// Free everything init allocated (arena, graphs, streams, host staging) and return to the
+    /// pre-init state, so init can run again. For giving a verifier's VRAM back mid-process
+    /// (the --parallel rows path's main verifier once the rows are up).
+    void release();
+
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
@@ -264,6 +276,7 @@ private:
 
     // device
     void* arena_ = nullptr;
+    uint64_t arena_bytes_ = 0;
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;

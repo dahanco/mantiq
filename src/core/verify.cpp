@@ -271,21 +271,29 @@ void Verifier::diag(std::FILE* f) const {
                  rd(h_seq_), rd(h_flag_), rd(h_flagA_), rd(h_flagB_));
 }
 
-Verifier::~Verifier() {
+Verifier::~Verifier() { release(); }
+
+void Verifier::release() {
     const Verifier* self = this;
     g_diag_verifier.compare_exchange_strong(self, nullptr);
     if (cs_) cudaStreamSynchronize(cs_);
     for (auto& row : exec_)
         for (auto& e : row)
-            if (e) cudaGraphExecDestroy(e);
-    if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
-    if (cs_) cudaStreamDestroy(cs_);
-    if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
-    if (arena_) cudaFree(arena_);
+            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    if (commit_exec_) { cudaGraphExecDestroy(commit_exec_); commit_exec_ = nullptr; }
+    if (cs_) { cudaStreamDestroy(cs_); cs_ = nullptr; }
+    if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); copy_ = nullptr; }
+    if (arena_) { cudaFree(arena_); arena_ = nullptr; }
+    arena_bytes_ = 0;
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
                      h_flagA_, h_plan_, h_flagB_, h_tap_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
+    void** host_ptrs[] = {(void**) &h_tok_, (void**) &h_step_, (void**) &h_pos_, (void**) &h_commit_,
+                          (void**) &h_ple_, (void**) &h_out_, (void**) &h_x_, (void**) &h_ids_, (void**) &h_w_,
+                          (void**) &h_seq_, (void**) &h_flag_, (void**) &h_ymiss_, (void**) &h_flagA_,
+                          (void**) &h_plan_, (void**) &h_flagB_, (void**) &h_tap_};
+    for (void** p : host_ptrs) *p = nullptr;
 }
 
 #if defined(MNTQ_GEOM_Q4_LITE)
@@ -293,6 +301,59 @@ static constexpr int64_t kArtifactTopK = 8;    // q4_lite: 256 experts, top-8
 #else
 static constexpr int64_t kArtifactTopK = 10;   // Flash-Next: 512 experts, top-10
 #endif
+
+uint64_t Verifier::arena_bytes_needed(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t max_t,
+                                      int64_t n_vocab, int64_t n_taps) {
+    // (the carve in init, counted: every take aligns to 256 B, exactly as Bump does)
+    const strata::kernels::QsaShapes s = shapes_of(g);
+    const int64_t sel_cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
+    const int64_t max_blocks = max_cells / s.idx_block + 2;
+    const int64_t attn_scratch = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(sel_cap, s);
+    const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) k;
+    const uint64_t HCS = (uint64_t) g.residual_streams();
+    const uint64_t C = (uint64_t) g.ssm_conv_channels, ZV = (uint64_t) g.ssm_value_dim, HV = (uint64_t) g.ssm_v_heads;
+    const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
+    const uint64_t IQ = (uint64_t) g.idx_q_heads, ID = (uint64_t) g.idx_key_dim;
+    const uint64_t nG = (uint64_t) g.n_gdn_layers(), nQ = (uint64_t) g.n_qsa_layers();
+    const uint64_t HS = (uint64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM;
+    const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
+    const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
+    const int64_t plan_cap = (int64_t) (T * K);
+    const int64_t plan_i32 = (((4 + (plan_cap + 1) + plan_cap + plan_cap) + 1) & ~1ll) + 4 * plan_cap + (plan_cap + 1) + 1;
+    uint64_t used = 0;
+    auto tk = [&](uint64_t bytes) { used += (bytes + 255) & ~255ull; };
+    auto tki = [&](uint64_t n) { tk(n * 4); };
+    auto tkf = [&](uint64_t n) { tk(n * 4); };
+    tki(T); tki(T * strata::kernels::kStepCount); tki(T * (NH + NKV + IQ)); tki(2 + T);
+    tkf(T * N); tkf(T * N); tkf(T * HCS * N); tkf(T * N); tkf(T * N);
+    tkf(T * HC); tkf(T * HC); tkf(T * (uint64_t) g.hc_lr); tkf(T * HC); tkf(T * HC * N);
+    tk((uint64_t) q8_1_col_bytes(max_in) * (size_t) T);
+    if (mmvq_il_on()) tk((uint64_t) q8_1_il_slot_bytes(max_in) * (size_t) ((T + 7) / 8));
+    tkf(nG * T * C); tkf(nG * T * C); tkf(nG * T * HV); tkf(nG * T * HV);
+    tkf(T * ZV); tkf(T * ZV); tkf(T * ZV);
+    tkf(T * NH * 2 * HD); tkf(T * NH * HD); tkf(T * NKV * HD); tkf(T * NKV * HD);
+    tkf(nQ * T * ID); tkf(T * IQ * ID);
+    tkf(T * (uint64_t) max_blocks); tki(T * (uint64_t) sel_cap);
+    tkf(T * NH * HD); tkf(T * NH * HD);
+    tkf(T * (uint64_t) attn_scratch);
+    tkf(nQ * TS);
+    tkf(T * (uint64_t) g.n_expert); tkf(T * K); tki(T * K);
+    tkf(T * N); tkf(T * K * N); tkf(T * K * N);
+    tki(T * K); tki(T * K); tki(4);
+    tki(2 * ((uint64_t) plan_i32 + 16));
+    tk((uint64_t) kStagingBlobs * strata::kernels::cpu::expert_layout().max_blob);
+    tk(T * (N / 32) * 34); tkf(T * (N / 32));
+    tk(T * (N / 32) * 36);
+    tk(std::max<uint64_t>(
+        strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
+        strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)));
+    tkf(T * N); tkf(HC);
+    tk(T * N * 2); tkf(T * (uint64_t) g.n_ff); tkf(T * (uint64_t) g.n_ff); tkf(T + 4);
+    tkf(T * (uint64_t) n_vocab);
+    tkf(T * HS);
+    if (n_taps > 0) { tkf(T * (uint64_t) n_taps * N); tkf(T * HCS * N); }
+    return used;
+}
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
                     const NativeHead* head, int max_t, std::string& err) {
@@ -486,6 +547,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     };
     Bump count;
     carve(count);
+    arena_bytes_ = count.used;
+    {   // (the autosizer charges verifiers from arena_bytes_needed: keep the two in agreement)
+        const uint64_t needed = arena_bytes_needed(g, ss.qsa_states[0].max_cells, ss.k, max_t, n_vocab_, n_taps_);
+        if (needed != count.used)
+            std::fprintf(stderr, "mntq verify: arena_bytes_needed drift: counted %llu MiB, carve %llu MiB\n",
+                         (unsigned long long) (needed >> 20), (unsigned long long) (count.used >> 20));
+    }
     if (cudaMalloc(&arena_, count.used) != cudaSuccess) {
         err = "verify: the device arena (" + std::to_string(count.used >> 20) + " MiB) does not fit";
         return false;
