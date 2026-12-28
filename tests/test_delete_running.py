@@ -4,10 +4,13 @@ no engine process:
 
     python -m unittest tests.test_delete_running -v     (from the repo root)
 """
+import contextlib
+import io
 import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,7 +18,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from serve.server import FairLock, Service
+from serve.server import FairLock, RequestStat, Service
 
 
 def fake_service(engine, config_path, **kw):
@@ -99,6 +102,61 @@ class DeleteRunningTest(unittest.TestCase):
             self.assertTrue(out["running"])
             self.assertTrue(cfg.exists())
             self.assertEqual(svc.config_path, str(cfg))
+
+
+class ProgressLogTest(unittest.TestCase):
+    def _svc(self, capacity=2):
+        svc = object.__new__(Service)
+        svc.status_lock = threading.Lock()
+        now = time.time()
+        svc.status = {"busy": True, "queued": 0, "phase": "answering", "generated": 500,
+                      "started": now - 10, "prompt_tokens": 51, "reused": 0, "max_tokens": 1000,
+                      "think_budget": 0}
+        svc.engine = SimpleNamespace(progress=None, max_context=32768)
+        svc.fifo = SimpleNamespace(capacity=capacity)
+        svc.log_style = ""
+        svc._slots_used = set()
+        svc._log_tls = threading.local()
+        return svc
+
+    def _stat(self, first_ago=10.0, tokens=500):
+        st = RequestStat()
+        now = time.time()
+        st.first_token = now - first_ago
+        st.note(now - first_ago, 0)
+        st.note(now, tokens)
+        return st
+
+    def test_progress_falls_back_to_a_current_request(self):
+        # (B finished while A still runs: latest_request points at B's discarded stat. The progress line
+        # must follow a current request (answering), not print B's stale prompt-read line forever.)
+        svc = self._svc()
+        a = self._stat()
+        svc.current_requests = {a}
+        svc.latest_request = RequestStat()          # (B's, already discarded)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            svc._progress(0)
+        text = out.getvalue()
+        self.assertIn("answering:", text)
+        self.assertNotIn("reading the prompt", text)
+
+    def test_slot_tags_and_release(self):
+        svc = self._svc(capacity=2)
+        s1, s2, s3 = RequestStat(), RequestStat(), RequestStat()
+        with svc.status_lock:
+            self.assertEqual(svc._take_slot(s1), 1)
+            self.assertEqual(svc._take_slot(s2), 2)
+            self.assertEqual(svc._take_slot(s3), 0)     # (all slots taken: untagged, never negative)
+        self.assertEqual(svc._log_tag(s2), "[mntq2]")   # (by stat)
+        self.assertEqual(svc._log_tag(s1), "[mntq1]")
+        with svc.status_lock:
+            svc._release_slot(s1)
+        s4 = RequestStat()
+        with svc.status_lock:
+            self.assertEqual(svc._take_slot(s4), 1)     # (the freed slot is reused)
+        svc2 = self._svc(capacity=1)
+        self.assertEqual(svc2._log_tag(s4), "[mntq]")   # (parallel=1 keeps the plain tag)
 
 
 if __name__ == "__main__":

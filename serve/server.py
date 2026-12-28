@@ -3380,6 +3380,7 @@ class RequestStat:
     def __init__(self):
         self.first_token = None
         self.task_id = 0                                # llama.cpp's `task N` in the slot log lines
+        self.slot = 0                                   # (its log tag's slot in multi mode; 0 = untagged)
         self.spec_off = False                           # it asked for no drafting (spec=1)
         self.base = None                                # (time, generated) at the window's start: the rate counts from it
         self.samples = collections.deque(maxlen=4096)   # the samples inside the window, oldest first
@@ -3424,6 +3425,8 @@ class Service:
         self.fifo = FairLock()
         self.stopping = False            # the server is ending: a request still queued is refused, not started
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
+        self._log_tls = threading.local()             # (this thread's request + slot, for [mntqN] log tags)
+        self._slots_used = set()                      # (slots 1..fifo.capacity taken, for the same)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         self.response_limits = limits_from_env()
         self.responses = ResponseStore.from_limits(self.response_limits)
@@ -5970,6 +5973,41 @@ class Service:
                     s["phase"] = "tool call complete"
                 s["tail"] = (s["tail"] + (ev.text or ""))[-600:]
 
+    def _log_tls_obj(self):
+        tls = getattr(self, "_log_tls", None)
+        if tls is None:
+            tls = self._log_tls = threading.local()
+        return tls
+
+    def _take_slot(self, stat):
+        """This request's log slot (1..fifo.capacity), taken under status_lock at its turn start and given
+        back in the finally that discards its stat. 0 when every slot is taken (its lines stay [mntq])."""
+        used = getattr(self, "_slots_used", None)
+        if used is None:
+            used = self._slots_used = set()
+        cap = max(1, int(getattr(self.fifo, "capacity", 1) or 1)) if hasattr(self, "fifo") else 1
+        slot = next((i for i in range(1, cap + 1) if i not in used), 0)
+        if slot:
+            used.add(slot)
+        stat.slot = slot
+        tls = self._log_tls_obj()
+        tls.stat, tls.slot = stat, slot
+        return slot
+
+    def _release_slot(self, stat):
+        used = getattr(self, "_slots_used", None)
+        if used is not None and getattr(stat, "slot", 0):
+            used.discard(stat.slot)
+            stat.slot = 0
+        tls = self._log_tls_obj()
+        tls.stat, tls.slot = None, 0
+
+    def _log_tag(self, stat=None):
+        """[mntqN] for this request's lines while several run at once (parallel > 1), [mntq] otherwise."""
+        slot = getattr(stat, "slot", 0) or getattr(self._log_tls_obj(), "slot", 0)
+        cap = max(1, int(getattr(self.fifo, "capacity", 1) or 1)) if hasattr(self, "fifo") else 1
+        return f"[mntq{slot}]" if slot and cap > 1 else "[mntq]"
+
     def _progress(self, last_print, every=1.0):
         """A progress line in the server window every `every` seconds while a request runs."""
         now = time.time()
@@ -5978,6 +6016,12 @@ class Service:
         with self.status_lock:
             s = dict(self.status)
             r = self.latest_request if self.latest_request in self.current_requests else None
+            if r is None and self.current_requests:
+                # (the latest request finished (e.g. stopped by the user) while another still runs: fall
+                # back to a current one - this thread's own if it is still here - instead of printing its
+                # prompt-read line forever from the finished request's stale status)
+                mine = getattr(self._log_tls_obj(), "stat", None)
+                r = mine if mine in self.current_requests else next(iter(self.current_requests))
         el = now - s.get("started", now)
         pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens, reused, ms) from PP
         # The phase is what the engine is doing now, not what the request has done so far: a resumed call
@@ -6003,7 +6047,7 @@ class Service:
             # the prompt read's own clock when PP reports one (a resumed call's re-read starts long after the
             # request did: the request clock would charge the earlier generation to this read)
             pel = pr[3] / 1000.0 if pr and len(pr) > 3 and pr[3] else el
-            print(f"[mntq] reading the prompt: {done}, {pel:.0f} s so far", flush=True)
+            print(f"{self._log_tag(r)} reading the prompt: {done}, {pel:.0f} s so far", flush=True)
         else:
             # the live decode rate over the recent window (RequestStat.tok_s, the Monitor's figure), not the
             # cumulative average since the first token: after a prompt re-read the cumulative figure decays
@@ -6015,9 +6059,9 @@ class Service:
                 slot_log("I", "print_timing", r.task_id,
                          f"n_gen = {s['generated']:6d}, tg = {rate:6.2f} t/s, tg_3s = {rate:6.2f} t/s")
             else:
-                print("[mntq] " + _progress_text(s["phase"], s["generated"], s.get("max_tokens"),
-                                                  s.get("think_budget") or 0,
-                                                  getattr(self.engine, "max_context", 0) or 0, rate, gen_el),
+                print(self._log_tag(r) + " " + _progress_text(s["phase"], s["generated"], s.get("max_tokens"),
+                                                              s.get("think_budget") or 0,
+                                                              getattr(self.engine, "max_context", 0) or 0, rate, gen_el),
                       flush=True)
         return now
 
@@ -6567,7 +6611,7 @@ class Service:
                     queued = False
                 waited = time.monotonic() - asked
                 if waited >= QUEUE_LOG_S:               # a long wait is worth a line: it is what a wedged FIFO looked like
-                    print(f"[mntq] this request waited {waited:.0f} s for the engine "
+                    print(f"{self._log_tag()} this request waited {waited:.0f} s for the engine "
                           f"({self.fifo.waiting()} request(s) behind it)", flush=True)
                 if cancel.is_set():
                     yield "done", {"finish": "cancel", "completion_tokens": 0}
@@ -6581,6 +6625,7 @@ class Service:
                     self.status.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
                                        started=time.time(), tool=None, tail="", max_tokens=max_new, think_budget=0)
                     self.latest_request = stat
+                    self._take_slot(stat)      # (its [mntqN] log tag while several run; released in the finally)
                     self.active += 1
                     self.touch_telemetry()
                     counted = hold[1] = True
@@ -6925,7 +6970,7 @@ class Service:
                 Path(emb).unlink(missing_ok=True)
             book = None                                 # (the savings' count: after the lock, it writes a file)
             with self.status_lock:
-                self.current_requests.discard(stat)
+                self.current_requests.discard(stat)   # (the slot is released below, after its done line)
                 if counted:
                     # only this request's DONE counts: same object means no DONE arrived (death, error, disconnect)
                     last = dict(getattr(self.engine, "last", {}) or {}) \
@@ -7003,10 +7048,11 @@ class Service:
                     if self.log_style == "llama":
                         self._log_timings(stat.task_id, last, len(ids), n, el)
                     else:
-                        print(f"[mntq] done: {n} tokens in {el:.0f} s ({rate:.1f} tok/s) "
+                        print(f"{self._log_tag(stat)} done: {n} tokens in {el:.0f} s ({rate:.1f} tok/s) "
                               f"({finish}, cancel={cancel.is_set()}){hit_msg}{draft_msg}", flush=True)
                     if os.environ.get("STRATA_DEBUG") and raw_ids:
-                        print(f"[mntq] raw: {self.tok.decode(raw_ids)!r}", flush=True)
+                        print(f"{self._log_tag(stat)} raw: {self.tok.decode(raw_ids)!r}", flush=True)
+                self._release_slot(stat)
                 if queued:                              # never started (a cancel, an error while waiting): not waiting now
                     self.status["queued"] -= 1
                 if hold[1]:
