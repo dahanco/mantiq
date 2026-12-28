@@ -3381,6 +3381,8 @@ class RequestStat:
         self.first_token = None
         self.task_id = 0                                # llama.cpp's `task N` in the slot log lines
         self.slot = 0                                   # (its log tag's slot in multi mode; 0 = untagged)
+        self.prompt_tokens = 0                          # (its own prompt/max, for its progress lines: the
+        self.max_tokens = 0                             #  shared status holds the last starter's instead)
         self.spec_off = False                           # it asked for no drafting (spec=1)
         self.base = None                                # (time, generated) at the window's start: the rate counts from it
         self.samples = collections.deque(maxlen=4096)   # the samples inside the window, oldest first
@@ -6015,13 +6017,19 @@ class Service:
             return last_print
         with self.status_lock:
             s = dict(self.status)
-            r = self.latest_request if self.latest_request in self.current_requests else None
-            if r is None and self.current_requests:
-                # (the latest request finished (e.g. stopped by the user) while another still runs: fall
-                # back to a current one - this thread's own if it is still here - instead of printing its
-                # prompt-read line forever from the finished request's stale status)
-                mine = getattr(self._log_tls_obj(), "stat", None)
-                r = mine if mine in self.current_requests else next(iter(self.current_requests))
+            # (this thread's own request first: latest_request is whoever STARTED last, so following it
+            # tags every line after that start with that request's slot/clock/max - the surviving
+            # request's lines appeared under the newcomer's tag. The finished-latest case falls back
+            # the same way: a current request, never the reading branch's stale status.)
+            mine = getattr(self._log_tls_obj(), "stat", None)
+            if mine is not None and mine in self.current_requests:
+                r = mine
+            elif self.latest_request in self.current_requests:
+                r = self.latest_request
+            elif self.current_requests:
+                r = next(iter(self.current_requests))
+            else:
+                r = None
         el = now - s.get("started", now)
         pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens, reused, ms) from PP
         # The phase is what the engine is doing now, not what the request has done so far: a resumed call
@@ -6037,8 +6045,9 @@ class Service:
                 done = (f"{fresh_done:,} of {fresh_total:,} tokens ({cached:,} cached)" if fresh_total
                         else f"0 tokens ({cached:,} cached)")
             else:
-                # Use status totals; prompt_tokens is always set at request start, reused from the RESUME line
-                total = s.get("prompt_tokens") or 0
+                # Use this request's own totals when it has them (the shared status holds the last
+                # starter's); prompt_tokens is always set at request start, reused from the RESUME line
+                total = (getattr(r, "prompt_tokens", 0) or 0) if r is not None else (s.get("prompt_tokens") or 0)
                 cached = s.get("reused") or 0
                 fresh_total = total - cached
                 fresh_done = max(0, min(fresh_total, total - cached))
@@ -6059,7 +6068,8 @@ class Service:
                 slot_log("I", "print_timing", r.task_id,
                          f"n_gen = {s['generated']:6d}, tg = {rate:6.2f} t/s, tg_3s = {rate:6.2f} t/s")
             else:
-                print(self._log_tag(r) + " " + _progress_text(s["phase"], s["generated"], s.get("max_tokens"),
+                print(self._log_tag(r) + " " + _progress_text(s["phase"], s["generated"],
+                                                              (getattr(r, "max_tokens", 0) or 0) or s.get("max_tokens"),
                                                               s.get("think_budget") or 0,
                                                               getattr(self.engine, "max_context", 0) or 0, rate, gen_el),
                       flush=True)
@@ -6625,6 +6635,7 @@ class Service:
                     self.status.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
                                        started=time.time(), tool=None, tail="", max_tokens=max_new, think_budget=0)
                     self.latest_request = stat
+                    stat.prompt_tokens, stat.max_tokens = len(ids), max_new
                     self._take_slot(stat)      # (its [mntqN] log tag while several run; released in the finally)
                     self.active += 1
                     self.touch_telemetry()

@@ -141,6 +141,25 @@ class ProgressLogTest(unittest.TestCase):
         self.assertIn("answering:", text)
         self.assertNotIn("reading the prompt", text)
 
+    def test_progress_prefers_the_calling_threads_request(self):
+        # (B started last, so latest_request is B - but A's thread must still print as [mntq1] with A's
+        # own max/clock, not B's: regression for every line flipping to [mntq2] once B started)
+        svc = self._svc(capacity=2)
+        a, b = self._stat(first_ago=30.0), self._stat(first_ago=2.0)
+        a.max_tokens, b.max_tokens = 1111, 2222
+        svc.current_requests = {a, b}
+        svc.latest_request = b
+        with svc.status_lock:
+            svc._take_slot(a)                 # (this thread is A's: slot 1, tls stat A)
+        b.slot = 2                            # (B's slot, as its own thread's _take_slot assigned it)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            svc._progress(0)
+        text = out.getvalue()
+        self.assertIn("[mntq1]", text)
+        self.assertIn("of max 1111 tokens", text)
+        self.assertNotIn("[mntq2]", text)
+
     def test_slot_tags_and_release(self):
         svc = self._svc(capacity=2)
         s1, s2, s3 = RequestStat(), RequestStat(), RequestStat()

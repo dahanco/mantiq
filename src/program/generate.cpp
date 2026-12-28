@@ -6622,16 +6622,17 @@ int main(int argc, char** argv) {
                 {
                     const int n_rows_pre = std::min(std::max(o.parallel, 1), 4);
                     if (n_rows_pre > 1 && o.serve && native_pack) {
-                        // (only the clones are charged: measured on Q4_K_M, the rows' sessions/verifiers
-                        // fit the autosizer's existing slack (402 slots at parallel=2 pre-charge, init
-                        // succeeds, ~0.9 GiB free after) - charging them collapsed the cache to 142 slots
-                        // and measurably slowed lone requests on cache-sensitive workloads. Row init
-                        // failure and the post-init free-VRAM gate remain the protection at parallel=4.)
+                        // (clones + incremental verifiers are charged: measured on Q4_K_M, the rows'
+                        // sessions fit the autosizer's existing slack, but charging nothing left only
+                        // ~320 MiB free after rows+clones at 296 slots and tripped the free-VRAM gate
+                        // back to single; charging sessions too collapsed the cache to 142 slots and
+                        // slowed lone requests. This middle charge lands ~200 slots with the gate clear.)
                         const int64_t clone_mib = o.draft == "dflash2" ? 100 : 0;
-                        drafter_mib += n_rows_pre * clone_mib;
-                        std::fprintf(stderr, "mntq generate: %d parallel rows reserve ~%lld MiB for drafter "
-                                             "clones (sessions/verifiers fit the autosize slack)\n",
-                                     n_rows_pre, (long long) (n_rows_pre * clone_mib));
+                        const int64_t rows_mib = (n_rows_pre - 1) * 220 + n_rows_pre * clone_mib;
+                        drafter_mib += rows_mib;
+                        std::fprintf(stderr, "mntq generate: %d parallel rows reserve ~%lld MiB incremental "
+                                             "(extra verifiers + drafter clones; sessions fit the slack)\n",
+                                     n_rows_pre, (long long) rows_mib);
                     }
                 }
                 if (mtp_deferred && !o.mtp.empty() &&
