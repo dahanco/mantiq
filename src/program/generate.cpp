@@ -6404,6 +6404,18 @@ int main(int argc, char** argv) {
     std::vector<std::vector<float>> row_ple_host;
     std::vector<void*> row_ple_dev;
     bool rows_sessions_done = false;
+    // Lazy rows (Option B2): with --parallel > 1 the cache is sized for ONE resident row at boot and the
+    // other rows are promoted on burst by lending the cache's tail (the VMM LendableArena, as VLEND does).
+    // `rows_lazy` is provisional until the cache open proves lending works; `rows_base_slots` is the
+    // steady N-row cache (today's sizing) and the lend floor. Falls back to the static rows when the
+    // cache cannot lend, when vision lending owns the tail, or on an explicit --expert-cache.
+    const bool rows_lazy_want = o.parallel > 1 && o.serve && native_pack && stages.empty() && !multi_gpu &&
+                                !(o.vision && vision_lend_need() > 0);
+    bool rows_lazy = false;
+    int64_t rows_base_slots = 0;
+    int64_t rows_lazy_delta_mib = 0;
+    uint64_t rows_voucher_bytes = 0;   // (one row's session + verifier + clone estimate: the lend quantum)
+    uint64_t rows_keep_bytes = 0;      // (the lend floor in arena bytes, fixed at rows boot)
     if (o.expert_cache < 0) {
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
@@ -6642,17 +6654,27 @@ int main(int argc, char** argv) {
                             ? (int64_t) ((strata::core::Verifier::arena_bytes_needed(g, o.max_context, K, ver_max_t, nv, 0) + (1ull << 20) - 1) >> 20)
                             : 256;
                         const int64_t clone_mib = o.draft == "dflash2" ? 100 : 0;
-                        const int64_t rows_mib = (n_rows_pre - 1) * sess_mib + n_rows_pre * (ver_mib + clone_mib);
+                        const int64_t rows_mib_full = (n_rows_pre - 1) * sess_mib + n_rows_pre * (ver_mib + clone_mib);
+                        // (lazy rows: the BOOT cache is sized for the one resident row - its session is
+                        // the credited main-session arena, so only its verifier+clone are charged - and
+                        // the full charge is remembered as the lend floor's delta below)
+                        const int64_t rows_mib = rows_lazy_want ? (ver_mib + clone_mib) : rows_mib_full;
                         drafter_mib += rows_mib;
+                        if (rows_lazy_want) {
+                            rows_lazy = true;
+                            rows_lazy_delta_mib = rows_mib_full - rows_mib;
+                            rows_voucher_bytes = (uint64_t) (sess_mib + ver_mib + clone_mib) << 20;
+                        }
                         own_mib = 0;      // (rows read prompts through their own verifiers: the single-loop
                                           // prompt arena never allocates in rows mode; on the fallback its
                                           // init failure degrades to smaller chunks / verify windows)
                         verify_mib = 0;   // (the main verifier is released before the rows init)
                         if (o.draft == "dflash2") drafter_mib -= 229;   // (parent prepare deferred: bind-only ~1.0 GiB, no captured parent graphs)
                         std::fprintf(stderr, "mntq generate: %d parallel rows reserve ~%lld MiB (%lld MiB session + "
-                                             "%lld MiB verifier%s per row, main session credited)\n",
+                                             "%lld MiB verifier%s per row, main session credited)%s\n",
                                      n_rows_pre, (long long) rows_mib, (long long) sess_mib, (long long) ver_mib,
-                                     clone_mib ? " + ~100 MiB clone" : "");
+                                     clone_mib ? " + ~100 MiB clone" : "",
+                                     rows_lazy_want ? " - LAZY rows: boot cache sized for 1 row, bursts lend its tail" : "");
                     }
                 }
                 if (mtp_deferred && !o.mtp.empty() &&
@@ -6669,6 +6691,15 @@ int main(int argc, char** argv) {
                                          "MiB free once everything is loaded\n", (long long) own_mib, (long long) (post_mib - own_mib),
                                  (long long) slots, (long long) keep, (long long) floor_mib);
                     slots = keep;
+                }
+                if (rows_lazy) {
+                    // (the lend floor: the steady N-row cache the full charge would have sized - bursts
+                    // may lend down to here, never below; promotions beyond it park until a row frees)
+                    const int64_t delta_slots = rows_lazy_delta_mib * (1ll << 20) / blob;
+                    rows_base_slots = std::max<int64_t>(8, std::min<int64_t>(slots, by_floor - delta_slots));
+                    std::fprintf(stderr, "mntq generate: lazy rows: boot cache %lld slots, steady lend floor %lld slots, "
+                                         "one row's voucher ~%lld MiB\n", (long long) slots, (long long) rows_base_slots,
+                                 (long long) (rows_voucher_bytes >> 20));
                 }
             }
         }
@@ -6759,8 +6790,9 @@ int main(int argc, char** argv) {
         int failed = 0;
 #if !defined(STRATA_USE_HIP)
         // an on-demand vision encoder (serve --vision; the server sets STRATA_GLM_VISION_LEND_MB): the cache is mapped
-        // in pieces, so its tail can be given back while a picture is read (HIP: only VRAM that is free is lent)
-        if (o.serve && o.vision && vision_lend_need() > 0) xcache.set_lendable(true);
+        // in pieces, so its tail can be given back while a picture is read (HIP: only VRAM that is free is lent).
+        // Lazy --parallel rows lend the same tail for burst promotions (rows_lazy excludes vision configs).
+        if (o.serve && ((o.vision && vision_lend_need() > 0) || rows_lazy)) xcache.set_lendable(true);
 #endif
         for (int attempt = 0;; ++attempt) {
             bool ok = false;
@@ -6818,6 +6850,13 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "mntq generate: expert cache: %d slots (%.2f GiB) after %d smaller tries - a bigger "
                                  "page file lets it use more of the free VRAM\n",
                          o.expert_cache, (double) xcache.bytes() / 1073741824.0, failed);
+        if (rows_lazy && !xcache.lendable()) {
+            // (no VMM pieces on this device/build: the boot-sized cache cannot give its tail back, so the
+            // rows go back to the static allocation - the gate/step-down still protect the start)
+            std::fprintf(stderr, "mntq generate: lazy rows unavailable (the expert cache cannot lend its tail "
+                                 "here) - allocating all rows statically\n");
+            rows_lazy = false;
+        }
     }
     if (o.expert_cache > 0) {
         std::fprintf(stderr, "mntq generate: expert cache %lld slots, %.2f GiB of VRAM; policy is\n",
@@ -12190,6 +12229,54 @@ int main(int argc, char** argv) {
             const bool rows_want_df2 = use_df2pak && !qm_prompt;
             const std::vector<int> rows_taps = rows_want_df2 ? df2pak.tap_layers()
                                                               : std::vector<int>{};
+            // (one row's PLE wiring and drafter clone, shared by the boot init and lazy promotion: qwen4exp's
+            // PLE is per-session state over the shared table/weights; a clone that does not fit disables
+            // drafting for its row only, exactly as at boot)
+            auto wire_row_ple = [&](int i) -> bool {
+                if (qm_prompt || !ss.ple.ready()) return true;   // (nothing to wire)
+                if (row_ple_host.size() <= (size_t) i) row_ple_host.resize((size_t) i + 1);
+                auto& rss = rows.state(i);
+                rss.ple = ss.ple;
+                rss.ple.token = &rss.ple_token;
+                rss.ple.prev = rss.ple_prev;
+                rss.ple.hist = rss.ple_hist;
+                row_ple_host[(size_t) i].assign(strata::kernels::NG_N_EMBD, 0.0f);
+                rss.ple.emb_host = row_ple_host[(size_t) i].data();
+                void *emb_dev = nullptr, *scratch = nullptr;
+                if (cudaMalloc(&emb_dev, (size_t) strata::kernels::NG_N_EMBD * 4) != cudaSuccess ||
+                    cudaMalloc(&scratch, strata::core::ple_run_scratch_bytes()) != cudaSuccess) {
+                    cudaGetLastError();
+                    if (emb_dev) cudaFree(emb_dev);
+                    if (scratch) cudaFree(scratch);
+                    std::fprintf(stderr, "mntq serve rows: row %d's PLE buffers did not fit\n", i);
+                    return false;
+                }
+                rss.ple.emb_dev = (float*) emb_dev;
+                rss.ple.scratch = (float*) scratch;
+                row_ple_dev.push_back(emb_dev);
+                row_ple_dev.push_back(scratch);
+                return true;
+            };
+            auto make_row_clone = [&](int i) -> bool {
+                if (row_df2.size() <= (size_t) i) row_df2.resize((size_t) i + 1);
+                rows.state(i).ple.table = ss.ple.table;
+                auto df = std::make_unique<strata::core::Dflash2Drafter>();
+                std::string ce;
+                if (!df->clone_alloc(df2pak, ce) || !df->clone_bind(df2pak, ce)) {
+                    std::fprintf(stderr, "mntq serve rows: row %d's drafter clone failed (%s) - that "
+                                         "row decodes without drafting\n", i, ce.c_str());
+                    return false;
+                }
+                df->set_max_drafts(df2pak_maxd);
+                if (!df->prepare(rows.verifier(i).tap_dev(), ce)) {
+                    std::fprintf(stderr, "mntq serve rows: row %d's drafter prepare failed (%s) - "
+                                         "that row decodes without drafting\n", i, ce.c_str());
+                    return false;
+                }
+                df->init_ring_log();
+                row_df2[(size_t) i] = std::move(df);
+                return true;
+            };
             if (native_serve && row_cap > 1 && stages.empty()) {
                 if (ver.arena_bytes() > 0) {   // (the main verifier served the seeded dummy prompt; in rows
                               // mode it is dead weight - release its arena + captured graphs for the rows'
@@ -12207,15 +12294,25 @@ int main(int argc, char** argv) {
                     cudaFree(ss_arena);
                     ss_arena = nullptr;
                 }
+                if (rows_lazy) {
+                    const int64_t base_slots = std::min<int64_t>(rows_base_slots, xcache.slots());
+                    rows_keep_bytes = base_slots >= xcache.slots()
+                        ? (uint64_t) xcache.bytes()
+                        : (uint64_t) (xcache.device_slot((int32_t) base_slots) - xcache.device_slot(0));
+                    std::fprintf(stderr, "mntq serve rows: lazy rows armed - boot cache %lld slots, lend floor "
+                                         "%lld slots (%llu MiB kept), bursts promote on demand\n",
+                                 (long long) xcache.slots(), (long long) base_slots,
+                                 (unsigned long long) (rows_keep_bytes >> 20));
+                }
                 const bool rows_inited = rows_sessions_done
                     ? rows.init_verifiers(wt, g, vh, native_head.loaded() ? &native_head : nullptr,
                                           ver_max_t, rows_taps, df2pak_block_input, err)
                     : rows.init(wt, g, vh, native_head.loaded() ? &native_head : nullptr, o.max_context, K,
-                                row_cap, ver_max_t, 0, main_cs, err, rows_taps, df2pak_block_input);
+                                rows_lazy ? 1 : row_cap, ver_max_t, 0, main_cs, err, rows_taps, df2pak_block_input);
                 if (rows_inited) {
                     rows_active = true;
                     const int rows_now = rows.size();
-                    if (rows_now < row_cap)
+                    if (!rows_lazy && rows_now < row_cap)
                         std::fprintf(stderr, "mntq serve rows: %d of %d requested rows fit - running with %d\n",
                                      rows_now, row_cap, rows_now);
                     for (int i = 0; i < rows_now; ++i) {
@@ -12224,30 +12321,8 @@ int main(int argc, char** argv) {
                         rows.verifier(i).set_split(o.spec_split > 0);
                     }
                     if (!qm_prompt && ss.ple.ready()) {
-                        // qwen4exp's PLE is per-session state (token window + conv history, in SessionState)
-                        // over the shared table/weights: wire each row to its own state and gather buffers.
-                        row_ple_host.assign((size_t) rows_now, {});
-                        for (int i = 0; i < rows_now && rows_active; ++i) {
-                            auto& rss = rows.state(i);
-                            rss.ple = ss.ple;
-                            rss.ple.token = &rss.ple_token;
-                            rss.ple.prev = rss.ple_prev;
-                            rss.ple.hist = rss.ple_hist;
-                            row_ple_host[(size_t) i].assign(strata::kernels::NG_N_EMBD, 0.0f);
-                            rss.ple.emb_host = row_ple_host[(size_t) i].data();
-                            void *emb_dev = nullptr, *scratch = nullptr;
-                            if (cudaMalloc(&emb_dev, (size_t) strata::kernels::NG_N_EMBD * 4) != cudaSuccess ||
-                                cudaMalloc(&scratch, strata::core::ple_run_scratch_bytes()) != cudaSuccess) {
-                                cudaGetLastError();
-                                std::fprintf(stderr, "mntq serve rows: row %d's PLE buffers did not fit\n", i);
-                                rows_active = false;
-                            } else {
-                                rss.ple.emb_dev = (float*) emb_dev;
-                                rss.ple.scratch = (float*) scratch;
-                                row_ple_dev.push_back(emb_dev);
-                                row_ple_dev.push_back(scratch);
-                            }
-                        }
+                        for (int i = 0; i < rows_now && rows_active; ++i)
+                            if (!wire_row_ple(i)) rows_active = false;
                         if (!rows_active) {
                             for (void* p : row_ple_dev) cudaFree(p);
                             row_ple_dev.clear();
@@ -12255,29 +12330,8 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (rows_active && rows_want_df2) {
-                        // (one clone per row: shared read-only pack/head, own ring/buffers/graphs. A clone
-                        // that does not fit disables drafting for its row only - that row then steps one
-                        // token at a time, exactly as rows did before per-row drafting.)
                         row_df2.resize((size_t) rows_now);
-                        for (int i = 0; i < rows_now; ++i) {
-                            auto& rss = rows.state(i);
-                            rss.ple.table = ss.ple.table;
-                            auto df = std::make_unique<strata::core::Dflash2Drafter>();
-                            std::string ce;
-                            if (!df->clone_alloc(df2pak, ce) || !df->clone_bind(df2pak, ce)) {
-                                std::fprintf(stderr, "mntq serve rows: row %d's drafter clone failed (%s) - that "
-                                                     "row decodes without drafting\n", i, ce.c_str());
-                                continue;
-                            }
-                            df->set_max_drafts(df2pak_maxd);
-                            if (!df->prepare(rows.verifier(i).tap_dev(), ce)) {
-                                std::fprintf(stderr, "mntq serve rows: row %d's drafter prepare failed (%s) - "
-                                                     "that row decodes without drafting\n", i, ce.c_str());
-                                continue;
-                            }
-                            df->init_ring_log();
-                            row_df2[(size_t) i] = std::move(df);
-                        }
+                        for (int i = 0; i < rows_now; ++i) make_row_clone(i);
                         int drafting = 0;
                         for (auto& d : row_df2) drafting += d ? 1 : 0;
                         std::fprintf(stderr, "mntq serve rows: DFlash2 drafting on %d of %d rows\n", drafting, rows_now);
@@ -12307,7 +12361,7 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "mntq serve rows: only %.0f MiB VRAM free - stepped down to %d row(s)\n",
                                      (double) (free_b >> 20), last);
                     }
-                    if (rows.size() <= 1) {
+                    if (!rows_lazy && rows.size() <= 1) {   // (lazy mode boots with exactly one row by design)
                         std::fprintf(stderr, "mntq serve rows: falling back to one conversation\n");
                         row_df2.clear();
                         for (void* p : row_ple_dev) cudaFree(p);
@@ -12362,7 +12416,9 @@ int main(int argc, char** argv) {
                     return 0;
                 }
                 start_serve_watchdog(60);   // one step (a prompt layer, a verify window) takes seconds
-                if (rows_active) std::printf("READY %lld stop multi=%d\n", (long long) o.max_context, (int) rows.size());
+                // (lazy rows advertise the full --parallel: bursts promote rows on demand and park
+                // overflow GENs engine-side until one frees, so the server's FIFO admits row_cap)
+                if (rows_active) std::printf("READY %lld stop multi=%d\n", (long long) o.max_context, rows_lazy ? row_cap : (int) rows.size());
                 else std::printf("READY %lld stop\n", (long long) o.max_context);
                 std::fflush(stdout);
             }
@@ -12370,7 +12426,9 @@ int main(int argc, char** argv) {
             // qwen4exp alike.  Each admitted GEN gets a row (its own SessionState + Verifier over the shared
             // weights/head/cache); each step feeds one token per row and emits `T <rid> <tok>`.
             if (rows_active) {
-                const int n_rows = (int) rows.size();   // (the main session arena was freed before the rows init)
+                // (lazy rows: capacity is the full --parallel from the first request - rows beyond the
+                // boot row are promoted on burst and overflow GENs park engine-side; static rows as before)
+                const int n_rows = rows_lazy ? row_cap : (int) rows.size();   // (the main session arena was freed before the rows init)
                 struct RowReq {
                     int rid = -1;
                     int row = -1;
@@ -12394,7 +12452,18 @@ int main(int argc, char** argv) {
                 };
                 std::vector<RowReq> reqs((size_t) n_rows);
                 std::vector<int> free_rows;
-                for (int i = n_rows - 1; i >= 0; --i) free_rows.push_back(i);
+                for (int i = (int) rows.size() - 1; i >= 0; --i) free_rows.push_back(i);   // (allocated rows only; lazy rows join on promotion)
+                // (lazy promotion state: when each row went idle, GENs parked for want of a row, the cache
+                // experts evicted for promoted rows and the bytes lent per promoted row)
+                std::vector<Clock::time_point> row_idle_since((size_t) n_rows);
+                std::vector<std::string> pending_gens;
+                std::vector<std::pair<int32_t, int32_t>> rows_lent;
+                std::vector<uint64_t> rows_lent_bytes;
+                uint64_t rows_restore_bytes = 0;   // (bytes lent by failed promotions, reclaimed with the next successful row's release)
+                bool rows_changed_since_park = true;   // (a row finished/ freed: worth retrying a parked GEN)
+                std::function<bool()> promote_row;   // (assigned after the adapt lambdas below)
+                const int rows_idle_timeout_s = std::getenv("MNTQ_ROWS_IDLE_S")
+                    ? std::atoi(std::getenv("MNTQ_ROWS_IDLE_S")) : 30;   // (0 = never release)
                 auto row_of = [&](int rid) -> RowReq* {
                     for (auto& r : reqs)
                         if (r.active && r.rid == rid) return &r;
@@ -12413,8 +12482,10 @@ int main(int argc, char** argv) {
                                 (long long) r.draft_accepted, (long long) r.draft_offered);
                     r.active = false;
                     free_rows.push_back(r.row);
+                    rows_changed_since_park = true;
+                    if (r.row >= 0 && r.row < n_rows) row_idle_since[(size_t) r.row] = now;
                 };
-                auto admit = [&](const std::string& ln) {
+                auto admit = [&](const std::string& ln) -> int {   // (0 admitted, 1 parked by the caller, -1 rejected)
                     char* endp = nullptr;
                     const long long cap = std::strtoll(ln.c_str() + 4, &endp, 10);
                     int rid = -1;
@@ -12448,18 +12519,23 @@ int main(int argc, char** argv) {
                         (int64_t) ids.size() > o.max_context) {
                         std::printf("ERR %d bad token list\n", rid);
                         std::fflush(stdout);
-                        return;
+                        return -1;
                     }
                     RowReq* slot = nullptr;
                     for (auto& r : reqs)
                         if (!r.active) { slot = &r; break; }
+                    if (slot != nullptr && free_rows.empty() && promote_row && promote_row()) {
+                        // (a burst just promoted a fresh row into free_rows)
+                    }
                     if (slot == nullptr || free_rows.empty()) {
+                        if (rows_lazy && pending_gens.size() < 64) return 1;   // (parked engine-side; drained below)
                         std::printf("ERR %d no free row\n", rid);
                         std::fflush(stdout);
-                        return;
+                        return -1;
                     }
                     const int row = free_rows.back();
                     free_rows.pop_back();
+                    if (row >= 0 && row < n_rows) row_idle_since[(size_t) row] = {};
                     std::vector<int32_t> ids32(ids.size());
                     for (size_t i = 0; i < ids.size(); ++i) ids32[i] = (int32_t) ids[i];
                     // The prompt is stored, not read yet: the step loop reads every unread row's prompt before its
@@ -12478,6 +12554,7 @@ int main(int argc, char** argv) {
                     slot->active = true;
                     slot->finish = "length";
                     slot->sp = sp;
+                    return 0;
                 };
                 bool quitting = false;   // a QUIT drains the requests already running, then ends
                 // Concurrent row decode (STRATA_QWEN_ROWS_CONCURRENT=1): each row's verifier runs on its own thread
@@ -12527,6 +12604,146 @@ int main(int argc, char** argv) {
                     rows_pending.clear();
                     if (d_res != nullptr)
                         cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                };
+                // (lazy rows: refill the experts a promotion evicted, once their slots are mapped again -
+                // the VLEND reclaim pattern; records whose slots are still lent stay recorded)
+                auto rows_res_upload = [&]() {
+                    if (d_res != nullptr)
+                        cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                };
+                auto refill_lent_rows = [&]() -> bool {
+                    if (rows_lent.empty()) return true;
+                    const uint64_t frontier = xcache.lent() ? xcache.lent_from() : (uint64_t) xcache.bytes();
+                    const uint8_t* base = xcache.device_slot(0);
+                    std::vector<std::pair<int32_t, int32_t>> done, keep;
+                    bool filled = true;
+                    for (const auto& rec : rows_lent) {
+                        const int64_t idx = rec.first, slot = rec.second;
+                        const int64_t l = idx / g.n_expert, ex = idx % g.n_expert;
+                        const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l);
+                        const uint64_t off = (uint64_t) (xcache.device_slot(slot) - base);
+                        if (off + (uint64_t) nb > frontier) { keep.push_back(rec); continue; }
+                        const uint8_t* b = srcp->blob(l, ex);
+                        const bool blocking = refill_blocking() || !srcp->stable(l, ex);
+                        std::string e;
+                        if (b == nullptr || !(blocking ? xcache.fill_slot_blocking(slot, b, e, nb)
+                                                       : xcache.fill_slot_queued(slot, b, e, nb))) {
+                            std::fprintf(stderr, "mntq serve rows: refilling a lent expert failed (%s)\n", e.c_str());
+                            filled = false;
+                            keep.push_back(rec);
+                            continue;
+                        }
+                        done.push_back(rec);
+                    }
+                    std::string se;
+                    if (!xcache.sync_queued(se)) filled = false;
+                    for (const auto& [idx, slot] : done) host_res[(size_t) idx] = slot;
+                    if (!done.empty()) rows_res_upload();
+                    rows_lent = keep;
+                    return filled;
+                };
+                // (lazy promotion: lend one voucher of cache tail - evicting its experts as VLEND does -
+                // and grow a fresh row into the freed VRAM. Rounds are fork-join and admission runs
+                // between them, so no row thread is decoding while the residency table mutates.)
+                promote_row = [&]() -> bool {
+                    if (!rows_lazy || (int) rows.size() >= row_cap) return false;
+                    const int idx = (int) rows.size();
+                    const uint64_t sess_b = strata::core::session_bytes(g, o.max_context, K);
+                    const uint64_t ver_b = strata::core::Verifier::arena_bytes_needed(
+                        g, o.max_context, K, ver_max_t, n_vocab, (int64_t) rows_taps.size());
+                    const uint64_t ple_b = (uint64_t) strata::kernels::NG_N_EMBD * 4 +
+                                           strata::core::ple_run_scratch_bytes();
+                    const uint64_t clone_b = rows_want_df2 && rows_voucher_bytes > sess_b + ver_b
+                        ? rows_voucher_bytes - sess_b - ver_b : 0;
+                    const uint64_t need = sess_b + ver_b + ple_b + clone_b;
+                    const uint64_t margin = 256ull << 20;   // (the boot gate's floor, kept after promotion)
+                    size_t free_now = 0, total_now = 0;
+                    cudaMemGetInfo(&free_now, &total_now);
+                    // (lendable = still-MAPPED cache bytes above the floor. lend_tail also counts
+                    // already-unmapped pieces as given, which frees nothing - the frontier delta below
+                    // is the honest newly-unmapped measure, and reclaiming a failed lend's bytes from
+                    // the frontier's near end would ratchet earlier vouchers: failures keep their lend
+                    // recorded for the idle-release reclaim instead of undoing it)
+                    const uint64_t mapped_lendable = xcache.lendable()
+                        ? (xcache.lent() ? xcache.lent_from() : (uint64_t) xcache.bytes()) - rows_keep_bytes : 0;
+                    if ((uint64_t) free_now + mapped_lendable < need + margin) {
+                        std::fprintf(stderr, "mntq serve rows: row %d cannot promote yet (%llu MiB free + %llu MiB "
+                                             "lendable < %llu MiB row + margin) - request waits\n", idx,
+                                     (unsigned long long) (free_now >> 20), (unsigned long long) (mapped_lendable >> 20),
+                                     (unsigned long long) (need >> 20));
+                        return false;
+                    }
+                    const uint64_t want_lend = (uint64_t) free_now >= need + margin ? 0 : need + margin - free_now;
+                    if (rows_adapt) apply_rows_pending(true);   // (no swap may still be copying into the slots about to go)
+                    const uint64_t unmapped_before = xcache.lent() ? (uint64_t) xcache.bytes() - xcache.lent_from() : 0;
+                    // (lend_tail counts already-unmapped pieces toward its request, so ask for the
+                    // cumulative unmapped total or later promotions under-lend by the earlier vouchers)
+                    const uint64_t want_total = unmapped_before + want_lend;
+                    uint64_t given = 0, from = 0;
+                    std::string lerr;
+                    if (want_lend > 0 && !xcache.lend_tail(want_total, rows_keep_bytes, from, given, lerr)) {
+                        std::fprintf(stderr, "mntq serve rows: lending the cache tail failed (%s)\n", lerr.c_str());
+                        given = 0;
+                    }
+                    const uint64_t unmapped_after = xcache.lent() ? (uint64_t) xcache.bytes() - xcache.lent_from() : 0;
+                    const uint64_t newly = unmapped_after > unmapped_before ? unmapped_after - unmapped_before : 0;
+                    size_t evicted = 0;
+                    int64_t live_slots = xcache.slots();
+                    if (xcache.lent()) {   // (evict before any further check: unmapped slots must never be readable)
+                        const uint64_t frontier = xcache.lent_from();
+                        const uint8_t* base = xcache.device_slot(0);
+                        int32_t first = 0;
+                        while (first < (int32_t) xcache.slots() &&
+                               (first + 1 < (int32_t) xcache.slots()
+                                    ? (uint64_t) (xcache.device_slot(first + 1) - base)
+                                    : (uint64_t) xcache.bytes()) <= frontier)
+                            ++first;
+                        live_slots = first;
+                        for (size_t i = 0; i < host_res.size(); ++i)
+                            if (host_res[i] >= first) {
+                                rows_lent.emplace_back((int32_t) i, host_res[i]);
+                                host_res[i] = strata::core::kNotResident;
+                                ++evicted;
+                            }
+                        rows_res_upload();
+                    }
+                    size_t free_after = free_now;
+                    cudaMemGetInfo(&free_after, &total_now);
+                    auto fail_keeps_lent = [&]() -> bool {
+                        rows_restore_bytes += newly;   // (reclaimed with the next successful row's release)
+                        return false;
+                    };
+                    if ((uint64_t) free_after < need + margin) {   // (the driver gave back less than measured)
+                        std::fprintf(stderr, "mntq serve rows: row %d promotion paused - only %llu MiB free after "
+                                             "lending %llu MiB (needs %llu MiB + margin); the lent tail stays out "
+                                             "until an idle release reclaims it\n", idx,
+                                     (unsigned long long) (free_after >> 20), (unsigned long long) (newly >> 20),
+                                     (unsigned long long) (need >> 20));
+                        return fail_keeps_lent();
+                    }
+                    std::string aerr;
+                    if (!rows.add_row(wt, g, vh, native_head.loaded() ? &native_head : nullptr, o.max_context, K,
+                                      ver_max_t, 0, main_cs, aerr, rows_taps, df2pak_block_input)) {
+                        std::fprintf(stderr, "mntq serve rows: row %d promotion failed (%s) - lent tail kept for "
+                                             "the idle-release reclaim\n", idx, aerr.c_str());
+                        return fail_keeps_lent();
+                    }
+                    rows.verifier(idx).set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
+                    rows.verifier(idx).set_pcie_active(o.pcie_frac > 0.0);
+                    rows.verifier(idx).set_split(o.spec_split > 0);
+                    if (!wire_row_ple(idx)) {   // (tiny buffers, but a row without them cannot run PLE)
+                        rows.shrink_to(idx);
+                        std::fprintf(stderr, "mntq serve rows: row %d promotion failed (PLE wiring) - lent tail kept\n", idx);
+                        return fail_keeps_lent();
+                    }
+                    if (rows_want_df2) make_row_clone(idx);
+                    rows_lent_bytes.push_back(newly + rows_restore_bytes);
+                    rows_restore_bytes = 0;
+                    free_rows.push_back(idx);
+                    std::fprintf(stderr, "mntq serve rows: promoted row %d on burst (lent %llu MiB of cache tail, "
+                                         "%zu experts evicted, %lld cache slots live)\n", idx,
+                                 (unsigned long long) (newly >> 20), evicted, (long long) live_slots);
+                    return true;
                 };
                 auto adapt_rows = [&]() {
                     if (!rows_pending.empty()) return;   // (the previous swaps are still in flight)
@@ -12661,9 +12878,32 @@ int main(int argc, char** argv) {
                             const int rid = l.size() > 5 ? std::atoi(l.c_str() + 5) : -1;
                             if (rid < 0) { for (auto& r : reqs) if (r.active) finish_row(r); }
                             else if (RowReq* r = row_of(rid)) finish_row(*r);
+                            else {   // (a parked GEN: drop it so it never runs)
+                                for (size_t i = 0; i < pending_gens.size();) {
+                                    const size_t p = pending_gens[i].find("rid=");
+                                    const int prid = p == std::string::npos ? -1
+                                        : std::atoi(pending_gens[i].c_str() + p + 4);
+                                    if (prid == rid) pending_gens.erase(pending_gens.begin() + (long) i);
+                                    else ++i;
+                                }
+                            }
                             continue;
                         }
-                        if (!quitting && l.rfind("GEN ", 0) == 0) { admit(l); continue; }
+                        if (!quitting && l.rfind("GEN ", 0) == 0) {
+                            if (admit(l) == 1) pending_gens.push_back(l);   // (parked: no row free or promotable yet)
+                            continue;
+                        }
+                    }
+                    if (rows_lazy && (!pending_gens.empty() &&
+                                      (rows_changed_since_park || !free_rows.empty()))) {
+                        // (drain parked GENs when something changed - a row freed; retrying every round
+                        // would only re-lend nothing and spam the paused-promotion log)
+                        rows_changed_since_park = false;
+                        while (!pending_gens.empty()) {
+                            std::string ln = std::move(pending_gens.front());
+                            pending_gens.erase(pending_gens.begin());
+                            if (admit(ln) == 1) { pending_gens.insert(pending_gens.begin(), std::move(ln)); break; }
+                        }
                     }
                     {
                         // Read every not-yet-read row's prompt before this round's decode.  Concurrent mode reads
@@ -12785,6 +13025,61 @@ int main(int argc, char** argv) {
                         apply_rows_pending(false);
                         if (rows_pending.empty() && o.adapt_every > 0 && (rows_round + 1) % o.adapt_every == 0)
                             adapt_rows();
+                    }
+                    if (rows_lazy && rows_idle_timeout_s > 0 && rows.size() > 1 && pending_gens.empty()) {
+                        // (idle release: the tail row has sat unused past the timeout - free it, remap its
+                        // voucher and refill the experts it evicted, so the cache returns to boot size)
+                        const int tail = (int) rows.size() - 1;
+                        bool tail_busy = false;
+                        for (auto& r : reqs) tail_busy = tail_busy || (r.active && r.row == tail);
+                        const auto since = row_idle_since[(size_t) tail];
+                        if (!tail_busy && since.time_since_epoch().count() &&
+                            std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - since).count() >= rows_idle_timeout_s) {
+                            if (row_df2.size() > (size_t) tail) row_df2.resize((size_t) tail);
+                            while ((int) row_ple_host.size() > tail) row_ple_host.pop_back();
+                            while ((int) row_ple_dev.size() > 2 * tail) {
+                                cudaFree(row_ple_dev.back());
+                                row_ple_dev.pop_back();
+                            }
+                            rows.shrink_to(tail);
+                            free_rows.erase(std::remove(free_rows.begin(), free_rows.end(), tail), free_rows.end());
+                            row_idle_since[(size_t) tail] = {};
+                            uint64_t lent_b = 0;
+                            if (!rows_lent_bytes.empty()) { lent_b = rows_lent_bytes.back(); rows_lent_bytes.pop_back(); }
+                            std::string rerr;
+                            uint64_t rgiven = 0;
+                            const bool remapped = lent_b == 0 || xcache.reclaim_bytes(lent_b, rgiven, rerr);
+                            if (!remapped) {
+                                rows_lent_bytes.push_back(lent_b);   // (retry next round)
+                                std::fprintf(stderr, "mntq serve rows: idle row %d released, cache reclaim failed (%s) - retrying\n",
+                                             tail, rerr.c_str());
+                            } else {
+                                refill_lent_rows();
+                                std::fprintf(stderr, "mntq serve rows: released idle row %d (reclaimed %llu MiB of "
+                                                     "cache tail, %zu lent experts still out)\n", tail,
+                                             (unsigned long long) (rgiven >> 20), rows_lent.size());
+                            }
+                        }
+                    }
+                    if (rows_lazy && rows.size() == 1 && rows_restore_bytes > 0 && pending_gens.empty() &&
+                        rows_idle_timeout_s > 0) {
+                        // (failed promotions lent bytes no row ever claimed: once the boot row has sat
+                        // idle past the timeout too, remap them and refill - retries would thrash otherwise)
+                        bool any_active = false;
+                        for (auto& r : reqs) any_active = any_active || r.active;
+                        const auto since = row_idle_since[0];
+                        if (!any_active && since.time_since_epoch().count() &&
+                            std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - since).count() >= rows_idle_timeout_s) {
+                            std::string rerr;
+                            uint64_t rgiven = 0;
+                            if (xcache.reclaim_bytes(rows_restore_bytes, rgiven, rerr)) {
+                                rows_restore_bytes -= rgiven;
+                                refill_lent_rows();
+                                std::fprintf(stderr, "mntq serve rows: reclaimed %llu MiB lent by failed promotions "
+                                                     "(%zu lent experts still out)\n",
+                                             (unsigned long long) (rgiven >> 20), rows_lent.size());
+                            }
+                        }
                     }
                     ++rows_round;
                     std::fflush(stdout);

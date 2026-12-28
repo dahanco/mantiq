@@ -50,6 +50,11 @@ public:
     bool init_verifiers(const WeightTable& wt, const ModelGeometry& g, const VerifyHits& hits,
                         const NativeHead* head, int max_t, const std::vector<int>& tap_layers,
                         bool tap_block_input, std::string& err);
+    /// Append ONE more row (session + verifier), for lazy promotion at admission: the caller has already
+    /// freed the VRAM (lent cache tail). False leaves the rows exactly as they were.
+    bool add_row(const WeightTable& wt, const ModelGeometry& g, const VerifyHits& hits, const NativeHead* head,
+                 int64_t max_cells, int64_t k, int max_t, int dev, void* stream, std::string& err,
+                 const std::vector<int>& tap_layers = {}, bool tap_block_input = false);
     /// Free row `i` (its verifier's graphs/buffers die with it) and shift later rows down.
     void free_row(int i);
     /// Step down to at most `n` rows, freeing the tail rows.

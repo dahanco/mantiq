@@ -355,6 +355,21 @@ bool LendableArena::reclaim_tail(std::string& err) {
     return true;
 }
 
+bool LendableArena::reclaim_bytes(uint64_t bytes, uint64_t& given, std::string& err) {
+    given = 0;
+    if (lent_from_ == UINT64_MAX) return true;
+    for (Piece& p : pieces_) {
+        if (p.mapped) continue;
+        if (given >= bytes) break;
+        if (!map_piece(p, err)) return false;
+        given += p.size;
+    }
+    lent_from_ = UINT64_MAX;
+    for (const Piece& p : pieces_)
+        if (!p.mapped) { lent_from_ = p.off; break; }
+    return given >= bytes;
+}
+
 uint64_t LendableArena::lendable_bytes(uint64_t keep_bytes) const {
     uint64_t b = 0;
     for (const Piece& p : pieces_)
@@ -372,6 +387,7 @@ bool LendableArena::lend_tail(uint64_t, uint64_t, uint64_t& from, uint64_t& give
     return false;
 }
 bool LendableArena::reclaim_tail(std::string&) { return true; }
+bool LendableArena::reclaim_bytes(uint64_t, uint64_t& given, std::string&) { given = 0; return false; }
 uint64_t LendableArena::lendable_bytes(uint64_t) const { return 0; }
 #endif
 

@@ -107,6 +107,11 @@ public:
     /// Maps the unmapped pieces again (false while the driver has not got that memory free yet; the pieces mapped
     /// so far stay mapped, a later call maps the rest).  True when nothing is lent.
     bool reclaim_tail(std::string& err);
+    /// Maps unmapped pieces from the lent frontier upward until at least `bytes` are back (`given` = the bytes
+    /// mapped).  False while the driver has not got that much free yet; the pieces mapped so far stay mapped
+    /// and a later call continues.  For reclaiming one row's worth at a time (lazy --parallel rows) instead of
+    /// the whole tail.  Their bytes must be written again before the slots there are marked resident.
+    bool reclaim_bytes(uint64_t bytes, uint64_t& given, std::string& err);
     /// Bytes `lend_tail` could give back at most, keeping the first `keep_bytes` (0 when not `ok`).
     uint64_t lendable_bytes(uint64_t keep_bytes) const;
     bool lent() const { return lent_from_ != UINT64_MAX; }
@@ -254,9 +259,13 @@ public:
     /// Maps the unmapped pieces again (false while the driver has not got that memory free yet; the pieces mapped
     /// so far stay mapped, a later call maps the rest).  True when nothing is lent.
     bool reclaim_tail(std::string& err) { return arena_.reclaim_tail(err); }
+    /// reclaim_tail, one voucher at a time: maps from the lent frontier until `bytes` are back (`given`).
+    bool reclaim_bytes(uint64_t bytes, uint64_t& given, std::string& err) { return arena_.reclaim_bytes(bytes, given, err); }
     /// Bytes `lend_tail` could give back at most, keeping the first `keep_bytes` (0 without lending).
     uint64_t lendable_bytes(uint64_t keep_bytes) const { return arena_.lendable_bytes(keep_bytes); }
     bool lent() const { return arena_.lent(); }
+    /// The arena offset the lent region starts at (meaningful while `lent()`).
+    uint64_t lent_from() const { return arena_.lent_from(); }
 
 private:
     /// The one implementation behind `open` and `open_sized`.  `alloc_slots` sizes the device allocation,

@@ -72,6 +72,42 @@ bool QwenRows::init_verifiers(const WeightTable& wt, const ModelGeometry& g, con
     return true;
 }
 
+bool QwenRows::add_row(const WeightTable& wt, const ModelGeometry& g, const VerifyHits& hits,
+                       const NativeHead* head, int64_t max_cells, int64_t k, int max_t, int dev, void* stream,
+                       std::string& err, const std::vector<int>& tap_layers, bool tap_block_input) {
+    if (dev >= 0) cudaSetDevice(dev);
+    if (rows_.empty()) {
+        dev_ = dev;
+        g_ = &g;
+    }
+    max_t_ = std::max(1, max_t);
+    const uint64_t bytes = session_bytes(g, max_cells, k);
+    if (bytes == 0) {
+        err = "qwen rows: the session layout is empty";
+        return false;
+    }
+    auto r = std::make_unique<Row>();
+    if (cudaMalloc(&r->arena, bytes) != cudaSuccess) {
+        cudaGetLastError();
+        err = "qwen rows: promoted session (" + std::to_string(bytes >> 20) +
+              " MiB) did not fit on CUDA" + std::to_string(dev);
+        return false;
+    }
+    if (session_init(g, max_cells, k, r->arena, r->ss) == 0) {
+        cudaFree(r->arena);
+        err = "qwen rows: promoted session_init failed";
+        return false;
+    }
+    session_zero(r->ss, g, nullptr, stream);
+    if (!tap_layers.empty()) r->ver.set_taps(tap_layers, tap_block_input);
+    if (!r->ver.init(wt, g, r->ss, hits, head, max_t, err)) {
+        cudaFree(r->arena);
+        return false;   // (r dies here: its Verifier frees whatever init allocated)
+    }
+    rows_.push_back(std::move(r));
+    return true;
+}
+
 bool QwenRows::init(const WeightTable& wt, const ModelGeometry& g, const VerifyHits& hits, const NativeHead* head,
                     int64_t max_cells, int64_t k, int n_rows, int max_t, int dev, void* stream, std::string& err,
                     const std::vector<int>& tap_layers, bool tap_block_input) {
