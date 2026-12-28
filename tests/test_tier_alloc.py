@@ -177,5 +177,23 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(flag(out, "--expert-cache"), "auto")
 
 
+class QwenParallelTest(unittest.TestCase):
+    def test_qwen_keys_expose_parallel_1_to_4(self):
+        self.assertIn("parallel", models.QWEN_KEYS)
+        cfg = _qwen_cfg()
+        shown = models.shown_settings(cfg)
+        self.assertEqual(shown["parallel"], 1)                    # (the engine default, read from no flag)
+        out = models.apply(cfg, {**shown, "parallel": 2})
+        self.assertEqual(flag(out["args"], "--parallel"), "2")
+        self.assertEqual(models.shown_settings(out)["parallel"], 2)
+        out4 = models.apply(cfg, {**shown, "parallel": 4})
+        self.assertEqual(flag(out4["args"], "--parallel"), "4")
+        out1 = models.apply(cfg, {**shown, "parallel": 1})
+        self.assertIsNone(flag(out1["args"], "--parallel"))       # (1 is the default: no flag written)
+        for bad in (0, 5, "x"):
+            with self.assertRaises(ValueError):
+                models.apply(cfg, {**shown, "parallel": bad})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -562,6 +562,10 @@ function qwenFields(m, d, s, ch, gpus) {
   return [
     {label: "Model", rows: [
       contextRow(m, d, ch, {vram: kv.bytes}, ["kv"]),
+      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+        hint=${ggml ? "One answer at a time on this build."
+          : "Up to 4 conversations decode together, each with its own context state (the drafters pause while parallel). 1 is the single-sequence path, unchanged. Each extra conversation's context comes out of the same VRAM."}>
+        <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${4} on=${(v) => setDraft({parallel: v})}/><//>`,
       html`<${Row} label="Images" flag="vision" changed=${ch("images")}
         hint=${m.choices.images ? "Reads images in chats: the image encoder starts when a picture arrives, no VRAM kept for it. Off reads text only."
           : "This model was set up without its image encoder: the setup adds it."}>

@@ -69,7 +69,7 @@ DS4_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "parallel", "draf
 MM3_KEYS = ("context", "images", "gpus", "env", "parallel", "draft", "tp", "kv_cache", "kv_streaming", "kv_resident",
             "cpu_threads", "reserve_gb", "prefill_chunk", "cache_gb", "dspark_conf", *TIER_KEYS)
 QWEN_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "draft", "mtp_drafts", "dflash_drafts", "dflash_kind",
-             "draft_conf", "prompt_lookup", "expert_cache", "prefill", "kv", "ram_gb", *TIER_KEYS)
+             "draft_conf", "prompt_lookup", "expert_cache", "prefill", "kv", "ram_gb", "parallel", *TIER_KEYS)
 
 
 # ------------------------------------------------------------------ the engine's arguments
@@ -648,7 +648,7 @@ def settings_of(cfg: dict) -> dict:
         ram = mntq_names.lookup(env, "MNTQ_EXPERT_RAM_GB")
         out.update(images=bool(cfg.get("vision")), reserve_mib=_int(flag(args, "--vram-reserve-mib")),
                    expert_cache=None if ec == "auto" else _int(ec), prefill=None if pf == "auto" else _int(pf),
-                   kv=flag(args, "--kv", "fp16"), ram_gb=_int(ram))
+                   kv=flag(args, "--kv", "fp16"), ram_gb=_int(ram), parallel=_int(flag(args, "--parallel"), 1))
         if ggml(cfg):
             # (the ggml engine drafts with the NextN block its GGUF carries; its keys are the environment's, not the CUDA
             #  engine's --mtp / --mtp-max-t.  MNTQ_GLM_MTP_DECODE=0 or MNTQ_GLM_NO_MTP=1 is off - the latter also keeps
@@ -1002,6 +1002,11 @@ def apply(cfg: dict, settings: dict) -> dict:
         # does the same. At or under it the config's own --kv-streaming (or none) stands.
         if (_int(flag(args, "--max-context"), 0) or 0) > 65536 and flag(args, "--kv-streaming") != "on":
             args = set_flag(args, "--kv-streaming", "on")
+        # (--parallel: QwenRows conversations at once, 1..4 - the CUDA/HIP engine's cap; 1 is the engine
+        #  default and its single-sequence path, written out where it changes. The ggml builds above do not
+        #  take it: their branch returned already.)
+        par = _num(s, "parallel", 1, 4, "Answers at once", none_ok=False)
+        args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
         ram = _num(s, "ram_gb", 0, 4096, "Experts in RAM (GB)")
         env2 = dict(out.get("env") or {})
         if ram is None:

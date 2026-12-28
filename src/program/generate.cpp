@@ -12127,10 +12127,65 @@ int main(int argc, char** argv) {
             // `GEN` carries a whole conversation rather than being read as its continuation.
             // Several conversations at once (QwenRows): `--parallel N` builds N row contexts below and the server
             // sends each request a rid.  Capped at 4 rows: each Verifier keeps its own window buffers (~220 MB),
-            // and on an 8 GB card the expert cache needs the rest.
+            // and on an 8 GB card the expert cache needs the rest.  The rows are attempted BEFORE READY, so
+            // `multi=` is advertised only when the multi-row loop genuinely runs; a failed attempt (a row's
+            // session/Verifier did not fit) falls back to the one-conversation loop instead of failing the start.
+            // --parallel 1 (the default) never reaches the attempt: no rows allocated, READY carries no multi=,
+            // and the single-sequence path below is byte-for-byte the pre-parallel one.
             const char* row_parallel_env = std::getenv("STRATA_GLM_SEQS");
             const int row_parallel = row_parallel_env != nullptr ? std::atoi(row_parallel_env) : 1;
             const int row_cap = std::min(row_parallel, 4);
+            strata::core::QwenRows rows;
+            std::vector<std::vector<float>> row_ple_host;   // (qwen4exp rows' PLE gather staging, per row)
+            std::vector<void*> row_ple_dev;                 // (their device buffers, freed at the loop's end)
+            bool rows_active = false;
+            if (native_serve && row_cap > 1 && stages.empty()) {
+                if (rows.init(wt, g, vh, native_head.loaded() ? &native_head : nullptr, o.max_context, K,
+                              row_cap, ver_max_t, 0, main_cs, err)) {
+                    rows_active = true;
+                    for (int i = 0; i < row_cap; ++i) {
+                        rows.verifier(i).set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
+                        rows.verifier(i).set_pcie_active(o.pcie_frac > 0.0);
+                        rows.verifier(i).set_split(o.spec_split > 0);
+                    }
+                    if (!qm_prompt && ss.ple.ready()) {
+                        // qwen4exp's PLE is per-session state (token window + conv history, in SessionState)
+                        // over the shared table/weights: wire each row to its own state and gather buffers.
+                        row_ple_host.assign((size_t) row_cap, {});
+                        for (int i = 0; i < row_cap && rows_active; ++i) {
+                            auto& rss = rows.state(i);
+                            rss.ple = ss.ple;
+                            rss.ple.token = &rss.ple_token;
+                            rss.ple.prev = rss.ple_prev;
+                            rss.ple.hist = rss.ple_hist;
+                            row_ple_host[(size_t) i].assign(strata::kernels::NG_N_EMBD, 0.0f);
+                            rss.ple.emb_host = row_ple_host[(size_t) i].data();
+                            void *emb_dev = nullptr, *scratch = nullptr;
+                            if (cudaMalloc(&emb_dev, (size_t) strata::kernels::NG_N_EMBD * 4) != cudaSuccess ||
+                                cudaMalloc(&scratch, strata::core::ple_run_scratch_bytes()) != cudaSuccess) {
+                                cudaGetLastError();
+                                std::fprintf(stderr, "mntq serve rows: row %d's PLE buffers did not fit\n", i);
+                                rows_active = false;
+                            } else {
+                                rss.ple.emb_dev = (float*) emb_dev;
+                                rss.ple.scratch = (float*) scratch;
+                                row_ple_dev.push_back(emb_dev);
+                                row_ple_dev.push_back(scratch);
+                            }
+                        }
+                        if (!rows_active) {
+                            for (void* p : row_ple_dev) cudaFree(p);
+                            row_ple_dev.clear();
+                            rows.free();
+                        } else if (use_dflash || use_df2pak) {
+                            std::fprintf(stderr, "mntq serve rows: parallel decoding runs without the drafter "
+                                                 "(one-token steps per row)\n");
+                        }
+                    }
+                } else {
+                    std::fprintf(stderr, "mntq serve rows: %s - falling back to one conversation\n", err.c_str());
+                }
+            }
             if (native_serve) {
                 std::printf("INFO context=%lld kv=%s spec=%d mtp_max=%d lookup=%d lookup_max=%d dflash=%d engine=" STRATA_VERSION "\n",
                             (long long) o.max_context, o.kv.c_str(), o.spec, o.mtp_max_t, o.suffix_draft,
@@ -12144,28 +12199,15 @@ int main(int argc, char** argv) {
                     return 0;
                 }
                 start_serve_watchdog(60);   // one step (a prompt layer, a verify window) takes seconds
-                if (row_cap > 1) std::printf("READY %lld stop multi=%d\n", (long long) o.max_context, row_cap);
+                if (rows_active) std::printf("READY %lld stop multi=%d\n", (long long) o.max_context, row_cap);
                 else std::printf("READY %lld stop\n", (long long) o.max_context);
                 std::fflush(stdout);
             }
-            // ---- qwen35moe several conversations at once (QwenRows; include/strata/core/qwen_rows.hpp).
-            // Each admitted GEN gets a row (its own SessionState + Verifier over the shared weights/head/cache);
-            // each step feeds one token per row and emits `T <rid> <tok>`.  This is the correctness baseline: the
-            // rows run one after another inside run_rows; the batched dense / grouped-expert step (rows_group.hpp)
-            // replaces that body later.
-            if (native_serve && qm_prompt && row_cap > 1) {
-                strata::core::QwenRows rows;
+            // ---- several conversations at once (QwenRows; include/strata/core/qwen_rows.hpp): qwen35moe and
+            // qwen4exp alike.  Each admitted GEN gets a row (its own SessionState + Verifier over the shared
+            // weights/head/cache); each step feeds one token per row and emits `T <rid> <tok>`.
+            if (rows_active) {
                 const int n_rows = row_cap;
-                if (!rows.init(wt, g, vh, native_head.loaded() ? &native_head : nullptr, o.max_context, K,
-                               n_rows, ver_max_t, 0, main_cs, err)) {
-                    std::fprintf(stderr, "mntq serve rows: %s\n", err.c_str());
-                    return 1;
-                }
-                for (int i = 0; i < n_rows; ++i) {
-                    rows.verifier(i).set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
-                    rows.verifier(i).set_pcie_active(o.pcie_frac > 0.0);
-                    rows.verifier(i).set_split(o.spec_split > 0);
-                }
                 struct RowReq {
                     int rid = -1;
                     int row = -1;
@@ -12175,6 +12217,8 @@ int main(int argc, char** argv) {
                     const char* finish = "length";
                     std::vector<int32_t> prompt;   // tokens whose prompt is not read yet
                     bool prompt_read = false;
+                    int64_t prompt_tokens = 0;     // (the prompt's size, kept for DONE after prompt.clear())
+                    std::chrono::steady_clock::time_point t_admit, t_prompt;   // (DONE's prompt/decode times)
                     strata::kernels::SamplerParams sp;
                 };
                 std::vector<RowReq> reqs((size_t) n_rows);
@@ -12186,7 +12230,15 @@ int main(int argc, char** argv) {
                     return nullptr;
                 };
                 auto finish_row = [&](RowReq& r) {
-                    std::printf("DONE %d %lld %s\n", r.rid, (long long) r.produced, r.finish);
+                    // (the full single-loop DONE shape after the rid: the server's parser reads generated,
+                    // prompt tokens, prompt_ms, decode_ms, finish - an abbreviated line broke it outright)
+                    const auto now = std::chrono::steady_clock::now();
+                    const double prompt_ms = r.t_prompt.time_since_epoch().count()
+                        ? std::chrono::duration<double, std::milli>(r.t_prompt - r.t_admit).count() : 0.0;
+                    const double decode_ms = r.t_prompt.time_since_epoch().count()
+                        ? std::chrono::duration<double, std::milli>(now - r.t_prompt).count() : 0.0;
+                    std::printf("DONE %d %lld %lld %.1f %.1f %s 0 0 0\n", r.rid, (long long) r.produced,
+                                (long long) r.prompt_tokens, prompt_ms, decode_ms, r.finish);
                     r.active = false;
                     free_rows.push_back(r.row);
                 };
@@ -12247,6 +12299,8 @@ int main(int argc, char** argv) {
                     slot->max_new = cap;
                     slot->pos = (int64_t) ids32.size() - 1;
                     slot->pending = ids32.back();
+                    slot->prompt_tokens = (int64_t) ids32.size();
+                    slot->t_admit = std::chrono::steady_clock::now();
                     slot->prompt = std::move(ids32);
                     slot->prompt_read = false;
                     slot->active = true;
@@ -12326,6 +12380,7 @@ int main(int argc, char** argv) {
                                     }
                                     r.prompt.clear();
                                     r.prompt_read = true;
+                                    r.t_prompt = std::chrono::steady_clock::now();
                                 }
                             } else {
                                 for (size_t ri : unread) {
@@ -12341,6 +12396,7 @@ int main(int argc, char** argv) {
                                     }
                                     r.prompt.clear();
                                     r.prompt_read = true;
+                                    r.t_prompt = std::chrono::steady_clock::now();
                                 }
                             }
                         }
@@ -12401,6 +12457,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 std::fflush(stdout);
+                for (void* p : row_ple_dev) cudaFree(p);
                 return 0;
             }
             std::string line;
