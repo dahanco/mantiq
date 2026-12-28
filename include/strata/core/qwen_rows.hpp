@@ -32,9 +32,11 @@ public:
 
     /// Allocate `n_rows` session states (each for `max_cells` positions, `k` experts) and one verifier each,
     /// over the shared `wt` / `hits` / `head`.  `dev` is the device to allocate on and `stream` the stream
-    /// `session_zero` runs on.  Frees any previous rows first.
+    /// `session_zero` runs on.  Frees any previous rows first.  `tap_layers`, when non-empty, configures each
+    /// row verifier's DFlash2-pack taps (set_taps must precede Verifier::init, which allocates tap_dev_).
     bool init(const WeightTable& wt, const ModelGeometry& g, const VerifyHits& hits, const NativeHead* head,
-              int64_t max_cells, int64_t k, int n_rows, int max_t, int dev, void* stream, std::string& err);
+              int64_t max_cells, int64_t k, int n_rows, int max_t, int dev, void* stream, std::string& err,
+              const std::vector<int>& tap_layers = {}, bool tap_block_input = false);
 
     bool ready() const { return !rows_.empty(); }
     int size() const { return (int) rows_.size(); }
@@ -55,6 +57,13 @@ public:
 
     /// Zero row `i`'s state (a new conversation in that row).
     bool reset_row(int i, void* stream, std::string& err);
+
+    /// read_prompt with DFlash2 taps: after each window's run (its tap rows still in tap_dev()), note its
+    /// tokens and enter the rows into `df2`'s ring via context() - the rows loop's equivalent of the single
+    /// loop's prefill tap callback, so the first draft of a row has a primed ring. `df2` is a
+    /// strata::core::Dflash2Drafter (declared in dflash2.hpp; passed by pointer to keep this header light).
+    bool read_prompt_taps(int i, const int32_t* tokens, int64_t n, int64_t pos0, PoolMultiFn pool, void* user,
+                          void* df2, std::string& err);
 
     void free();
 

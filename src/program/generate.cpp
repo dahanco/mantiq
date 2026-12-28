@@ -234,6 +234,7 @@ struct Options {
     /// true is that the ADMISSION POLICY gave every slot to the first position, which is why the earlier
     /// measurement found nothing - see `expert_cache_per_layer`.
     int expert_cache = 0;
+    int parallel = 1;   ///< --parallel N: conversations at once in --serve (1-8; native rows cap at 4)
     std::array<int, 3> expert_cache_remote{}; ///< CUDA1..3 slots; CUDA0 keeps dense/state/MTP
     std::string expert_cache_remote_placement = "stripe"; ///< stripe experts or assign complete layers to CUDA1..3
     bool expert_cache_cpu_order = false;
@@ -4844,6 +4845,7 @@ int main(int argc, char** argv) {
         else if (a == "--parallel") {   // the sequence states (STRATA_GLM_SEQS): n conversations at once
             const int n = std::atoi(next("--parallel"));
             if (n < 1 || n > 8) { std::fprintf(stderr, "--parallel takes 1..8\n"); return 2; }
+            o.parallel = n;
             set_env("STRATA_GLM_SEQS", std::to_string(n).c_str());
         }
         else if (a == "--group-experts" || a == "--no-group-experts") {   // grouped routed experts (glm_rows.cu)
@@ -6613,6 +6615,27 @@ int main(int argc, char** argv) {
                 int64_t drafter_mib = 0;
                 if (o.draft == "dflash2") drafter_mib += 1229;
                 if (!o.dflash.empty()) drafter_mib += 320;
+                // (parallel rows: each row's session + verifier buffers + DFlash2 clone load after the
+                // cache too - charged here so the autosized slots leave them room on an 8 GB card. Keyed
+                // on this start's --parallel, parsed above into the options: the environment's
+                // STRATA_GLM_SEQS can be stale from a previous engine in this server process.)
+                {
+                    const int n_rows_pre = std::min(std::max(o.parallel, 1), 4);
+                    if (n_rows_pre > 1 && o.serve && native_pack) {
+                        // (incremental rows only: the baseline session/verifier are already accounted (the
+                        // session in free_b's measurement, the prompt/verify buffers in post_mib). The
+                        // device-side session remainder is session_bytes at 0 cells - the KV cells live in
+                        // pinned host memory under KV streaming and must not be charged to VRAM; measured:
+                        // charging full sessions collapsed the autosize to 8 slots while rows init in fact
+                        // fits the autosizer's slack at the full 402 slots.)
+                        const int64_t per_extra_row_mib = (int64_t) (strata::core::session_bytes(g, 0, K) >> 20) + 220;
+                        const int64_t clone_mib = o.draft == "dflash2" ? 100 : 0;
+                        drafter_mib += (n_rows_pre - 1) * per_extra_row_mib + n_rows_pre * clone_mib;
+                        std::fprintf(stderr, "mntq generate: %d parallel rows reserve ~%lld MiB incremental "
+                                             "(extra sessions/verifiers + drafter clones)\n", n_rows_pre,
+                                     (long long) ((n_rows_pre - 1) * per_extra_row_mib + n_rows_pre * clone_mib));
+                    }
+                }
                 if (mtp_deferred && !o.mtp.empty() &&
                     !(o.draft == "dflash2" && o.draft_fallback != "mtp"))
                     drafter_mib += 360;
@@ -12132,16 +12155,20 @@ int main(int argc, char** argv) {
             // session/Verifier did not fit) falls back to the one-conversation loop instead of failing the start.
             // --parallel 1 (the default) never reaches the attempt: no rows allocated, READY carries no multi=,
             // and the single-sequence path below is byte-for-byte the pre-parallel one.
-            const char* row_parallel_env = std::getenv("STRATA_GLM_SEQS");
-            const int row_parallel = row_parallel_env != nullptr ? std::atoi(row_parallel_env) : 1;
-            const int row_cap = std::min(row_parallel, 4);
+            const int row_cap = std::min(std::max(o.parallel, 1), 4);
             strata::core::QwenRows rows;
             std::vector<std::vector<float>> row_ple_host;   // (qwen4exp rows' PLE gather staging, per row)
             std::vector<void*> row_ple_dev;                 // (their device buffers, freed at the loop's end)
+            // (per-row DFlash2 clones: each shares the parent pack/head and owns its ring, buffers and graphs)
+            std::vector<std::unique_ptr<strata::core::Dflash2Drafter>> row_df2;
             bool rows_active = false;
+            // (rows need tap capture on their verifiers for the per-row clones (set_taps precedes init))
+            const bool rows_want_df2 = use_df2pak && !qm_prompt;
+            const std::vector<int> rows_taps = rows_want_df2 ? df2pak.tap_layers()
+                                                              : std::vector<int>{};
             if (native_serve && row_cap > 1 && stages.empty()) {
                 if (rows.init(wt, g, vh, native_head.loaded() ? &native_head : nullptr, o.max_context, K,
-                              row_cap, ver_max_t, 0, main_cs, err)) {
+                              row_cap, ver_max_t, 0, main_cs, err, rows_taps, df2pak_block_input)) {
                     rows_active = true;
                     for (int i = 0; i < row_cap; ++i) {
                         rows.verifier(i).set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
@@ -12177,13 +12204,58 @@ int main(int argc, char** argv) {
                             for (void* p : row_ple_dev) cudaFree(p);
                             row_ple_dev.clear();
                             rows.free();
-                        } else if (use_dflash || use_df2pak) {
-                            std::fprintf(stderr, "mntq serve rows: parallel decoding runs without the drafter "
-                                                 "(one-token steps per row)\n");
                         }
+                    }
+                    if (rows_active && rows_want_df2) {
+                        // (one clone per row: shared read-only pack/head, own ring/buffers/graphs. A clone
+                        // that does not fit disables drafting for its row only - that row then steps one
+                        // token at a time, exactly as rows did before per-row drafting.)
+                        row_df2.resize((size_t) row_cap);
+                        for (int i = 0; i < row_cap; ++i) {
+                            auto& rss = rows.state(i);
+                            rss.ple.table = ss.ple.table;
+                            auto df = std::make_unique<strata::core::Dflash2Drafter>();
+                            std::string ce;
+                            if (!df->clone_alloc(df2pak, ce) || !df->clone_bind(df2pak, ce)) {
+                                std::fprintf(stderr, "mntq serve rows: row %d's drafter clone failed (%s) - that "
+                                                     "row decodes without drafting\n", i, ce.c_str());
+                                continue;
+                            }
+                            df->set_max_drafts(df2pak_maxd);
+                            if (!df->prepare(rows.verifier(i).tap_dev(), ce)) {
+                                std::fprintf(stderr, "mntq serve rows: row %d's drafter prepare failed (%s) - "
+                                                     "that row decodes without drafting\n", i, ce.c_str());
+                                continue;
+                            }
+                            df->init_ring_log();
+                            row_df2[(size_t) i] = std::move(df);
+                        }
+                        int drafting = 0;
+                        for (auto& d : row_df2) drafting += d ? 1 : 0;
+                        std::fprintf(stderr, "mntq serve rows: DFlash2 drafting on %d of %d rows\n", drafting, row_cap);
+                    } else if (rows_active && use_dflash) {
+                        std::fprintf(stderr, "mntq serve rows: parallel decoding runs without the drafter "
+                                             "(one-token steps per row)\n");
                     }
                 } else {
                     std::fprintf(stderr, "mntq serve rows: %s - falling back to one conversation\n", err.c_str());
+                    rows.free();
+                }
+                if (rows_active) {
+                    // (the rows fit at init, but their verify graphs allocate lazily on first windows:
+                    // with almost no VRAM left they would OOM mid-request - fall back before READY
+                    // advertises a multi= this card cannot actually run)
+                    size_t free_b = 0, total_b = 0;
+                    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < (384ull << 20)) {
+                        std::fprintf(stderr, "mntq serve rows: only %.0f MiB VRAM free after %d rows - falling "
+                                             "back to one conversation\n", (double) (free_b >> 20), row_cap);
+                        row_df2.clear();
+                        for (void* p : row_ple_dev) cudaFree(p);
+                        row_ple_dev.clear();
+                        row_ple_host.clear();
+                        rows.free();
+                        rows_active = false;
+                    }
                 }
             }
             if (native_serve) {
@@ -12220,6 +12292,14 @@ int main(int argc, char** argv) {
                     int64_t prompt_tokens = 0;     // (the prompt's size, kept for DONE after prompt.clear())
                     std::chrono::steady_clock::time_point t_admit, t_prompt;   // (DONE's prompt/decode times)
                     strata::kernels::SamplerParams sp;
+                    // (per-row DFlash2 state: drafts ready for the next window, and whether the row's
+                    // clone is usable - a failed draft disables it for this row only, never the row itself)
+                    int drafts[7] = {};
+                    float dprob[7] = {};
+                    int ndraft = 0;
+                    bool first = true;             // (no committed predecessor row for the ring yet)
+                    bool df2_dead = false;
+                    int64_t draft_offered = 0, draft_accepted = 0;   // (this row's rounds, for DONE)
                 };
                 std::vector<RowReq> reqs((size_t) n_rows);
                 std::vector<int> free_rows;
@@ -12237,8 +12317,9 @@ int main(int argc, char** argv) {
                         ? std::chrono::duration<double, std::milli>(r.t_prompt - r.t_admit).count() : 0.0;
                     const double decode_ms = r.t_prompt.time_since_epoch().count()
                         ? std::chrono::duration<double, std::milli>(now - r.t_prompt).count() : 0.0;
-                    std::printf("DONE %d %lld %lld %.1f %.1f %s 0 0 0\n", r.rid, (long long) r.produced,
-                                (long long) r.prompt_tokens, prompt_ms, decode_ms, r.finish);
+                    std::printf("DONE %d %lld %lld %.1f %.1f %s %lld %lld 0\n", r.rid, (long long) r.produced,
+                                (long long) r.prompt_tokens, prompt_ms, decode_ms, r.finish,
+                                (long long) r.draft_accepted, (long long) r.draft_offered);
                     r.active = false;
                     free_rows.push_back(r.row);
                 };
@@ -12329,6 +12410,67 @@ int main(int argc, char** argv) {
                     }
                     if (stop) finish_row(r);
                 };
+                // One decode round for a row: with a live clone, a speculative window (the anchor pending
+                // token plus the drafts the previous round prepared, confidence-cut as the single loop
+                // cuts them); without one, the one-token step rows always had. Verify decides either way,
+                // so a bad draft costs speed, never correctness. Runs on the caller's thread (rows_conc
+                // gives each row its own); the CPU pool serializes inside drive_pool_multi.
+                std::function<bool(RowReq&, Drive&, std::string&)> row_step;
+                row_step = [&](RowReq& r, Drive& drv, std::string& e) -> bool {
+                    const int row = r.row;
+                    auto& v = rows.verifier(row);
+                    v.set_sampling(r.sp);
+                    strata::core::Dflash2Drafter* df = (!r.df2_dead && row_df2.size() > (size_t) row && row_df2[(size_t) row])
+                        ? row_df2[(size_t) row].get() : nullptr;
+                    int keep = 0;
+                    if (df && !r.first) {
+                        double cum = 1.0;
+                        while (keep < r.ndraft) {
+                            const double pr = r.dprob[keep];
+                            if (o.draft_conf > 0.0) {
+                                cum *= pr;
+                                if (cum < o.draft_conf) break;
+                            } else if (r.sp.min_p > 0.0f && pr < r.sp.min_p) break;
+                            ++keep;
+                        }
+                    }
+                    int T = 1 + keep;
+                    const int64_t room = o.max_context - r.pos;
+                    if (T > room) T = (int) std::max<int64_t>(room, 1);
+                    int32_t window[8], outv[8];
+                    window[0] = r.pending;
+                    for (int i = 1; i < T; ++i) window[i] = r.drafts[i - 1];
+                    const int64_t pos0 = r.pos;
+                    if (!v.run(T, window, pos0, &drive_pool_multi, &drv, outv, e)) return false;
+                    int a = 0;
+                    while (a < T - 1 && window[a + 1] == outv[a]) ++a;
+                    r.draft_offered += T - 1;
+                    r.draft_accepted += a;
+                    if (!v.commit(a + 1, e)) return false;
+                    r.first = false;
+                    // (emit the accepted tokens; take_token advances pos/pending and finishes on eos/cap -
+                    // accepted rows past the finish are already committed, and the row resets at admission)
+                    for (int i = 0; i <= a && r.active; ++i) take_token(r, outv[i]);
+                    if (df && r.active) {
+                        df->note_rows(outv, a + 1, pos0);
+                        int32_t dd[strata::core::Dflash2Drafter::kDrafts];
+                        float pp[strata::core::Dflash2Drafter::kDrafts];
+                        if (!df->draft(v.tap_dev(), a + 1, pos0, outv[a], dd, pp, e)) {
+                            std::fprintf(stderr, "mntq serve rows: row %d's draft failed (%s) - it decodes "
+                                                 "without drafting from here\n", row, e.c_str());
+                            r.df2_dead = true;
+                            df->reset();
+                        } else {
+                            r.ndraft = 0;
+                            for (int i = 0; i < df2pak_maxd && i < strata::core::Dflash2Drafter::kDrafts; ++i) {
+                                r.drafts[i] = dd[i];
+                                r.dprob[i] = pp[i];
+                                ++r.ndraft;
+                            }
+                        }
+                    }
+                    return true;
+                };
                 for (;;) {
                     std::vector<std::string> got;
                     {
@@ -12362,10 +12504,24 @@ int main(int argc, char** argv) {
                                         const int row = r.row;
                                         row_drives[(size_t) row].d.plan = rows.verifier(row).plan_sink();
                                         bool ok = rows.reset_row(row, main_cs, rerr[k]);
+                                        strata::core::Dflash2Drafter* df = row_df2.size() > (size_t) row && row_df2[(size_t) row]
+                                            ? row_df2[(size_t) row].get() : nullptr;
+                                        if (ok && df) {
+                                            bool cold = false;
+                                            if (!df->begin_request(r.prompt.data(), (int64_t) r.prompt.size(), 0, &cold)) {
+                                                std::fprintf(stderr, "mntq serve rows: row %d's drafter begin_request "
+                                                                     "failed (%s) - no drafting for it\n", row, rerr[k].c_str());
+                                                df = nullptr;
+                                            }
+                                        }
                                         if (ok)
-                                            ok = rows.read_prompt(row, r.prompt.data(),
-                                                                  (int64_t) r.prompt.size() - 1, 0,
-                                                                  &drive_pool_multi, &row_drives[(size_t) row], rerr[k]);
+                                            ok = df ? rows.read_prompt_taps(row, r.prompt.data(),
+                                                                            (int64_t) r.prompt.size() - 1, 0,
+                                                                            &drive_pool_multi, &row_drives[(size_t) row],
+                                                                            df, rerr[k])
+                                                    : rows.read_prompt(row, r.prompt.data(),
+                                                                       (int64_t) r.prompt.size() - 1, 0,
+                                                                       &drive_pool_multi, &row_drives[(size_t) row], rerr[k]);
                                         if (!ok && rerr[k].empty()) rerr[k] = "prompt read failed";
                                     });
                                 }
@@ -12386,9 +12542,21 @@ int main(int argc, char** argv) {
                                 for (size_t ri : unread) {
                                     RowReq& r = reqs[ri];
                                     drive.d.plan = rows.verifier(r.row).plan_sink();
+                                    strata::core::Dflash2Drafter* df = row_df2.size() > (size_t) r.row && row_df2[(size_t) r.row]
+                                        ? row_df2[(size_t) r.row].get() : nullptr;
+                                    if (df) {
+                                        bool cold = false;
+                                        if (!df->begin_request(r.prompt.data(), (int64_t) r.prompt.size(), 0, &cold)) {
+                                            std::fprintf(stderr, "mntq serve rows: row %d's drafter begin_request "
+                                                                 "failed (%s) - no drafting for it\n", r.row, err.c_str());
+                                            df = nullptr;
+                                        }
+                                    }
                                     if (!rows.reset_row(r.row, main_cs, err) ||
-                                        !rows.read_prompt(r.row, r.prompt.data(), (int64_t) r.prompt.size() - 1, 0,
-                                                          &drive_pool_multi, &drive, err)) {
+                                        !(df ? rows.read_prompt_taps(r.row, r.prompt.data(), (int64_t) r.prompt.size() - 1, 0,
+                                                                     &drive_pool_multi, &drive, df, err)
+                                             : rows.read_prompt(r.row, r.prompt.data(), (int64_t) r.prompt.size() - 1, 0,
+                                                                &drive_pool_multi, &drive, err))) {
                                         std::printf("ERR %d %s\n", r.rid, err.c_str());
                                         r.finish = "stop";
                                         finish_row(r);
@@ -12403,20 +12571,15 @@ int main(int argc, char** argv) {
                     }
                     if (rows_conc) {
                         std::vector<std::thread> th;
-                        std::vector<int32_t> outs(reqs.size(), -1);
                         std::vector<char> okv(reqs.size(), 0);
                         std::vector<std::string> errv(reqs.size());
                         for (size_t ri = 0; ri < reqs.size(); ++ri) {
                             RowReq& r = reqs[ri];
                             if (!r.active) continue;
                             th.emplace_back([&, ri]() {
-                                int32_t out = -1;
                                 const int row = reqs[ri].row;
                                 row_drives[(size_t) row].d.plan = rows.verifier(row).plan_sink();
-                                okv[ri] = rows.run_rows(1, &reqs[ri].pending, &reqs[ri].pos, &row,
-                                                        &drive_pool_multi, &row_drives[(size_t) row],
-                                                        &reqs[ri].sp, &out, errv[ri]) ? 1 : 0;
-                                outs[ri] = out;
+                                okv[ri] = row_step(reqs[ri], row_drives[(size_t) row], errv[ri]) ? 1 : 0;
                             });
                         }
                         for (auto& t : th) t.join();
@@ -12427,23 +12590,17 @@ int main(int argc, char** argv) {
                                 std::printf("ERR %d %s\n", r.rid, errv[ri].c_str());
                                 r.finish = "stop";
                                 finish_row(r);
-                                continue;
                             }
-                            take_token(r, outs[ri]);
                         }
                     } else {
                         for (auto& r : reqs) {
                             if (!r.active) continue;
-                            int32_t out = -1;
-                            const int row = r.row;
-                            drive.d.plan = rows.verifier(row).plan_sink();   // the pool publishes to THIS row's plan
-                            if (!rows.run_rows(1, &r.pending, &r.pos, &row, &drive_pool_multi, &drive, &r.sp, &out, err)) {
+                            drive.d.plan = rows.verifier(r.row).plan_sink();   // the pool publishes to THIS row's plan
+                            if (!row_step(r, drive, err)) {
                                 std::printf("ERR %d %s\n", r.rid, err.c_str());
                                 r.finish = "stop";
                                 finish_row(r);
-                                continue;
                             }
-                            take_token(r, out);
                         }
                     }
                     std::fflush(stdout);

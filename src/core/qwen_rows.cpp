@@ -1,5 +1,6 @@
 // src/core/qwen_rows.cpp - see include/strata/core/qwen_rows.hpp.
 #include "strata/core/qwen_rows.hpp"
+#include "strata/core/dflash2.hpp"
 #include "strata/core/progress.hpp"
 
 #include <cuda_runtime.h>
@@ -9,7 +10,8 @@ namespace strata::core {
 QwenRows::~QwenRows() { free(); }
 
 bool QwenRows::init(const WeightTable& wt, const ModelGeometry& g, const VerifyHits& hits, const NativeHead* head,
-                    int64_t max_cells, int64_t k, int n_rows, int max_t, int dev, void* stream, std::string& err) {
+                    int64_t max_cells, int64_t k, int n_rows, int max_t, int dev, void* stream, std::string& err,
+                    const std::vector<int>& tap_layers, bool tap_block_input) {
     free();
     if (n_rows < 1) {
         err = "qwen rows: needs at least one row";
@@ -38,6 +40,7 @@ bool QwenRows::init(const WeightTable& wt, const ModelGeometry& g, const VerifyH
             return false;
         }
         session_zero(r->ss, g, nullptr, stream);
+        if (!tap_layers.empty()) r->ver.set_taps(tap_layers, tap_block_input);
         if (!r->ver.init(wt, g, r->ss, hits, head, max_t, err)) return false;
         rows_.push_back(std::move(r));
     }
@@ -97,6 +100,45 @@ bool QwenRows::read_prompt(int i, const int32_t* tokens, int64_t n, int64_t pos0
         }
         t += k;
         strata::core::progress_beat();   // a long prompt is many windows: keep the watchdog fed
+    }
+    v.set_head_sampling(true);
+    return true;
+}
+
+bool QwenRows::read_prompt_taps(int i, const int32_t* tokens, int64_t n, int64_t pos0, PoolMultiFn pool,
+                                void* user, void* df2v, std::string& err) {
+    if (i < 0 || i >= size()) {
+        err = "qwen rows: row " + std::to_string(i) + " is out of range";
+        return false;
+    }
+    if (n <= 0) return true;
+    auto* df2 = static_cast<Dflash2Drafter*>(df2v);
+    if (dev_ >= 0) cudaSetDevice(dev_);
+    Verifier& v = rows_[(size_t) i]->ver;
+    v.set_head_sampling(false);
+    const int T = std::max(1, max_t_);
+    std::vector<int32_t> discarded((size_t) T);
+    for (int64_t t = 0; t < n;) {
+        const int k = (int) std::min<int64_t>((int64_t) T, n - t);
+        if (!v.run(k, tokens + t, pos0 + t, pool, user, discarded.data(), err)) {
+            v.set_head_sampling(true);
+            return false;
+        }
+        // (the window's tap rows are in tap_dev() until the next run: enter them into the ring now,
+        // before commit advances the state - the single loop's prefill callback does the same dance)
+        if (df2 && v.tapping()) {
+            df2->note_rows(tokens + t, k, pos0 + t);
+            if (!df2->context(v.tap_dev(), k, pos0 + t, err)) {
+                v.set_head_sampling(true);
+                return false;
+            }
+        }
+        if (!v.commit(k, err)) {
+            v.set_head_sampling(true);
+            return false;
+        }
+        t += k;
+        strata::core::progress_beat();
     }
     v.set_head_sampling(true);
     return true;
