@@ -194,7 +194,11 @@ public:
     /// loaded - a warm done at open is evicted by those 10 GiB. Prints the size and the time; false with `err`
     /// when there is no mapping to warm. With an explicit MNTQ_EXPERT_RAM_GB budget that cannot cover the
     /// whole table, warms a prefix up to the budget left after `already_allocated` bytes (the arena and the
-    /// pinned embedding the caller already holds in RAM) instead of nothing, and says so.
+    /// pinned embedding the caller already holds in RAM) instead of nothing, and says so. When that remaining
+    /// budget is at least a 64 MiB prefix, the budgeted span is instead copied into a private anonymous
+    /// buffer and locked into physical RAM (VirtualLock/mlock) so the OS cannot trim it; any allocation or
+    /// lock failure warns and falls back to the file-cache warm. Pinned rows are read from the private copy,
+    /// the rest from the mapping.
     bool warm(std::string& err, uint64_t already_allocated = 0);
 private:
     struct Impl;

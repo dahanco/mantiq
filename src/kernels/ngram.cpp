@@ -6,6 +6,13 @@
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/ngram/ple_reader.hpp"
 
+#include <cuda_runtime.h>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,6 +27,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <psapi.h>
 #endif
 
 namespace strata::kernels {
@@ -148,7 +156,14 @@ void dequant_row(PleRowType type, const uint8_t* row, float* out) {
 // ---------------------------------------------------------------------------------------------------
 struct PleTable::Impl {
     GgufFile* file = nullptr;
-    const uint8_t* data = nullptr;
+    const uint8_t* data = nullptr;   // (the mapped table; rows at/after pinned_rows are read from here)
+    // The pinned copy (warm's budget path): a private anonymous buffer holding the table's first
+    // pinned_rows rows, VirtualLock/mlock-ed so the OS cannot trim them. Null until pinning succeeds.
+    uint8_t* pinned_buf = nullptr;
+    uint64_t pinned_bytes = 0;
+    uint64_t pinned_rows = 0;
+    bool pinned_locked = false;
+    bool pinned_registered = false;   // (locked via cudaHostRegister instead of VirtualLock/mlock)
     uint64_t n_rows = 0;
     int row_bytes = PLE_IQ4NL_ROW_BYTES;
     PleRowType type = PleRowType::Iq4Nl;
@@ -256,10 +271,123 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     return true;
 }
 
+namespace {
+// A private anonymous buffer locked into physical RAM, or null (with `why`): the caller falls back to
+// the file-cache warm. On Windows the lock is VirtualLock - tried once as-is, then once more after
+// raising the process working-set maximum (a multi-GiB lock needs the room in the working set).
+// Allocates `bytes` of private anonymous memory (null with `why` on failure). The caller copies into
+// it first - the arena locks a loaded arena, for the same reason: untouched pages are not yet in the
+// working set for VirtualLock to keep.
+uint8_t* ple_pin_alloc(uint64_t bytes, std::string& why) {
+#if defined(_WIN32)
+    void* p = VirtualAlloc(nullptr, (SIZE_T) bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!p) why = "VirtualAlloc failed (" + std::to_string((unsigned long) GetLastError()) + ")";
+    return (uint8_t*) p;
+#elif defined(__unix__) || defined(__APPLE__)
+    void* p = mmap(nullptr, (size_t) bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) { why = "mmap(ANONYMOUS) failed"; return nullptr; }
+    return (uint8_t*) p;
+#else
+    (void) bytes;
+    why = "pinning is not implemented on this platform";
+    return nullptr;
+#endif
+}
+
+// Locks as much of a copied buffer as the working set allows and returns that prefix length (0 with
+// `why` when nothing could be locked). Windows follows strata::platform::lock_resident's proven route:
+// locked pages count against the minimum working set, so raise the minimum by the region plus margin
+// (soft limits - the maximum is not enforced), then VirtualLock in 1 GiB chunks. If raising the minimum
+// by the whole buffer is refused (the arena's own minimum already consumed the quota), retry with what
+// is genuinely available less a 2 GiB OS headroom.
+uint64_t ple_pin_lock(uint8_t* p, uint64_t bytes, std::string& why, bool& registered) {
+    registered = false;
+#if defined(_WIN32)
+    HANDLE self = GetCurrentProcess();
+    SIZE_T min_ws = 0, max_ws = 0;
+    DWORD ws_flags = 0;
+    const SIZE_T margin = (SIZE_T) 512 << 20;
+    // (the current working-set size, not the Ex hard limits: the minimum must cover what is resident
+    // now plus the new lock - basing it on the hard minimum under-raises it once the arena has grown)
+    SIZE_T cur_ws = 0;
+    {
+        PROCESS_MEMORY_COUNTERS cnt{};
+        cnt.cb = sizeof cnt;
+        if (GetProcessMemoryInfo(self, &cnt, sizeof cnt)) cur_ws = cnt.WorkingSetSize;
+    }
+    const SIZE_T base_ws = cur_ws ? cur_ws : min_ws;
+    bool have_limits = GetProcessWorkingSetSizeEx(self, &min_ws, &max_ws, &ws_flags) != 0;
+    unsigned long set_err = 0;
+    if (have_limits) {
+        // (the hard maximum is what VirtualLock is quota'd by, and only HARDWS_MAX_ENABLE raises it -
+        // measured: the DISABLE flags leave it put, which is why the arena's own lock stops at ~4.5 GiB
+        // under this process's ~5.4 GiB hard max. Raise the hard max above the new minimum, never below
+        // the current working set.)
+        const SIZE_T new_min = base_ws + (SIZE_T) bytes + margin;
+        const SIZE_T new_max = max_ws > new_min + margin ? max_ws : new_min + margin;
+        if (new_max > max_ws &&
+            !SetProcessWorkingSetSizeEx(self, new_min, new_max, QUOTA_LIMITS_HARDWS_MAX_ENABLE))
+            set_err = (unsigned long long) GetLastError();
+    }
+    const uint64_t chunk = 1ull << 30;
+    uint64_t off = 0;
+    for (; off < bytes; off += chunk) {
+        const uint64_t n = bytes - off < chunk ? bytes - off : chunk;
+        if (!VirtualLock(p + off, (SIZE_T) n)) break;
+    }
+    if (off == 0) {
+        char buf[320];
+        std::snprintf(buf, sizeof buf,
+                      "VirtualLock failed (%llu); ws min %.2f GiB max %.2f GiB current %.2f GiB set err %lu",
+                      (unsigned long long) GetLastError(), (double) min_ws / 1073741824.0,
+                      (double) max_ws / 1073741824.0, (double) base_ws / 1073741824.0, set_err);
+        why = buf;
+        // (the driver's own pinning needs no working-set quota: cudaHostRegister locks the pages the
+        // same way the expert arena's slices are pinned - try it before giving up)
+        if (cudaHostRegister(p, (size_t) bytes, cudaHostRegisterPortable) == cudaSuccess) {
+            registered = true;
+            return bytes;
+        }
+        const cudaError_t e = cudaGetLastError();
+        why += "; cudaHostRegister failed (" + std::string(cudaGetErrorString(e)) + ")";
+    }
+    return off;
+#elif defined(__unix__) || defined(__APPLE__)
+    if (mlock(p, (size_t) bytes) != 0) { why = "mlock failed"; return 0; }
+    (void) bytes;
+    return bytes;
+#else
+    (void) p; (void) bytes;
+    why = "pinning is not implemented on this platform";
+    return 0;
+#endif
+}
+
+void ple_pin_free(uint8_t* p, uint64_t bytes, bool locked, bool registered = false) {
+    if (!p) return;
+#if defined(_WIN32)
+    if (registered) (void) cudaHostUnregister(p);
+    else if (locked) (void) VirtualUnlock(p, (SIZE_T) bytes);
+    VirtualFree(p, 0, MEM_RELEASE);
+#elif defined(__unix__) || defined(__APPLE__)
+    if (locked) (void) munlock(p, (size_t) bytes);
+    (void) munmap(p, (size_t) bytes);
+#else
+    (void) bytes; (void) locked; (void) registered; (void) p;
+#endif
+}
+}  // namespace
+
 void PleTable::close() {
     impl_->reader.close();
     impl_->pending = false;
     impl_->mode = PleIo::Mmap;
+    ple_pin_free(impl_->pinned_buf, impl_->pinned_bytes, impl_->pinned_locked, impl_->pinned_registered);
+    impl_->pinned_buf = nullptr;
+    impl_->pinned_bytes = 0;
+    impl_->pinned_rows = 0;
+    impl_->pinned_locked = false;
+    impl_->pinned_registered = false;
     delete impl_->file;
     impl_->file = nullptr;
     impl_->data = nullptr;
@@ -277,6 +405,11 @@ bool PleTable::warm(std::string& err, uint64_t already_allocated) {
     // the resident cost is the table once (a copy doubled it and made cublasCreate fail on this 32 GB box).
     const uint64_t need = impl_->n_rows * (uint64_t) impl_->row_bytes;
     uint64_t warm_bytes = need;   // (the prefix actually faulted in; the full table unless the budget below cuts it)
+    uint64_t ple_budget = 0, pin_target = 0, ple_avail = 0;
+    if (const char* v = std::getenv("MNTQ_EXPERT_RAM_GB")) {
+        const double gb = std::atof(v);
+        if (gb >= 0.0) ple_budget = (uint64_t) (gb * 1073741824.0);
+    }
 #if defined(_WIN32)
     // Do not warm a table that will not fit beside the expert arena: the process would page the arena's own hot
     // rows and lose more than the gather costs. The 1 GiB is the OS/process working room (2 GiB refused the warm
@@ -296,11 +429,8 @@ bool PleTable::warm(std::string& err, uint64_t already_allocated) {
         MEMORYSTATUSEX st{};
         st.dwLength = sizeof st;
         const uint64_t avail = GlobalMemoryStatusEx(&st) ? (uint64_t) st.ullAvailPhys : 0;
-        uint64_t budget = 0;
-        if (const char* v = std::getenv("MNTQ_EXPERT_RAM_GB")) {
-            const double gb = std::atof(v);
-            if (gb >= 0.0) budget = (uint64_t) (gb * 1073741824.0);
-        }
+        ple_avail = avail;
+        const uint64_t budget = ple_budget;
         const uint64_t headroom = budget ? (2ull << 30) : (1ull << 30);
         const bool forced = budget >= need + headroom && avail >= headroom;
         if (avail != 0 && avail < need + headroom && !forced) {
@@ -329,8 +459,61 @@ bool PleTable::warm(std::string& err, uint64_t already_allocated) {
             std::fprintf(stderr, "mntq generate: PLE table: warming %.1f GiB into the file cache on the "
                                  "explicit RAM budget (%.1f GiB free)\n",
                          (double) need / (1024.0 * 1024.0 * 1024.0), (double) avail / (1024.0 * 1024.0 * 1024.0));
+        // (the pin target: what of the table the explicit budget still allows, beside what is allocated)
+        if (budget && avail >= headroom) {
+            const uint64_t remaining = budget > already_allocated ? budget - already_allocated : 0;
+            pin_target = std::min(need, remaining) & ~uint64_t(4095);
+        }
+    }
+#else
+    if (ple_budget) {   // (no avail reading here: the allocation/lock failure path below is the bound)
+        const uint64_t remaining = ple_budget > already_allocated ? ple_budget - already_allocated : 0;
+        pin_target = std::min(need, remaining) & ~uint64_t(4095);
     }
 #endif
+    // Pinned residency (manual tiering): copy the budgeted prefix into a private anonymous buffer and
+    // lock it, so the Memory Manager cannot trim it back to the SSD. The source pages faulted in by the
+    // copy are file-cache pages the lock's pressure evicts behind the copy cursor - transient, not doubled
+    // residency. Any failure (allocation, lock, privilege) warns and falls through to the touch warm.
+    if (pin_target >= (64ull << 20) && !impl_->pinned_buf) {
+        // (locked pages must be physical now: bound the pin by what is free less the 2 GiB headroom,
+        // measured before the copy faults its own pages in)
+        if (ple_avail) {
+            const uint64_t affordable = ple_avail > (2ull << 30) ? ple_avail - (2ull << 30) : 0;
+            pin_target = std::min(pin_target, affordable);
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        std::string why;
+        uint8_t* buf = pin_target >= (64ull << 20) ? ple_pin_alloc(pin_target, why) : nullptr;
+        if (buf) std::memcpy(buf, impl_->data, (size_t) pin_target);   // (fault the copy in before locking it)
+        bool registered = false;
+        uint64_t locked_bytes = buf ? ple_pin_lock(buf, pin_target, why, registered) : 0;
+        if (buf && locked_bytes >= (64ull << 20)) {
+            pin_target = (locked_bytes / (uint64_t) impl_->row_bytes) * (uint64_t) impl_->row_bytes;
+            impl_->pinned_buf = buf;
+            impl_->pinned_bytes = pin_target;
+            impl_->pinned_rows = pin_target / (uint64_t) impl_->row_bytes;
+            impl_->pinned_locked = true;
+            impl_->pinned_registered = registered;
+            const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (pin_target >= need)
+                std::fprintf(stderr, "mntq generate: PLE table: %.1f GiB pinned into a locked anonymous arena "
+                                     "(%.1f s)\n",
+                             (double) need / (1024.0 * 1024.0 * 1024.0), secs);
+            else
+                std::fprintf(stderr, "mntq generate: PLE table: %.2f GiB of %.2f GiB pinned (prefix) into a "
+                                     "locked anonymous arena (%.1f s)\n",
+                             (double) pin_target / (1024.0 * 1024.0 * 1024.0),
+                             (double) need / (1024.0 * 1024.0 * 1024.0), secs);
+            err.clear();
+            return true;
+        }
+        if (buf) ple_pin_free(buf, pin_target, locked_bytes > 0);
+        std::fprintf(stderr, "mntq generate: PLE table: pinning %.2f GiB failed (%s); falling back to the "
+                             "file-cache warm\n",
+                     (double) pin_target / (1024.0 * 1024.0 * 1024.0),
+                     why.empty() ? "insufficient lockable memory" : why.c_str());
+    }
     const auto t0 = std::chrono::steady_clock::now();
 #if defined(_WIN32)
     // One prefetch a 64 MiB chunk before the touch loop: the 4 KiB faults of a serial scan measured ~1.1 GB/s,
@@ -379,7 +562,10 @@ void PleTable::read_row(uint32_t row, float* out160) const {
         std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
         return;
     }
-    dequant_row(impl_->type, impl_->data + (size_t) row * impl_->row_bytes, out160);
+    const uint8_t* src_row = impl_->pinned_buf && row < impl_->pinned_rows
+        ? impl_->pinned_buf + (size_t) row * impl_->row_bytes
+        : impl_->data + (size_t) row * impl_->row_bytes;
+    dequant_row(impl_->type, src_row, out160);
     impl_->bytes_read += (uint64_t) impl_->row_bytes;
 }
 
@@ -457,7 +643,10 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
                 std::memset(blk + 2, 0x88, 16);
             }
         } else {
-            std::memcpy(o, impl_->data + (size_t) rows[i] * PLE_ROW_BYTES, PLE_ROW_BYTES);
+            const uint8_t* src_row = impl_->pinned_buf && rows[i] < impl_->pinned_rows
+                ? impl_->pinned_buf + (size_t) rows[i] * PLE_ROW_BYTES
+                : impl_->data + (size_t) rows[i] * PLE_ROW_BYTES;
+            std::memcpy(o, src_row, PLE_ROW_BYTES);
         }
     }
     impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES;
