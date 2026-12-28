@@ -6622,16 +6622,17 @@ int main(int argc, char** argv) {
                 {
                     const int n_rows_pre = std::min(std::max(o.parallel, 1), 4);
                     if (n_rows_pre > 1 && o.serve && native_pack) {
-                        // (clones + incremental verifiers are charged: measured on Q4_K_M, the rows'
-                        // sessions fit the autosizer's existing slack, but charging nothing left only
-                        // ~320 MiB free after rows+clones at 296 slots and tripped the free-VRAM gate
-                        // back to single; charging sessions too collapsed the cache to 142 slots and
-                        // slowed lone requests. This middle charge lands ~200 slots with the gate clear.)
+                        // (clones only are charged: measured on Q4_K_M and IQ1_S, the rows' sessions and
+                        // verifiers fit the autosizer's existing slack (402/2455 slots pre-charge, init
+                        // succeeds), while charging verifiers too cut IQ1_S's cache 2455->1841 slots and
+                        // slowed lone requests ~23%. The clones are genuinely new allocations the baseline
+                        // charge never modeled. Row-init failure and the post-init free-VRAM gate remain
+                        // the protection at parallel=4.)
                         const int64_t clone_mib = o.draft == "dflash2" ? 100 : 0;
-                        const int64_t rows_mib = (n_rows_pre - 1) * 220 + n_rows_pre * clone_mib;
+                        const int64_t rows_mib = n_rows_pre * clone_mib;
                         drafter_mib += rows_mib;
-                        std::fprintf(stderr, "mntq generate: %d parallel rows reserve ~%lld MiB incremental "
-                                             "(extra verifiers + drafter clones; sessions fit the slack)\n",
+                        std::fprintf(stderr, "mntq generate: %d parallel rows reserve ~%lld MiB for drafter "
+                                             "clones (sessions/verifiers fit the autosize slack)\n",
                                      n_rows_pre, (long long) rows_mib);
                     }
                 }
@@ -12245,7 +12246,7 @@ int main(int argc, char** argv) {
                     // with almost no VRAM left they would OOM mid-request - fall back before READY
                     // advertises a multi= this card cannot actually run)
                     size_t free_b = 0, total_b = 0;
-                    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < (384ull << 20)) {
+                    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < (256ull << 20)) {
                         std::fprintf(stderr, "mntq serve rows: only %.0f MiB VRAM free after %d rows - falling "
                                              "back to one conversation\n", (double) (free_b >> 20), row_cap);
                         row_df2.clear();
@@ -12409,6 +12410,85 @@ int main(int argc, char** argv) {
                     }
                     if (stop) finish_row(r);
                 };
+                // (per-row window-split policy + the adaptive tier between rounds, as the single loop runs
+                // them: splitW chosen per width by timing, adapt swaps promoted on the main loop thread
+                // between rounds over the rows' merged usage - never from a row thread, so a swap can
+                // never rewrite a slot another row's in-flight window is reading)
+                std::vector<strata::spec::WindowSplitPolicy> row_wsplit((size_t) n_rows);
+                const bool rows_adapt_on = o.adapt_every > 0 && o.adapt_swaps > 0;
+                cudaStream_t rows_adapt_stream = nullptr;
+                cudaEvent_t rows_adapt_ev = nullptr;
+                std::vector<std::pair<int32_t, int32_t>> rows_pending;   // (residency index, slot) in flight
+                if (rows_adapt_on) {
+                    if (cudaStreamCreateWithFlags(&rows_adapt_stream, cudaStreamNonBlocking) != cudaSuccess ||
+                        cudaEventCreateWithFlags(&rows_adapt_ev, cudaEventDisableTiming) != cudaSuccess) {
+                        std::fprintf(stderr, "mntq serve rows: the adaptive tier's stream did not fit - rows "
+                                             "decode without it\n");
+                        if (rows_adapt_stream) { cudaStreamDestroy(rows_adapt_stream); rows_adapt_stream = nullptr; }
+                    }
+                }
+                const bool rows_adapt = rows_adapt_stream != nullptr;
+                auto apply_rows_pending = [&](bool wait) {
+                    if (rows_pending.empty()) return;
+                    if (wait) cudaEventSynchronize(rows_adapt_ev);
+                    else if (cudaEventQuery(rows_adapt_ev) != cudaSuccess) return;
+                    for (const auto& [idx, slot] : rows_pending) host_res[(size_t) idx] = slot;
+                    rows_pending.clear();
+                    if (d_res != nullptr)
+                        cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                };
+                auto adapt_rows = [&]() {
+                    if (!rows_pending.empty()) return;   // (the previous swaps are still in flight)
+                    struct Swap { float gain; int32_t layer, in, out; };
+                    std::vector<Swap> swaps;
+                    std::vector<std::pair<float, int32_t>> cand, vict;
+                    std::vector<float> merged((size_t) (g.n_layers * g.n_expert), 0.0f);
+                    for (auto& drv : row_drives)
+                        for (size_t i = 0; i < merged.size() && i < drv.d.usage.size(); ++i) merged[i] += drv.d.usage[i];
+                    for (int64_t l = 0; l < g.n_layers; ++l) {
+                        cand.clear();
+                        vict.clear();
+                        const float* u = merged.data() + l * g.n_expert;
+                        const int32_t* r = host_res.data() + l * g.n_expert;
+                        for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                            if (r[e] < 0) {
+                                if (u[e] >= 2.0f && srcp->stable(l, e)) cand.emplace_back(u[e], e);
+                            } else if (srcp->stable(l, e)) {
+                                vict.emplace_back(u[e], e);
+                            }
+                        }
+                        if (cand.empty() || vict.empty()) continue;
+                        std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
+                        const size_t nc = std::min(cand.size(), vict.size());
+                        std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
+                                          [](auto& a, auto& b) { return a.first < b.first; });
+                        for (size_t i = 0; i < nc; ++i) {
+                            if (cand[i].first < vict[i].first + o.adapt_gain) break;
+                            swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
+                        }
+                    }
+                    std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+                    if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
+                    for (const Swap& s : swaps) {
+                        const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
+                        const int32_t slot = host_res[out];
+                        const uint8_t* b = srcp->blob(s.layer, s.in);
+                        if (slot < 0 || b == nullptr ||
+                            cudaMemcpyAsync(xcache.device_slot(slot), b,
+                                            (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer),
+                                            cudaMemcpyHostToDevice, rows_adapt_stream) != cudaSuccess ||
+                            !xcache.swap_resident(s.layer, s.out, s.in, slot)) {
+                            std::fprintf(stderr, "mntq serve rows: an adaptive refill failed\n");
+                            return;
+                        }
+                        host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
+                        rows_pending.emplace_back((int32_t) in, slot);  // resident once the copy has landed
+                    }
+                    if (!swaps.empty()) cudaEventRecord(rows_adapt_ev, rows_adapt_stream);
+                    for (auto& drv : row_drives)
+                        for (float& v : drv.d.usage) v *= 0.7f;
+                };
+                int64_t rows_round = 0;
                 // One decode round for a row: with a live clone, a speculative window (the anchor pending
                 // token plus the drafts the previous round prepared, confidence-cut as the single loop
                 // cuts them); without one, the one-token step rows always had. Verify decides either way,
@@ -12440,7 +12520,15 @@ int main(int argc, char** argv) {
                     window[0] = r.pending;
                     for (int i = 1; i < T; ++i) window[i] = r.drafts[i - 1];
                     const int64_t pos0 = r.pos;
-                    if (!v.run(T, window, pos0, &drive_pool_multi, &drv, outv, e)) return false;
+                    const bool split_win = o.spec_split < 0 ? row_wsplit[(size_t) row].split(T) : o.spec_split > 0;
+                    v.set_split(split_win);
+                    const bool measured_win = v.has_graph(T, split_win);
+                    const auto vw0 = Clock::now();
+                    const bool win_ok = v.run(T, window, pos0, &drive_pool_multi, &drv, outv, e);
+                    if (win_ok && !drv.d.failed && measured_win)
+                        row_wsplit[(size_t) row].observe(T, split_win,
+                                                         std::chrono::duration<double, std::milli>(Clock::now() - vw0).count());
+                    if (!win_ok) return false;
                     int a = 0;
                     while (a < T - 1 && window[a + 1] == outv[a]) ++a;
                     r.draft_offered += T - 1;
@@ -12602,6 +12690,12 @@ int main(int argc, char** argv) {
                             }
                         }
                     }
+                    if (rows_adapt) {
+                        apply_rows_pending(false);
+                        if (rows_pending.empty() && o.adapt_every > 0 && (rows_round + 1) % o.adapt_every == 0)
+                            adapt_rows();
+                    }
+                    ++rows_round;
                     std::fflush(stdout);
                     bool any = false;
                     for (auto& r : reqs) any = any || r.active;
@@ -12613,6 +12707,9 @@ int main(int argc, char** argv) {
                     }
                 }
                 std::fflush(stdout);
+                apply_rows_pending(true);
+                if (rows_adapt_stream) cudaStreamDestroy(rows_adapt_stream);
+                if (rows_adapt_ev) cudaEventDestroy(rows_adapt_ev);
                 for (void* p : row_ple_dev) cudaFree(p);
                 return 0;
             }
