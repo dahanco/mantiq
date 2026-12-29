@@ -12441,6 +12441,9 @@ int main(int argc, char** argv) {
                     int64_t prompt_pos = 0;        // (prompt tokens read so far: sliced across rounds, the last token stays pending)
                     bool prompt_began = false;     // (reset_row + clone begin_request done)
                     bool prompt_taps = true;       // (clone priming usable for this request)
+                    bool prompt_chunked = false;   // (this request's prompt reads via the chunked Prefill module)
+                    bool prompt_chunk_decided = false;   // (chunked attempt settled: on, or verify-window fallback)
+                    int prompt_defer = 0;        // (rounds waited for a prefill module to fit, before reading any token)
                     Clock::time_point t_prompt_start;   // (first slice: the PP progress clock)
                     int64_t prompt_tokens = 0;     // (the prompt's size, kept for DONE after prompt.clear())
                     std::chrono::steady_clock::time_point t_admit, t_prompt;   // (DONE's prompt/decode times)
@@ -12466,6 +12469,45 @@ int main(int argc, char** argv) {
                 uint64_t rows_restore_bytes = 0;   // (bytes lent by failed promotions, reclaimed with the next successful row's release)
                 bool rows_changed_since_park = true;   // (a row finished/ freed: worth retrying a parked GEN)
                 std::function<bool()> promote_row;   // (assigned after the adapt lambdas below)
+                // (chunked-prefill prompt modules, one per row currently reading a prompt: created at a
+                // request's first slice and destroyed when its prompt completes - the single loop's
+                // lifecycle. At most 2 alive, and only when free VRAM covers the module plus margin;
+                // otherwise the request reads through verify windows instead)
+                const bool rows_chunked_on = !qm_prompt && native_pack &&
+                    !(std::getenv("MNTQ_ROWS_CHUNKED_PREFILL") &&
+                      std::atoi(std::getenv("MNTQ_ROWS_CHUNKED_PREFILL")) == 0);
+                // (the module's chunk is chosen at creation as the largest of {2048, 1024, 512} whose
+                // bytes_needed fits free VRAM + 256 MiB margin - the same routine and chunk the
+                // single loop uses (1024 auto on an 8 GB card, ~1690 tok/s measured); a 512 layout
+                // measured 12x slower, so it is only the last resort. Per round, a reading row runs
+                // the REST of its prompt in one run() call when no other row is decoding, and a
+                // bounded slice (MNTQ_ROWS_PROMPT_SLICE tokens, default 2048; 0 = always whole) while
+                // another row decodes, so the fast path stays non-blocking)
+                const int64_t rows_slice_tokens = std::getenv("MNTQ_ROWS_PROMPT_SLICE")
+                    ? std::atoll(std::getenv("MNTQ_ROWS_PROMPT_SLICE")) : 2048;
+                if (rows_chunked_on)
+                    std::fprintf(stderr, "mntq serve rows: chunked prompt prefill on (module chunk adapts "
+                                         "512..2048 to free VRAM; interleave slice %lld tokens)\n",
+                                 (long long) rows_slice_tokens);
+                std::vector<std::unique_ptr<strata::prefill::Prefill>> row_prefill((size_t) n_rows);
+                int rows_prefill_alive = 0;
+                std::vector<uint64_t> rows_module_lent((size_t) n_rows, 0);   // (cache bytes lent to fund each row's module)
+                std::function<void()> rows_refill_lent;   // (assigned with the adapt lambdas below)
+                auto destroy_row_prefill = [&](int row) {
+                    if (row < 0 || row >= (int) row_prefill.size()) return;
+                    if (row_prefill[(size_t) row]) {
+                        row_prefill[(size_t) row]->clear_taps();
+                        row_prefill[(size_t) row].reset();
+                        --rows_prefill_alive;
+                    }
+                    if (rows_module_lent[(size_t) row] > 0) {
+                        uint64_t g2 = 0;
+                        std::string e2;
+                        xcache.reclaim_bytes(rows_module_lent[(size_t) row], g2, e2);
+                        rows_module_lent[(size_t) row] = 0;
+                        if (rows_refill_lent) rows_refill_lent();
+                    }
+                };
                 const int rows_idle_timeout_s = std::getenv("MNTQ_ROWS_IDLE_S")
                     ? std::atoi(std::getenv("MNTQ_ROWS_IDLE_S")) : 30;   // (0 = never release)
                 auto row_of = [&](int rid) -> RowReq* {
@@ -12486,6 +12528,7 @@ int main(int argc, char** argv) {
                                 (long long) r.draft_accepted, (long long) r.draft_offered);
                     r.active = false;
                     free_rows.push_back(r.row);
+                    destroy_row_prefill(r.row);
                     rows_changed_since_park = true;
                     if (r.row >= 0 && r.row < n_rows) row_idle_since[(size_t) r.row] = now;
                 };
@@ -12615,7 +12658,7 @@ int main(int argc, char** argv) {
                     if (d_res != nullptr)
                         cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
                 };
-                auto refill_lent_rows = [&]() -> bool {
+                rows_refill_lent = [&]() -> bool {
                     if (rows_lent.empty()) return true;
                     const uint64_t frontier = xcache.lent() ? xcache.lent_from() : (uint64_t) xcache.bytes();
                     const uint8_t* base = xcache.device_slot(0);
@@ -12877,9 +12920,9 @@ int main(int argc, char** argv) {
                 // the same experts, no extra cache churn. The slice is a whole number of prompt windows
                 // (min 64 tokens); MNTQ_ROWS_PROMPT_SLICE overrides it in tokens (0 = read whole).
                 const int64_t prompt_slice_w = std::max<int64_t>(1, o.prompt_window);
-                const int64_t prompt_slice = std::getenv("MNTQ_ROWS_PROMPT_SLICE")
-                    ? (int64_t) std::atoll(std::getenv("MNTQ_ROWS_PROMPT_SLICE"))
-                    : ((std::max<int64_t>(prompt_slice_w, 64) + prompt_slice_w - 1) / prompt_slice_w) * prompt_slice_w;
+                const int64_t prompt_slice =
+                    ((std::max<int64_t>(prompt_slice_w, 64) + prompt_slice_w - 1) / prompt_slice_w) * prompt_slice_w;
+                std::vector<int64_t> pf_toks;   // (the chunked path's token scratch, main thread only)
                 auto read_prompt_slice = [&](RowReq& r, Drive& drv, std::string& e) -> bool {
                     const int row = r.row;
                     drv.d.plan = rows.verifier(row).plan_sink();
@@ -12889,20 +12932,169 @@ int main(int argc, char** argv) {
                         r.t_prompt_start = Clock::now();
                         if (!rows.reset_row(row, main_cs, e)) return false;
                         df = row_df2.size() > (size_t) row && row_df2[(size_t) row] ? row_df2[(size_t) row].get() : nullptr;
-                        if (df) {
-                            bool cold = false;
-                            if (!df->begin_request(r.prompt.data(), (int64_t) r.prompt.size(), 0, &cold)) {
-                                std::fprintf(stderr, "mntq serve rows: row %d's drafter begin_request "
-                                                     "failed (%s) - no drafting for it\n", row, e.c_str());
-                                r.prompt_taps = false;
+                        bool cold = false;
+                        if (df && !df->begin_request(r.prompt.data(), (int64_t) r.prompt.size(), 0, &cold)) {
+                            std::fprintf(stderr, "mntq serve rows: row %d's drafter begin_request "
+                                                 "failed (%s) - no drafting for it\n", row, e.c_str());
+                            r.prompt_taps = false;
+                        }
+                    }
+                    if (rows_chunked_on && !r.prompt_chunked && !r.prompt_chunk_decided) {
+                        const int64_t total_all = (int64_t) r.prompt.size() - 1;
+                        if (total_all < 1024) {
+                            r.prompt_chunk_decided = true;   // (verify windows read a short prompt in under a second)
+                        } else if (rows_prefill_alive >= 2) {
+                            if (++r.prompt_defer >= 20) {
+                                r.prompt_chunk_decided = true;
+                                std::fprintf(stderr, "mntq serve rows: row %d chunked prefill unavailable (2 modules alive) - verify-window reads\n", row);
+                            } else {
+                                return true;   // (retry next round, before any token is read)
+                            }
+                        } else {
+                            size_t free_now = 0, total_now = 0;
+                            cudaMemGetInfo(&free_now, &total_now);
+                            const bool can_lend = rows_lazy && xcache.lendable();
+                            const uint64_t frontier0 = xcache.lent() ? xcache.lent_from() : (uint64_t) xcache.bytes();
+                            const uint64_t lendable = can_lend && frontier0 > rows_keep_bytes ? frontier0 - rows_keep_bytes : 0;
+                            int64_t chunk_pick = 0;
+                            uint64_t pick_bytes = 0;
+                            for (const int64_t cand : {2048, 1024, 512}) {
+                                const uint64_t need_b = strata::prefill::Prefill::bytes_needed(g, rows.state(row), cand);
+                                if ((uint64_t) free_now + lendable >= need_b + (128ull << 20)) { chunk_pick = cand; pick_bytes = need_b; break; }
+                            }
+                            if (chunk_pick == 0) {
+                                if (++r.prompt_defer < 20) return true;
+                                r.prompt_chunk_decided = true;
+                                std::fprintf(stderr, "mntq serve rows: row %d chunked prefill unavailable (no layout fits, even lent) - verify-window reads\n", row);
+                            } else {
+                                // (fund the shortfall from the cache tail down to the rows floor - the
+                                // promotion lend, reclaimed when this module is destroyed)
+                                uint64_t lend_new = 0;
+                                if ((uint64_t) free_now < pick_bytes + (128ull << 20)) {
+                                    const uint64_t shortfall = pick_bytes + (128ull << 20) - free_now;
+                                    if (rows_adapt) apply_rows_pending(true);
+                                    const uint64_t unmapped_before = xcache.lent() ? (uint64_t) xcache.bytes() - xcache.lent_from() : 0;
+                                    uint64_t given = 0, from = 0;
+                                    std::string lerr;
+                                    if (xcache.lend_tail(unmapped_before + shortfall, rows_keep_bytes, from, given, lerr)) {
+                                        const uint64_t unmapped_after = xcache.lent() ? (uint64_t) xcache.bytes() - xcache.lent_from() : 0;
+                                        lend_new = unmapped_after > unmapped_before ? unmapped_after - unmapped_before : 0;
+                                        if (lend_new > 0) {
+                                            const uint64_t frontier = xcache.lent_from();
+                                            const uint8_t* base = xcache.device_slot(0);
+                                            int32_t first = 0;
+                                            while (first < (int32_t) xcache.slots() &&
+                                                   (first + 1 < (int32_t) xcache.slots()
+                                                        ? (uint64_t) (xcache.device_slot(first + 1) - base)
+                                                        : (uint64_t) xcache.bytes()) <= frontier)
+                                                ++first;
+                                            for (size_t i = 0; i < host_res.size(); ++i)
+                                                if (host_res[i] >= first) {
+                                                    rows_lent.emplace_back((int32_t) i, host_res[i]);
+                                                    host_res[i] = strata::core::kNotResident;
+                                                }
+                                            rows_res_upload();
+                                            rows_module_lent[(size_t) row] = lend_new;
+                                        }
+                                    } else {
+                                        std::fprintf(stderr, "mntq serve rows: lending for row %d's prefill module failed (%s)\n", row, lerr.c_str());
+                                    }
+                                }
+                                for (int64_t cand = chunk_pick; cand >= 512 && !r.prompt_chunked; cand /= 2) {
+                                    auto m = std::make_unique<strata::prefill::Prefill>();
+                                    std::string ie;
+                                    if (!m->init(wt, g, rows.state(row), srcp, &xcache,
+                                                 host_res.empty() ? nullptr : host_res.data(),
+                                                 cand, main_cs, ie)) {
+                                        std::fprintf(stderr, "mntq serve rows: row %d chunked prefill init at %lld failed (%s) - trying smaller\n", row, (long long) cand, ie.c_str());
+                                        continue;
+                                    }
+                                    chunk_pick = cand;
+                                    pick_bytes = strata::prefill::Prefill::bytes_needed(g, rows.state(row), cand);
+                                    m->should_stop = [&]() { return stop_req.load(); };
+                                    m->on_chunk = [&r](const float*, int64_t T, int64_t p0, std::string&) -> bool {
+                                        const int64_t done = std::min<int64_t>(p0 + T, (int64_t) r.prompt.size() - 1);
+                                        const double ms = std::chrono::duration<double, std::milli>(
+                                            Clock::now() - r.t_prompt_start).count();
+                                        std::printf("PP %d %lld %lld %.1f %.1f 0\n", r.rid, (long long) done,
+                                                    (long long) r.prompt.size() - 1, ms,
+                                                    ms > 0 ? 1000.0 * (double) done / ms : 0.0);
+                                        strata::core::progress_beat();
+                                        return true;
+                                    };
+                                    df = r.prompt_taps && row_df2.size() > (size_t) row && row_df2[(size_t) row]
+                                        ? row_df2[(size_t) row].get() : nullptr;
+                                    if (df && rows_want_df2) {
+#if defined(STRATA_HAVE_DFLASH2)
+                                        m->set_taps(df2pak.tap_layers(), 0, 2048, df2pak_block_input);
+                                        m->on_taps = [df, &r](const float* taps, int64_t trows, int64_t p0,
+                                                            std::string& ee) -> bool {
+                                            if (p0 >= 0 && p0 + trows <= (int64_t) r.prompt.size())
+                                                df->note_rows(r.prompt.data() + p0, trows, p0);
+                                            return df->context(taps, trows, p0, ee);
+                                        };
+#endif
+                                    }
+                                    row_prefill[(size_t) row] = std::move(m);
+                                    ++rows_prefill_alive;
+                                    r.prompt_chunked = true;
+                                    r.prompt_chunk_decided = true;
+                                    std::fprintf(stderr, "mntq serve rows: row %d reads its prompt via chunked prefill (%lld-token module, %llu MiB, %llu MiB lent)\n", row,
+                                                 (long long) chunk_pick, (unsigned long long) (pick_bytes >> 20),
+                                                 (unsigned long long) (lend_new >> 20));
+                                }
+                                if (!r.prompt_chunked) {
+                                    r.prompt_chunk_decided = true;
+                                    if (rows_module_lent[(size_t) row] > 0) {
+                                        uint64_t g2 = 0;
+                                        std::string e2;
+                                        xcache.reclaim_bytes(rows_module_lent[(size_t) row], g2, e2);
+                                        rows_module_lent[(size_t) row] = 0;
+                                        if (rows_refill_lent) rows_refill_lent();
+                                    }
+                                    std::fprintf(stderr, "mntq serve rows: row %d chunked prefill unavailable (all layouts failed init) - verify-window reads\n", row);
+                                }
                             }
                         }
                     }
-                    df = r.prompt_taps && row_df2.size() > (size_t) row && row_df2[(size_t) row]
-                        ? row_df2[(size_t) row].get() : nullptr;
                     const int64_t total = (int64_t) r.prompt.size() - 1;
                     const int64_t remain = total - r.prompt_pos;
                     if (remain <= 0) return true;
+                    if (r.prompt_chunked && row_prefill[(size_t) row]) {
+                        auto* m = row_prefill[(size_t) row].get();
+                        bool others_decoding = false;
+                        for (const auto& o2 : reqs)
+                            if (&o2 != &r && o2.active && o2.prompt_read) others_decoding = true;
+                        // (a 512-layout module runs ~130 tok/s: slice it by its own chunk so a round
+                        // never stalls the decoding rows for ~15 s; >=1024 layouts take the full slice)
+                        const int64_t slice_cap = m->chunk() >= 1024 ? rows_slice_tokens : m->chunk();
+                        const int64_t n = (others_decoding && slice_cap > 0)
+                            ? std::min<int64_t>(slice_cap, remain) : remain;
+                        pf_toks.resize((size_t) n);
+                        for (int64_t i = 0; i < n; ++i) pf_toks[(size_t) i] = r.prompt[(size_t) (r.prompt_pos + i)];
+                        const bool ok = guarded([&]() { return m->run(pf_toks.data(), n, r.prompt_pos, e); }, e);
+                        if (!ok) {
+                            if (e == "cancelled") return false;
+                            // (a mid-prompt failure (e.g. a lazy allocation on a full card) leaves the
+                            // chunk's state half-applied: discard the module, reset the row, and re-read
+                            // from position 0 through verify windows - slow, but exactly correct)
+                            std::fprintf(stderr, "mntq serve rows: row %d chunked prefill failed (%s) at %lld "
+                                                 "tokens - re-reading via verify windows\n", row, e.c_str(),
+                                         (long long) r.prompt_pos);
+                            destroy_row_prefill(row);
+                            r.prompt_chunked = false;
+                            r.prompt_pos = 0;
+                            std::string e2;
+                            if (!rows.reset_row(row, main_cs, e2)) { e = e2; return false; }
+                            e.clear();
+                            return true;
+                        }
+                        r.prompt_pos += n;
+                        strata::core::progress_beat();
+                        return true;
+                    }
+                    df = r.prompt_taps && row_df2.size() > (size_t) row && row_df2[(size_t) row]
+                        ? row_df2[(size_t) row].get() : nullptr;
                     const int64_t n = prompt_slice > 0 ? std::min<int64_t>(prompt_slice, remain) : remain;
                     const bool ok = df ? rows.read_prompt_taps(row, r.prompt.data() + r.prompt_pos, n, r.prompt_pos,
                                                                &drive_pool_multi, &drv, df, e)
@@ -12972,42 +13164,19 @@ int main(int argc, char** argv) {
                         std::vector<size_t> unread;
                         for (size_t ri = 0; ri < reqs.size(); ++ri)
                             if (reqs[ri].active && !reqs[ri].prompt_read) unread.push_back(ri);
-                        if (!unread.empty()) {
-                            if (rows_conc) {
-                                std::vector<std::thread> rth;
-                                std::vector<std::string> rerr(unread.size());
-                                for (size_t k = 0; k < unread.size(); ++k) {
-                                    rth.emplace_back([&, k]() {
-                                        RowReq& r = reqs[unread[k]];
-                                        if (!read_prompt_slice(r, row_drives[(size_t) r.row], rerr[k]) && rerr[k].empty())
-                                            rerr[k] = "prompt read failed";
-                                    });
-                                }
-                                for (auto& t : rth) t.join();
-                                for (size_t k = 0; k < unread.size(); ++k) {
-                                    RowReq& r = reqs[unread[k]];
-                                    if (!rerr[k].empty()) {
-                                        std::printf("ERR %d %s\n", r.rid, rerr[k].c_str());
-                                        r.finish = "stop";
-                                        finish_row(r);
-                                        continue;
-                                    }
-                                    emit_prompt_pp(r);
-                                    prompt_slice_done(r);
-                                }
-                            } else {
-                                for (size_t ri : unread) {
-                                    RowReq& r = reqs[ri];
-                                    if (!read_prompt_slice(r, drive, err)) {
-                                        std::printf("ERR %d %s\n", r.rid, err.c_str());
-                                        r.finish = "stop";
-                                        finish_row(r);
-                                        continue;
-                                    }
-                                    emit_prompt_pp(r);
-                                    prompt_slice_done(r);
-                                }
+                        // (slices run on this thread: the chunked module is per-row state, and the pool
+                        // serialized the slices anyway - decode threads still fork-join below)
+                        for (size_t ri : unread) {
+                            RowReq& r = reqs[ri];
+                            if (!read_prompt_slice(r, drive, err)) {
+                                std::printf("ERR %d %s\n", r.rid, err.c_str());
+                                r.finish = "stop";
+                                finish_row(r);
+                                continue;
                             }
+                            emit_prompt_pp(r);
+                            prompt_slice_done(r);
+                            if (r.prompt_read) destroy_row_prefill(r.row);   // (the module's job is done)
                         }
                     }
                     if (rows_conc) {
@@ -13058,6 +13227,7 @@ int main(int argc, char** argv) {
                         const auto since = row_idle_since[(size_t) tail];
                         if (!tail_busy && since.time_since_epoch().count() &&
                             std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - since).count() >= rows_idle_timeout_s) {
+                            destroy_row_prefill(tail);
                             if (row_df2.size() > (size_t) tail) row_df2.resize((size_t) tail);
                             while ((int) row_ple_host.size() > tail) row_ple_host.pop_back();
                             while ((int) row_ple_dev.size() > 2 * tail) {
@@ -13077,7 +13247,7 @@ int main(int argc, char** argv) {
                                 std::fprintf(stderr, "mntq serve rows: idle row %d released, cache reclaim failed (%s) - retrying\n",
                                              tail, rerr.c_str());
                             } else {
-                                refill_lent_rows();
+                                rows_refill_lent();
                                 std::fprintf(stderr, "mntq serve rows: released idle row %d (reclaimed %llu MiB of "
                                                      "cache tail, %zu lent experts still out)\n", tail,
                                              (unsigned long long) (rgiven >> 20), rows_lent.size());
@@ -13097,7 +13267,7 @@ int main(int argc, char** argv) {
                             uint64_t rgiven = 0;
                             if (xcache.reclaim_bytes(rows_restore_bytes, rgiven, rerr)) {
                                 rows_restore_bytes -= rgiven;
-                                refill_lent_rows();
+                                rows_refill_lent();
                                 std::fprintf(stderr, "mntq serve rows: reclaimed %llu MiB lent by failed promotions "
                                                      "(%zu lent experts still out)\n",
                                              (unsigned long long) (rgiven >> 20), rows_lent.size());
