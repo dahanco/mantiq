@@ -12561,6 +12561,16 @@ int main(int argc, char** argv) {
                         else if (key == "top_k") sp.top_k = std::atoi(val);
                         else if (key == "seed") sp.seed = std::strtoull(val, nullptr, 10);
                     }
+                    if (sp.seed == 0) {
+                        // (no seed forwarded - the server sends one only when the client/config sets it:
+                        // fresh per request, exactly as both single-loop serve paths seed theirs. A
+                        // fixed 0 here made every sampled rows request replay Philox(0, pos) and emit
+                        // character-identical text)
+                        static std::atomic<uint64_t> seed_mix{0};
+                        const uint64_t c = seed_mix.fetch_add(0x9E3779B97F4A7C15ull, std::memory_order_relaxed);
+                        sp.seed = (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count() ^ c;
+                        if (sp.seed == 0) sp.seed = c | 1ull;
+                    }
                     std::vector<int64_t> ids;
                     std::string perr;
                     if (cap < 1 || endp == nullptr || !parse_i64_list(endp, ids, perr) || ids.empty() ||
