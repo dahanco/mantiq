@@ -12476,6 +12476,8 @@ int main(int argc, char** argv) {
                     bool valid = false;
                 };
                 std::vector<RowLive> row_live((size_t) n_rows);
+                std::vector<std::vector<ConvCheckpoint>> row_ckpts((size_t) n_rows);   // (per-row boundary checkpoints)
+                uint64_t row_ckpt_seq = 0;
                 std::vector<std::string> pending_gens;
                 std::vector<std::pair<int32_t, int32_t>> rows_lent;
                 std::vector<uint64_t> rows_lent_bytes;
@@ -12619,8 +12621,58 @@ int main(int argc, char** argv) {
                         std::fflush(stdout);
                         return -1;
                     }
-                    const int row = free_rows.back();
-                    free_rows.pop_back();
+                    // (row affinity: the recency stack alone lets a side request steal the row holding a
+                    // conversation's retained prefix - destroying it - and the continuation then lands
+                    // on the wrong row and re-reads everything. Prefer the free row whose retained
+                    // stream / checkpoints match this prompt longest. A non-matching prompt spends a
+                    // row with no valuable retained prefix; if every free row holds one, promote a
+                    // fresh row instead of overwriting it (the side request pays the promotion stall,
+                    // the conversation keeps its prefix))
+                    int row = free_rows.back();
+                    {
+                        const int64_t plen = (int64_t) ids.size();
+                        int64_t best_score = 0;
+                        size_t best_pos = free_rows.size() - 1;
+                        for (size_t i = 0; i < free_rows.size(); ++i) {
+                            const int rr = free_rows[i];
+                            int64_t score = 0;
+                            const auto& liv = row_live[(size_t) rr];
+                            if (liv.valid) {
+                                const int64_t lim = std::min<int64_t>((int64_t) liv.ids.size(), plen);
+                                int64_t j = 0;
+                                while (j < lim && liv.ids[(size_t) j] == ids[(size_t) j]) ++j;
+                                if (j == (int64_t) liv.ids.size()) score = std::max(score, j);   // (exact live extension)
+                            }
+                            for (const auto& c : row_ckpts[(size_t) rr]) {
+                                const int64_t len = (int64_t) c.ids.size();
+                                if (len >= 1024 && len <= plen &&
+                                    std::equal(c.ids.begin(), c.ids.end(), ids.begin()))
+                                    score = std::max(score, len);
+                            }
+                            if (score > best_score) { best_score = score; best_pos = i; }
+                            if (std::getenv("STRATA_ROWS_LIVE_DEBUG") != nullptr)
+                                std::fprintf(stderr, "mntq serve rows: affinity rid=%d row %d score %lld (liv %zu valid=%d ckpts %zu)\n",
+                                             rid, rr, (long long) score, liv.ids.size(), (int) liv.valid,
+                                             row_ckpts[(size_t) rr].size());
+                        }
+                        auto row_valuable = [&](int rr) {
+                            const auto& liv = row_live[(size_t) rr];
+                            return liv.valid && (int64_t) liv.ids.size() >= 4096;
+                        };
+                        if (best_score > 0) {
+                            row = free_rows[best_pos];
+                        } else {
+                            row = -1;
+                            for (size_t i = free_rows.size(); i-- > 0;)
+                                if (!row_valuable(free_rows[i])) { row = free_rows[i]; best_pos = i; break; }
+                            if (row < 0 && rows_lazy && promote_row && promote_row()) {
+                                row = free_rows.back();   // (the promoted row, appended last)
+                                best_pos = free_rows.size() - 1;
+                            }
+                            if (row < 0) { row = free_rows.back(); best_pos = free_rows.size() - 1; }
+                        }
+                        free_rows.erase(free_rows.begin() + (ptrdiff_t) best_pos);
+                    }
                     if (row >= 0 && row < n_rows) row_idle_since[(size_t) row] = {};
                     std::vector<int32_t> ids32(ids.size());
                     for (size_t i = 0; i < ids.size(); ++i) ids32[i] = (int32_t) ids[i];
@@ -12971,8 +13023,6 @@ int main(int argc, char** argv) {
                 // prefix cannot roll back - but the checkpoint at the last matching boundary can:
                 // restore it, keep the KV cells below it (still resident, untouched), read the delta.
                 // Works under KV streaming too, where snapshots are unavailable)
-                std::vector<std::vector<ConvCheckpoint>> row_ckpts((size_t) n_rows);
-                uint64_t row_ckpt_seq = 0;
                 auto capture_row_ckpt = [&](RowReq& r) {
                     const int64_t L = r.prompt_pos;
                     if (L < 4096) return;
