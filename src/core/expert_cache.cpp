@@ -692,6 +692,16 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert, const int32_t* protect
     return victim;
 }
 
+bool ExpertCache::release_resident(int64_t layer, int32_t expert, int32_t slot) {
+    if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_ || slot < 0 || slot >= slots_)
+        return false;
+    const size_t at = (size_t) (layer * n_expert_ + expert);
+    if (residency_[at] != slot) return false;
+    residency_[at] = kNotResident;
+    if (slot_owner_[(size_t) slot] == (int32_t) at) slot_owner_[(size_t) slot] = -1;
+    return true;
+}
+
 bool ExpertCache::swap_resident(int64_t layer, int32_t out_expert, int32_t in_expert, int32_t slot) {
     if (layer < 0 || layer >= n_layers_ || out_expert < 0 || out_expert >= n_expert_ || in_expert < 0 ||
         in_expert >= n_expert_ || slot < 0 || slot >= slots_)

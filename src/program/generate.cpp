@@ -12762,11 +12762,27 @@ int main(int argc, char** argv) {
                     }
                 }
                 const bool rows_adapt = rows_adapt_stream != nullptr;
+                auto slot_is_lent = [&](int32_t slot, int64_t idx) -> bool {
+                    if (!xcache.lent() || slot < 0) return false;
+                    const uint8_t* base = xcache.device_slot(0);
+                    const int64_t layer = idx / g.n_expert;
+                    const uint64_t end = (uint64_t) (((slot + 1 < xcache.slots()) ? xcache.device_slot(slot + 1)
+                        : xcache.device_slot(slot) + strata::kernels::cpu::expert_layout().blob_bytes(layer)) - base);
+                    return end > xcache.lent_from();
+                };
                 auto apply_rows_pending = [&](bool wait) {
                     if (rows_pending.empty()) return;
                     if (wait) cudaEventSynchronize(rows_adapt_ev);
                     else if (cudaEventQuery(rows_adapt_ev) != cudaSuccess) return;
-                    for (const auto& [idx, slot] : rows_pending) host_res[(size_t) idx] = slot;
+                    for (const auto& [idx, slot] : rows_pending) {
+                        if (slot_is_lent(slot, idx)) {
+                            // (the slot was lent after the swap queued: un-claim it in both tables
+                            // instead of marking it resident in unmapped memory)
+                            xcache.release_resident(idx / g.n_expert, (int32_t) (idx % g.n_expert), slot);
+                            continue;
+                        }
+                        host_res[(size_t) idx] = slot;
+                    }
                     rows_pending.clear();
                     if (d_res != nullptr)
                         cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
@@ -12962,13 +12978,24 @@ int main(int argc, char** argv) {
                         const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
                         const int32_t slot = host_res[out];
                         const uint8_t* b = srcp->blob(s.layer, s.in);
-                        if (slot < 0 || b == nullptr ||
-                            cudaMemcpyAsync(xcache.device_slot(slot), b,
+                        if (slot < 0 || b == nullptr) continue;
+                        if (slot_is_lent(slot, (int64_t) out)) continue;          // (unmapped right now)
+                        if (xcache.slot_of(s.layer, s.out) != slot) continue;    // (tables disagree: never copy under a live victim)
+                        // (swap the tables FIRST, then copy: if the copy cannot queue, roll the tables
+                        // back - the previous order queued the copy before the residency swap, so a
+                        // failed swap left new contents under the still-resident victim, and aborted
+                        // every later batch on the same swap)
+                        if (!xcache.swap_resident(s.layer, s.out, s.in, slot)) continue;
+                        const cudaError_t me = cudaMemcpyAsync(xcache.device_slot(slot), b,
                                             (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer),
-                                            cudaMemcpyHostToDevice, rows_adapt_stream) != cudaSuccess ||
-                            !xcache.swap_resident(s.layer, s.out, s.in, slot)) {
-                            std::fprintf(stderr, "mntq serve rows: an adaptive refill failed\n");
-                            return;
+                                            cudaMemcpyHostToDevice, rows_adapt_stream);
+                        if (me != cudaSuccess) {
+                            xcache.swap_resident(s.layer, s.in, s.out, slot);   // (roll back)
+                            static std::atomic<int> shown{0};
+                            if (shown.fetch_add(1) < 5)
+                                std::fprintf(stderr, "mntq serve rows: adaptive refill copy failed (%s) slot=%d\n",
+                                             cudaGetErrorString(me), slot);
+                            continue;
                         }
                         host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
                         rows_pending.emplace_back((int32_t) in, slot);  // resident once the copy has landed

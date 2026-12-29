@@ -173,6 +173,8 @@ public:
     /// it just sends the next route to the CPU pool instead of back to the model file.  Returns false if the
     /// slot is not owned by `out_expert`, so a stale swap cannot silently corrupt the residency table.
     bool swap_resident(int64_t layer, int32_t out_expert, int32_t in_expert, int32_t slot);
+    /// Undo a residency claim (the reverse swap): clears `expert`'s residency if it still owns `slot`.
+    bool release_resident(int64_t layer, int32_t expert, int32_t slot);
 
     /// **R4.2g: GIVE EACH LAYER ITS OWN SLOTS.  ROUND 328 MEASURED WHY THE GLOBAL FORM CANNOT WORK.**
     ///
