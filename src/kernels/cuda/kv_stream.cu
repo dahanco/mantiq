@@ -196,9 +196,14 @@ uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
                 : rows * (uint64_t) s.head_dim * 2 * 2;
 }
 
-void kv_stream_reset(const KvStreamMap& m, void* stream) {
+bool kv_stream_reset(const KvStreamMap& m, void* stream) {
     reset_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
-    check("reset");
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "kv_stream: reset launch failed: %s\n", cudaGetErrorString(e));
+        return false;
+    }
+    return true;
 }
 
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,

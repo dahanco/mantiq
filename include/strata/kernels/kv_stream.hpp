@@ -63,7 +63,9 @@ inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] o
 inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots * 4 * 5 + kKvCtlInts * 4; }
 
 /// Every block evicted: page table all -1, slots free, counters zero.
-void kv_stream_reset(const KvStreamMap& m, void* stream);
+/// False when the launch itself failed (e.g. no VRAM to launch into): the map was NOT reset, so the
+/// caller must treat the state as unusable rather than read stale mappings. Never exits the process.
+bool kv_stream_reset(const KvStreamMap& m, void* stream);
 
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call

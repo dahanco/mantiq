@@ -228,8 +228,7 @@ bool QwenRows::reset_row(int i, void* stream, std::string& err) {
         return false;
     }
     if (dev_ >= 0) cudaSetDevice(dev_);
-    session_zero(rows_[(size_t) i]->ss, *g_, nullptr, stream);
-    return true;
+    return session_zero(rows_[(size_t) i]->ss, *g_, nullptr, stream);
 }
 
 void QwenRows::free() {

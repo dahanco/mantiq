@@ -13050,7 +13050,7 @@ int main(int argc, char** argv) {
                 // prefix cannot roll back - but the checkpoint at the last matching boundary can:
                 // restore it, keep the KV cells below it (still resident, untouched), read the delta.
                 // Works under KV streaming too, where snapshots are unavailable)
-                auto capture_row_ckpt = [&](RowReq& r, int64_t L) {
+                auto capture_row_ckpt = [&](RowReq& r, int64_t L, void* sync_stream = nullptr) {
                     if (L < 1024) return;
                     auto& vec = row_ckpts[(size_t) r.row];
                     for (auto& c : vec)
@@ -13059,7 +13059,12 @@ int main(int argc, char** argv) {
                             c.used = ++row_ckpt_seq;
                             return;
                         }
-                    if (cudaDeviceSynchronize() != cudaSuccess) return;
+                    // (the chunked path writes this row's state on its module stream only, so syncing
+                    // that stream suffices there; verify-window reads use the verifier's own stream,
+                    // hence the device-wide sync when no stream is named)
+                    if (sync_stream ? cudaStreamSynchronize((cudaStream_t) sync_stream) != cudaSuccess
+                                    : cudaDeviceSynchronize() != cudaSuccess)
+                        return;
                     ConvCheckpoint c;
                     if (!checkpoint_save(c, rows.state(r.row), g)) return;
                     c.ids.assign(r.prompt.begin(), r.prompt.begin() + (ptrdiff_t) L);
@@ -13263,6 +13268,20 @@ int main(int argc, char** argv) {
                             if (!restored) restored = restore_row_snap(r);
                             if (!restored) {
                                 row_ckpts[(size_t) row].clear();
+                                if (rows_lazy && rows_restore_bytes > 0) {
+                                    // (bytes lent by failed promotions are still out: with VRAM this low
+                                    // the reset's KV-stream map launch can fail - reclaim them first)
+                                    size_t fb = 0, tb = 0;
+                                    cudaMemGetInfo(&fb, &tb);
+                                    if (fb < (256ull << 20)) {
+                                        uint64_t g2 = 0;
+                                        std::string e2;
+                                        if (xcache.reclaim_bytes(rows_restore_bytes, g2, e2)) {
+                                            rows_restore_bytes -= g2;
+                                            if (rows_refill_lent) rows_refill_lent();
+                                        }
+                                    }
+                                }
                                 if (!rows.reset_row(row, main_cs, e)) return false;
                             }
                         }
@@ -13347,7 +13366,7 @@ int main(int argc, char** argv) {
                                     chunk_pick = cand;
                                     pick_bytes = strata::prefill::Prefill::bytes_needed(g, rows.state(row), cand);
                                     m->should_stop = [&]() { return stop_req.load(); };
-                                    m->on_chunk = [&r, &capture_row_ckpt](const float*, int64_t T, int64_t p0, std::string&) -> bool {
+                                    m->on_chunk = [&r, &capture_row_ckpt, main_cs](const float*, int64_t T, int64_t p0, std::string&) -> bool {
                                         const int64_t done = std::min<int64_t>(p0 + T, (int64_t) r.prompt.size() - 1);
                                         const double ms = std::chrono::duration<double, std::milli>(
                                             Clock::now() - r.t_prompt_start).count();
@@ -13357,7 +13376,7 @@ int main(int argc, char** argv) {
                                                     (long long) r.prompt_reused);
                                         strata::core::progress_beat();
                                         if (done >= r.next_bound_at && done < (int64_t) r.prompt.size() - 1) {
-                                            capture_row_ckpt(r, done);
+                                            capture_row_ckpt(r, done, main_cs);
                                             r.next_bound_at = done + (done >= 4096 ? 2048 : 1024);
                                         }
                                         return true;
@@ -13519,11 +13538,11 @@ int main(int argc, char** argv) {
                             emit_prompt_pp(r);
                             if (r.prompt_pos >= (int64_t) r.prompt.size() - 1) {
                                 capture_row_snap(r);
-                                capture_row_ckpt(r, r.prompt_pos);
+                                capture_row_ckpt(r, r.prompt_pos, r.prompt_chunked ? main_cs : nullptr);
                                 if (r.live_prompt.empty()) r.live_prompt = r.prompt;
                             } else if (r.prompt_pos >= r.next_bound_at) {
                                 capture_row_snap(r);
-                                capture_row_ckpt(r, r.prompt_pos);
+                                capture_row_ckpt(r, r.prompt_pos, r.prompt_chunked ? main_cs : nullptr);
                                 r.next_bound_at = r.prompt_pos + (r.prompt_pos >= 4096 ? 2048 : 1024);
                             }
                             prompt_slice_done(r);

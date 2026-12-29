@@ -86,8 +86,17 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
     for (int64_t i = 0; i < g.n_qsa_layers(); ++i)
         if (qsa_state_init(g, max_cells, qp + (i == 0 ? 0 : first + (uint64_t) (i - 1) * rest), s.qsa_states[i],
-                           i == 0 ? nullptr : &s.qsa_states[0]) == 0)
+                           i == 0 ? nullptr : &s.qsa_states[0]) == 0) {
+            // (free the pinned host allocations of the layers built so far: abandoning a half-built
+            // session - a failed lazy row promotion - must not leak pinned RAM per attempt)
+            for (int64_t j = 0; j <= i; ++j) {
+                QsaState& q = s.qsa_states[j];
+                if (q.host_step) { cudaFreeHost(q.host_step); q.host_step = nullptr; }
+                if (q.host_pos) { cudaFreeHost(q.host_pos); q.host_pos = nullptr; }
+                if (q.host_base) { cudaFreeHost(q.host_base); q.host_base = nullptr; }
+            }
             return 0;
+        }
     qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
 
     s.moe_arena = take(moe_buffers_bytes(g, k));
@@ -101,7 +110,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     return used;
 }
 
-void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
+bool session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
     cudaStream_t cs = (cudaStream_t) stream;
     // the residual: `residual_streams()` copies of the one vector a caller hands in.  A real sequence's first
     // token is the embedding broadcast to every stream, which is the reference's own initial condition.  The
@@ -118,7 +127,8 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     // every GDN layer's recurrence and conv history
     cudaMemsetAsync(s.gdn_state, 0, (size_t) g.n_gdn_layers() * gdn_state_floats(g) * 4, cs);
     // and every QSA layer's cache and indexer
-    for (int64_t i = 0; i < g.n_qsa_layers(); ++i) qsa_state_zero(s.qsa_states[i], g, stream);
+    bool ok = true;
+    for (int64_t i = 0; i < g.n_qsa_layers(); ++i) ok = qsa_state_zero(s.qsa_states[i], g, stream) && ok;
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
     // convolve over rows belonging to a different sequence - the conv reads NG_HIST previous NORMALIZED rows,
     // so a stale one is a real contribution and not a zero.  The token window resets to `NG_HIST`-many nulls
@@ -128,6 +138,7 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;
+    return ok;
 }
 
 /// Sets `s.gdn.state`/`conv_state` for `layer`, which is what makes one layer's GDN state its own.  Shared by

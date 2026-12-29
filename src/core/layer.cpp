@@ -728,6 +728,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             return 0;
         }
         g_kv_host_bytes += bytes;
+        st.host_base = h;   // (the block to free if a later layer's pin fails and the session is abandoned)
         Cursor hc{d};
         if (st.kv_q4) {
             st.host.k_q4 = hc.take<uint8_t>(hrows * q4_row);
@@ -767,7 +768,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     return c.used;
 }
 
-void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
+bool qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
     const size_t rows = (size_t) st.n_slots * s.n_head_kv * s.page_size;
@@ -790,7 +791,8 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     // A streamed state starts over with nothing resident. Its host copy is not cleared (GBs over PCIe per new
     // conversation): no reader names a cell before this sequence has written it, and a block copied in whole
     // carries the unwritten cells past the end, which nothing reads.
-    if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream);
+    bool reset_ok = true;
+    if (st.kv_mode == 1) reset_ok = strata::kernels::kv_stream_reset(st.map, stream);
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
@@ -798,6 +800,7 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     // selection reads it as the pooled-row bound - left over from the previous conversation it would point
     // past this one's pooled rows (the first read in a process starts at 0 only by luck of the fresh allocation)
     if (st.idx_block_pos != nullptr) cudaMemsetAsync(st.idx_block_pos, 0, sizeof(int32_t), cs);
+    return reset_ok;
 }
 
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {

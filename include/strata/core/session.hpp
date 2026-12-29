@@ -80,8 +80,9 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
-/// from the reference's own `zeros()`.
-void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);
+/// from the reference's own `zeros()`. False when a streamed state's KV map could not be reset (the
+/// state is then NOT zeroed and must not be read).
+bool session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);
 
 /// One token: layers 0..47 in order, each a `block_layer`, and the residual is updated in place.
 ///
