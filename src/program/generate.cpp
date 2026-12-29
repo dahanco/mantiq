@@ -12443,7 +12443,7 @@ int main(int argc, char** argv) {
                     bool prompt_taps = true;       // (clone priming usable for this request)
                     bool prompt_chunked = false;   // (this request's prompt reads via the chunked Prefill module)
                     int64_t prompt_reused = 0;     // (tokens restored from a prefix snapshot, for the PP line)
-                    int64_t next_bound_at = 4096;  // (next prefix length at which to snapshot/checkpoint mid-read)
+                    int64_t next_bound_at = 1024;  // (next prefix length at which to snapshot/checkpoint mid-read)
                     std::vector<int32_t> live_prompt;    // (prompt kept after its read: the row's retained prefix)
                     std::vector<int32_t> produced_ids;   // (tokens emitted, for the retained prefix)
                     bool prompt_chunk_decided = false;   // (chunked attempt settled: on, or verify-window fallback)
@@ -12479,6 +12479,7 @@ int main(int argc, char** argv) {
                 std::vector<std::vector<ConvCheckpoint>> row_ckpts((size_t) n_rows);   // (per-row boundary checkpoints)
                 uint64_t row_ckpt_seq = 0;
                 std::vector<std::string> pending_gens;
+                std::unordered_map<int, Clock::time_point> park_since;   // (affinity parks: first parked at)
                 std::vector<std::pair<int32_t, int32_t>> rows_lent;
                 std::vector<uint64_t> rows_lent_bytes;
                 uint64_t rows_restore_bytes = 0;   // (bytes lent by failed promotions, reclaimed with the next successful row's release)
@@ -12502,7 +12503,7 @@ int main(int argc, char** argv) {
                     ? std::atoll(std::getenv("MNTQ_ROWS_PROMPT_SLICE")) : 2048;
                 if (rows_chunked_on)
                     std::fprintf(stderr, "mntq serve rows: chunked prompt prefill on (module chunk adapts "
-                                         "512..2048 to free VRAM; interleave slice %lld tokens)\n",
+                                         "512..1024 to free VRAM; interleave slice %lld tokens)\n",
                                  (long long) rows_slice_tokens);
                 std::vector<std::unique_ptr<strata::prefill::Prefill>> row_prefill((size_t) n_rows);
                 int rows_prefill_alive = 0;
@@ -12662,6 +12663,32 @@ int main(int argc, char** argv) {
                         if (best_score > 0) {
                             row = free_rows[best_pos];
                         } else {
+                            // (park-for-affinity: no free row matches, but a BUSY row's checkpoints match
+                            // strongly - its retained prefix is mid-generation and will be reusable the
+                            // moment it frees. Park briefly (<=3 s) and retry on drain instead of
+                            // re-reading the whole prompt on the wrong row)
+                            for (const auto& o2 : reqs) {
+                                if (!o2.active) continue;
+                                int64_t bscore = 0;
+                                for (const auto& c : row_ckpts[(size_t) o2.row]) {
+                                    const int64_t len = (int64_t) c.ids.size();
+                                    if (len >= 4096 && len <= plen &&
+                                        std::equal(c.ids.begin(), c.ids.end(), ids.begin()))
+                                        bscore = std::max(bscore, len);
+                                }
+                                if (bscore >= 4096) {
+                                    auto it = park_since.find(rid);
+                                    if (it == park_since.end()) {
+                                        park_since[rid] = Clock::now();
+                                        return 1;
+                                    }
+                                    if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            Clock::now() - it->second).count() < 3000)
+                                        return 1;
+                                    park_since.erase(it);   // (waited long enough: take the free row)
+                                    break;
+                                }
+                            }
                             row = -1;
                             for (size_t i = free_rows.size(); i-- > 0;)
                                 if (!row_valuable(free_rows[i])) { row = free_rows[i]; best_pos = i; break; }
@@ -13023,9 +13050,8 @@ int main(int argc, char** argv) {
                 // prefix cannot roll back - but the checkpoint at the last matching boundary can:
                 // restore it, keep the KV cells below it (still resident, untouched), read the delta.
                 // Works under KV streaming too, where snapshots are unavailable)
-                auto capture_row_ckpt = [&](RowReq& r) {
-                    const int64_t L = r.prompt_pos;
-                    if (L < 4096) return;
+                auto capture_row_ckpt = [&](RowReq& r, int64_t L) {
+                    if (L < 1024) return;
                     auto& vec = row_ckpts[(size_t) r.row];
                     for (auto& c : vec)
                         if ((int64_t) c.ids.size() == L &&
@@ -13039,7 +13065,7 @@ int main(int argc, char** argv) {
                     c.ids.assign(r.prompt.begin(), r.prompt.begin() + (ptrdiff_t) L);
                     c.used = ++row_ckpt_seq;
                     vec.push_back(std::move(c));
-                    while (vec.size() > 3) vec.erase(vec.begin());
+                    while (vec.size() > 8) vec.erase(vec.begin());
                     auto ckpt_bytes = [](const ConvCheckpoint& c2) {
                         return (int64_t) (c2.gdn.size() + c2.ple.size() + c2.tails.size());
                     };
@@ -13221,7 +13247,7 @@ int main(int argc, char** argv) {
                         }
                         if (!live_hit) {
                             auto& liv = row_live[(size_t) row];
-                            if (liv.valid && std::getenv("STRATA_ROWS_LIVE_DEBUG") != nullptr) {
+                            if (liv.valid && (int64_t) liv.ids.size() >= 1024) {
                                 int64_t common = 0;
                                 const int64_t lim = std::min<int64_t>((int64_t) liv.ids.size(), (int64_t) r.prompt.size());
                                 while (common < lim && liv.ids[(size_t) common] == r.prompt[(size_t) common]) ++common;
@@ -13267,7 +13293,7 @@ int main(int argc, char** argv) {
                             const uint64_t lendable = can_lend && frontier0 > rows_keep_bytes ? frontier0 - rows_keep_bytes : 0;
                             int64_t chunk_pick = 0;
                             uint64_t pick_bytes = 0;
-                            for (const int64_t cand : {2048, 1024, 512}) {
+                            for (const int64_t cand : {1024, 512}) {   // (1024 = the single loop's own auto chunk; its on_chunk granularity is also the checkpoint granularity)
                                 const uint64_t need_b = strata::prefill::Prefill::bytes_needed(g, rows.state(row), cand);
                                 if ((uint64_t) free_now + lendable >= need_b + (128ull << 20)) { chunk_pick = cand; pick_bytes = need_b; break; }
                             }
@@ -13321,7 +13347,7 @@ int main(int argc, char** argv) {
                                     chunk_pick = cand;
                                     pick_bytes = strata::prefill::Prefill::bytes_needed(g, rows.state(row), cand);
                                     m->should_stop = [&]() { return stop_req.load(); };
-                                    m->on_chunk = [&r](const float*, int64_t T, int64_t p0, std::string&) -> bool {
+                                    m->on_chunk = [&r, &capture_row_ckpt](const float*, int64_t T, int64_t p0, std::string&) -> bool {
                                         const int64_t done = std::min<int64_t>(p0 + T, (int64_t) r.prompt.size() - 1);
                                         const double ms = std::chrono::duration<double, std::milli>(
                                             Clock::now() - r.t_prompt_start).count();
@@ -13330,6 +13356,10 @@ int main(int argc, char** argv) {
                                                     ms > 0 ? 1000.0 * (double) done / ms : 0.0,
                                                     (long long) r.prompt_reused);
                                         strata::core::progress_beat();
+                                        if (done >= r.next_bound_at && done < (int64_t) r.prompt.size() - 1) {
+                                            capture_row_ckpt(r, done);
+                                            r.next_bound_at = done + (done >= 4096 ? 2048 : 1024);
+                                        }
                                         return true;
                                     };
                                     df = r.prompt_taps && row_df2.size() > (size_t) row && row_df2[(size_t) row]
@@ -13489,12 +13519,12 @@ int main(int argc, char** argv) {
                             emit_prompt_pp(r);
                             if (r.prompt_pos >= (int64_t) r.prompt.size() - 1) {
                                 capture_row_snap(r);
-                                capture_row_ckpt(r);
+                                capture_row_ckpt(r, r.prompt_pos);
                                 if (r.live_prompt.empty()) r.live_prompt = r.prompt;
                             } else if (r.prompt_pos >= r.next_bound_at) {
                                 capture_row_snap(r);
-                                capture_row_ckpt(r);
-                                r.next_bound_at = r.prompt_pos + 4096;
+                                capture_row_ckpt(r, r.prompt_pos);
+                                r.next_bound_at = r.prompt_pos + (r.prompt_pos >= 4096 ? 2048 : 1024);
                             }
                             prompt_slice_done(r);
                             if (r.prompt_read) destroy_row_prefill(r.row);   // (the module's job is done)
