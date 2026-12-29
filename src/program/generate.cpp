@@ -6416,6 +6416,7 @@ int main(int argc, char** argv) {
     int64_t rows_lazy_delta_mib = 0;
     uint64_t rows_voucher_bytes = 0;   // (one row's session + verifier + clone estimate: the lend quantum)
     uint64_t rows_keep_bytes = 0;      // (the lend floor in arena bytes, fixed at rows boot)
+    int64_t rows_prefill_reserved_mib = 0;   // (chunked-prefill module pre-funded in the autosizer, MiB)
     if (o.expert_cache < 0) {
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
@@ -6700,6 +6701,40 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "mntq generate: lazy rows: boot cache %lld slots, steady lend floor %lld slots, "
                                          "one row's voucher ~%lld MiB\n", (long long) slots, (long long) rows_base_slots,
                                  (long long) (rows_voucher_bytes >> 20));
+                    // (pre-fund ONE chunked-prefill module: without this, creation at first slice
+                    // measures live free VRAM and - with the cache lent to its floor under multi-row
+                    // pressure - no layout fits, so the request defers and falls back to verify-window
+                    // reads at ~50 tok/s. Reserving the module up front (shrinking boot cache and
+                    // floor alike, so promotion accounting stays consistent) makes the creation gate
+                    // a pure safety check. Floor-protected: the steady cache never drops below 512
+                    // slots for this charge (smaller cards reserve partially or not at all).
+                    // MNTQ_ROWS_PREFILL_MODULE_MB: unset = the 1024 layout's bytes_needed, 0 = off
+                    // (legacy deferral), N = cap the reservation at N MiB)
+                    const char* mod_env = std::getenv("MNTQ_ROWS_PREFILL_MODULE_MB");
+                    const int64_t mod_cap_mib = mod_env ? std::atoll(mod_env) : -1;
+                    if (mod_cap_mib != 0) {
+                        int64_t charge_mib = (int64_t) (strata::prefill::Prefill::bytes_needed(g, ss, 1024) >> 20);
+                        if (mod_cap_mib > 0) charge_mib = std::min(charge_mib, mod_cap_mib);
+                        int64_t delta = charge_mib * (1ll << 20) / blob;
+                        const int64_t floor_slots = 512;
+                        if (rows_base_slots > floor_slots)
+                            delta = std::min(delta, rows_base_slots - floor_slots);
+                        else
+                            delta = 0;
+                        if (delta > 0) {
+                            rows_prefill_reserved_mib = delta * blob >> 20;
+                            slots = std::max<int64_t>(8, slots - delta);
+                            rows_base_slots -= delta;
+                            std::fprintf(stderr, "mntq generate: chunked-prefill module pre-funded: reserved %lld MiB "
+                                                 "(boot cache -> %lld slots, lend floor -> %lld slots)\n",
+                                         (long long) rows_prefill_reserved_mib, (long long) slots,
+                                         (long long) rows_base_slots);
+                        } else {
+                            std::fprintf(stderr, "mntq generate: chunked-prefill module NOT pre-funded (steady cache "
+                                                 "%lld slots at/below the 512-slot floor protection)\n",
+                                         (long long) rows_base_slots);
+                        }
+                    }
                 }
             }
         }
@@ -13367,7 +13402,8 @@ int main(int argc, char** argv) {
                             if (chunk_pick == 0) {
                                 if (++r.prompt_defer < 20) return true;
                                 r.prompt_chunk_decided = true;
-                                std::fprintf(stderr, "mntq serve rows: row %d chunked prefill unavailable (no layout fits, even lent) - verify-window reads\n", row);
+                                std::fprintf(stderr, "mntq serve rows: row %d chunked prefill unavailable (no layout fits, even lent; pre-funded %lld MiB) - verify-window reads\n", row,
+                                             (long long) rows_prefill_reserved_mib);
                             } else {
                                 // (fund the shortfall from the cache tail down to the rows floor - the
                                 // promotion lend, reclaimed when this module is destroyed)
@@ -13446,9 +13482,10 @@ int main(int argc, char** argv) {
                                     ++rows_prefill_alive;
                                     r.prompt_chunked = true;
                                     r.prompt_chunk_decided = true;
-                                    std::fprintf(stderr, "mntq serve rows: row %d reads its prompt via chunked prefill (%lld-token module, %llu MiB, %llu MiB lent)\n", row,
+                                    std::fprintf(stderr, "mntq serve rows: row %d reads its prompt via chunked prefill (%lld-token module, %llu MiB, %llu MiB lent%s)\n", row,
                                                  (long long) chunk_pick, (unsigned long long) (pick_bytes >> 20),
-                                                 (unsigned long long) (lend_new >> 20));
+                                                 (unsigned long long) (lend_new >> 20),
+                                                 rows_prefill_reserved_mib > 0 ? ", pre-funded" : "");
                                 }
                                 if (!r.prompt_chunked) {
                                     r.prompt_chunk_decided = true;
