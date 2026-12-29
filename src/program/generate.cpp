@@ -13549,6 +13549,13 @@ int main(int argc, char** argv) {
                             if (r.prompt_read) destroy_row_prefill(r.row);   // (the module's job is done)
                         }
                     }
+                    // (while a row is still slicing its prompt, give decoding rows several steps per
+                    // slice: one step per ~2048-token slice starved them to single-digit tok/s for the
+                    // whole read; a short burst smooths it without changing the total work)
+                    bool any_slicing = false;
+                    for (const auto& r : reqs) any_slicing = any_slicing || (r.active && !r.prompt_read);
+                    const int decode_burst = any_slicing ? 4 : 1;
+                    for (int burst = 0; burst < decode_burst; ++burst) {
                     if (rows_conc) {
                         std::vector<std::thread> th;
                         std::vector<char> okv(reqs.size(), 0);
@@ -13583,6 +13590,10 @@ int main(int argc, char** argv) {
                             }
                         }
                     }
+                    bool any_ready = false;
+                    for (const auto& r : reqs) any_ready = any_ready || (r.active && r.prompt_read);
+                    if (!any_ready) break;
+                    }   // decode burst
                     if (rows_adapt) {
                         apply_rows_pending(false);
                         if (rows_pending.empty() && o.adapt_every > 0 && (rows_round + 1) % o.adapt_every == 0)
