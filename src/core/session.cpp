@@ -95,6 +95,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
                 if (q.host_pos) { cudaFreeHost(q.host_pos); q.host_pos = nullptr; }
                 if (q.host_base) { cudaFreeHost(q.host_base); q.host_base = nullptr; }
             }
+            (void) cudaGetLastError();   // (the failed pin's error must not surface at the next launch check)
             return 0;
         }
     qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);

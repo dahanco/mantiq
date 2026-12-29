@@ -102,6 +102,7 @@ bool QwenRows::add_row(const WeightTable& wt, const ModelGeometry& g, const Veri
     if (!tap_layers.empty()) r->ver.set_taps(tap_layers, tap_block_input);
     if (!r->ver.init(wt, g, r->ss, hits, head, max_t, err)) {
         cudaFree(r->arena);
+        (void) cudaGetLastError();   // (init's failure must not surface as a stale error at the next launch check)
         return false;   // (r dies here: its Verifier frees whatever init allocated)
     }
     rows_.push_back(std::move(r));

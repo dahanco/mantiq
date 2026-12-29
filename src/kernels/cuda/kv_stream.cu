@@ -197,6 +197,7 @@ uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
 }
 
 bool kv_stream_reset(const KvStreamMap& m, void* stream) {
+    (void) cudaGetLastError();   // (drop any stale error from an earlier failed allocation: only THIS launch counts)
     reset_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -214,6 +215,7 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
         std::fprintf(stderr, "kv_stream: a block's scale run must be a multiple of 16 bytes\n");
         std::exit(1);
     }
+    (void) cudaGetLastError();   // (see kv_stream_reset: never let a stale error fail this launch check)
     resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
     check("resolve");
     copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
@@ -221,6 +223,7 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
 }
 
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream) {
+    (void) cudaGetLastError();
     ring_kernel<<<64, 256, 0, (cudaStream_t) stream>>>(page_table, n_blocks, n_slots);
     check("ring table");
 }
@@ -241,6 +244,7 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
 void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
                         const QsaShapes& s, void* stream) {
     if (n_blocks <= 0) return;
+    (void) cudaGetLastError();
     const Runs r = runs_of(stage, host, fmt, s);
     for (int a = 0; a < r.n; ++a)
         if (cudaMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), cudaMemcpyDefault,
