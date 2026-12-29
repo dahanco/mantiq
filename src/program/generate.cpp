@@ -12438,6 +12438,10 @@ int main(int argc, char** argv) {
                     const char* finish = "length";
                     std::vector<int32_t> prompt;   // tokens whose prompt is not read yet
                     bool prompt_read = false;
+                    int64_t prompt_pos = 0;        // (prompt tokens read so far: sliced across rounds, the last token stays pending)
+                    bool prompt_began = false;     // (reset_row + clone begin_request done)
+                    bool prompt_taps = true;       // (clone priming usable for this request)
+                    Clock::time_point t_prompt_start;   // (first slice: the PP progress clock)
                     int64_t prompt_tokens = 0;     // (the prompt's size, kept for DONE after prompt.clear())
                     std::chrono::steady_clock::time_point t_admit, t_prompt;   // (DONE's prompt/decode times)
                     strata::kernels::SamplerParams sp;
@@ -12866,6 +12870,61 @@ int main(int argc, char** argv) {
                     }
                     return true;
                 };
+                // (sliced prompt reads: a long prompt (an agent harness's 15-30k tokens) reads a bounded
+                // slice per round instead of blocking every other row's decode for minutes at the
+                // fork-join barrier. read_prompt[_taps] is resumable by position and the row state
+                // persists between slices, so slicing changes only the scheduling - the same windows,
+                // the same experts, no extra cache churn. The slice is a whole number of prompt windows
+                // (min 64 tokens); MNTQ_ROWS_PROMPT_SLICE overrides it in tokens (0 = read whole).
+                const int64_t prompt_slice_w = std::max<int64_t>(1, o.prompt_window);
+                const int64_t prompt_slice = std::getenv("MNTQ_ROWS_PROMPT_SLICE")
+                    ? (int64_t) std::atoll(std::getenv("MNTQ_ROWS_PROMPT_SLICE"))
+                    : ((std::max<int64_t>(prompt_slice_w, 64) + prompt_slice_w - 1) / prompt_slice_w) * prompt_slice_w;
+                auto read_prompt_slice = [&](RowReq& r, Drive& drv, std::string& e) -> bool {
+                    const int row = r.row;
+                    drv.d.plan = rows.verifier(row).plan_sink();
+                    strata::core::Dflash2Drafter* df = nullptr;
+                    if (!r.prompt_began) {
+                        r.prompt_began = true;
+                        r.t_prompt_start = Clock::now();
+                        if (!rows.reset_row(row, main_cs, e)) return false;
+                        df = row_df2.size() > (size_t) row && row_df2[(size_t) row] ? row_df2[(size_t) row].get() : nullptr;
+                        if (df) {
+                            bool cold = false;
+                            if (!df->begin_request(r.prompt.data(), (int64_t) r.prompt.size(), 0, &cold)) {
+                                std::fprintf(stderr, "mntq serve rows: row %d's drafter begin_request "
+                                                     "failed (%s) - no drafting for it\n", row, e.c_str());
+                                r.prompt_taps = false;
+                            }
+                        }
+                    }
+                    df = r.prompt_taps && row_df2.size() > (size_t) row && row_df2[(size_t) row]
+                        ? row_df2[(size_t) row].get() : nullptr;
+                    const int64_t total = (int64_t) r.prompt.size() - 1;
+                    const int64_t remain = total - r.prompt_pos;
+                    if (remain <= 0) return true;
+                    const int64_t n = prompt_slice > 0 ? std::min<int64_t>(prompt_slice, remain) : remain;
+                    const bool ok = df ? rows.read_prompt_taps(row, r.prompt.data() + r.prompt_pos, n, r.prompt_pos,
+                                                               &drive_pool_multi, &drv, df, e)
+                                       : rows.read_prompt(row, r.prompt.data() + r.prompt_pos, n, r.prompt_pos,
+                                                          &drive_pool_multi, &drv, e);
+                    if (ok) r.prompt_pos += n;
+                    return ok;
+                };
+                auto emit_prompt_pp = [&](const RowReq& r) {
+                    // (the server's prompt-progress line, tagged by rid: read/total/ms/rate/reuse - also
+                    // the keep-alive that resets its 10 s wait during a long read)
+                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - r.t_prompt_start).count();
+                    const double rate = ms > 0 ? (double) r.prompt_pos * 1000.0 / ms : 0.0;
+                    std::printf("PP %d %lld %lld %.1f %.1f 0\n", r.rid, (long long) r.prompt_pos,
+                                (long long) r.prompt.size() - 1, ms, rate);
+                };
+                auto prompt_slice_done = [&](RowReq& r) {
+                    if (r.prompt_pos < (int64_t) r.prompt.size() - 1) return;
+                    r.prompt.clear();
+                    r.prompt_read = true;
+                    r.t_prompt = Clock::now();
+                };
                 for (;;) {
                     std::vector<std::string> got;
                     {
@@ -12906,9 +12965,10 @@ int main(int argc, char** argv) {
                         }
                     }
                     {
-                        // Read every not-yet-read row's prompt before this round's decode.  Concurrent mode reads
-                        // them all at once (their verifiers on their own streams; the pool is serialized); doing it
-                        // before the decode, not between decode rounds, keeps the decode cache settled.
+                        // Read a bounded slice of every not-yet-read row's prompt before this round's decode
+                        // (concurrent mode: their verifiers on their own streams; the pool is serialized, so
+                        // the slices still serialize on the pool - but each round's slice is short, and the
+                        // other rows decode between slices instead of waiting out a whole long prompt).
                         std::vector<size_t> unread;
                         for (size_t ri = 0; ri < reqs.size(); ++ri)
                             if (reqs[ri].active && !reqs[ri].prompt_read) unread.push_back(ri);
@@ -12919,28 +12979,8 @@ int main(int argc, char** argv) {
                                 for (size_t k = 0; k < unread.size(); ++k) {
                                     rth.emplace_back([&, k]() {
                                         RowReq& r = reqs[unread[k]];
-                                        const int row = r.row;
-                                        row_drives[(size_t) row].d.plan = rows.verifier(row).plan_sink();
-                                        bool ok = rows.reset_row(row, main_cs, rerr[k]);
-                                        strata::core::Dflash2Drafter* df = row_df2.size() > (size_t) row && row_df2[(size_t) row]
-                                            ? row_df2[(size_t) row].get() : nullptr;
-                                        if (ok && df) {
-                                            bool cold = false;
-                                            if (!df->begin_request(r.prompt.data(), (int64_t) r.prompt.size(), 0, &cold)) {
-                                                std::fprintf(stderr, "mntq serve rows: row %d's drafter begin_request "
-                                                                     "failed (%s) - no drafting for it\n", row, rerr[k].c_str());
-                                                df = nullptr;
-                                            }
-                                        }
-                                        if (ok)
-                                            ok = df ? rows.read_prompt_taps(row, r.prompt.data(),
-                                                                            (int64_t) r.prompt.size() - 1, 0,
-                                                                            &drive_pool_multi, &row_drives[(size_t) row],
-                                                                            df, rerr[k])
-                                                    : rows.read_prompt(row, r.prompt.data(),
-                                                                       (int64_t) r.prompt.size() - 1, 0,
-                                                                       &drive_pool_multi, &row_drives[(size_t) row], rerr[k]);
-                                        if (!ok && rerr[k].empty()) rerr[k] = "prompt read failed";
+                                        if (!read_prompt_slice(r, row_drives[(size_t) r.row], rerr[k]) && rerr[k].empty())
+                                            rerr[k] = "prompt read failed";
                                     });
                                 }
                                 for (auto& t : rth) t.join();
@@ -12952,37 +12992,20 @@ int main(int argc, char** argv) {
                                         finish_row(r);
                                         continue;
                                     }
-                                    r.prompt.clear();
-                                    r.prompt_read = true;
-                                    r.t_prompt = std::chrono::steady_clock::now();
+                                    emit_prompt_pp(r);
+                                    prompt_slice_done(r);
                                 }
                             } else {
                                 for (size_t ri : unread) {
                                     RowReq& r = reqs[ri];
-                                    drive.d.plan = rows.verifier(r.row).plan_sink();
-                                    strata::core::Dflash2Drafter* df = row_df2.size() > (size_t) r.row && row_df2[(size_t) r.row]
-                                        ? row_df2[(size_t) r.row].get() : nullptr;
-                                    if (df) {
-                                        bool cold = false;
-                                        if (!df->begin_request(r.prompt.data(), (int64_t) r.prompt.size(), 0, &cold)) {
-                                            std::fprintf(stderr, "mntq serve rows: row %d's drafter begin_request "
-                                                                 "failed (%s) - no drafting for it\n", r.row, err.c_str());
-                                            df = nullptr;
-                                        }
-                                    }
-                                    if (!rows.reset_row(r.row, main_cs, err) ||
-                                        !(df ? rows.read_prompt_taps(r.row, r.prompt.data(), (int64_t) r.prompt.size() - 1, 0,
-                                                                     &drive_pool_multi, &drive, df, err)
-                                             : rows.read_prompt(r.row, r.prompt.data(), (int64_t) r.prompt.size() - 1, 0,
-                                                                &drive_pool_multi, &drive, err))) {
+                                    if (!read_prompt_slice(r, drive, err)) {
                                         std::printf("ERR %d %s\n", r.rid, err.c_str());
                                         r.finish = "stop";
                                         finish_row(r);
                                         continue;
                                     }
-                                    r.prompt.clear();
-                                    r.prompt_read = true;
-                                    r.t_prompt = std::chrono::steady_clock::now();
+                                    emit_prompt_pp(r);
+                                    prompt_slice_done(r);
                                 }
                             }
                         }
@@ -12993,7 +13016,7 @@ int main(int argc, char** argv) {
                         std::vector<std::string> errv(reqs.size());
                         for (size_t ri = 0; ri < reqs.size(); ++ri) {
                             RowReq& r = reqs[ri];
-                            if (!r.active) continue;
+                            if (!r.active || !r.prompt_read) continue;   // (still slicing its prompt)
                             th.emplace_back([&, ri]() {
                                 const int row = reqs[ri].row;
                                 row_drives[(size_t) row].d.plan = rows.verifier(row).plan_sink();
@@ -13003,7 +13026,7 @@ int main(int argc, char** argv) {
                         for (auto& t : th) t.join();
                         for (size_t ri = 0; ri < reqs.size(); ++ri) {
                             RowReq& r = reqs[ri];
-                            if (!r.active) continue;
+                            if (!r.active || !r.prompt_read) continue;
                             if (!okv[ri]) {
                                 std::printf("ERR %d %s\n", r.rid, errv[ri].c_str());
                                 r.finish = "stop";
@@ -13012,7 +13035,7 @@ int main(int argc, char** argv) {
                         }
                     } else {
                         for (auto& r : reqs) {
-                            if (!r.active) continue;
+                            if (!r.active || !r.prompt_read) continue;
                             drive.d.plan = rows.verifier(r.row).plan_sink();   // the pool publishes to THIS row's plan
                             if (!row_step(r, drive, err)) {
                                 std::printf("ERR %d %s\n", r.rid, err.c_str());
