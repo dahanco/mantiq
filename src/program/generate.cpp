@@ -12811,8 +12811,22 @@ int main(int argc, char** argv) {
                 // (lazy promotion: lend one voucher of cache tail - evicting its experts as VLEND does -
                 // and grow a fresh row into the freed VRAM. Rounds are fork-join and admission runs
                 // between them, so no row thread is decoding while the residency table mutates.)
+                // (promotion-failure cooldown: a failed session_init (pinned RAM exhausted at 131k
+                // streaming) costs seconds of main-loop time per attempt - RoPE build, per-layer
+                // syncs - and drain retries would repeat it on every finish. One failure parks
+                // further attempts for 10 s or until the row count changes (a release frees pinned RAM))
+                Clock::time_point promote_fail_at{};
+                int promote_fail_rows = -1;
+                auto promote_note_fail = [&]() {
+                    promote_fail_at = Clock::now();
+                    promote_fail_rows = (int) rows.size();
+                };
                 promote_row = [&]() -> bool {
                     if (!rows_lazy || (int) rows.size() >= row_cap) return false;
+                    if (promote_fail_rows == (int) rows.size() && promote_fail_at.time_since_epoch().count() &&
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            Clock::now() - promote_fail_at).count() < 10000)
+                        return false;
                     const int idx = (int) rows.size();
                     const uint64_t sess_b = strata::core::session_bytes(g, o.max_context, K);
                     const uint64_t ver_b = strata::core::Verifier::arena_bytes_needed(
@@ -12877,6 +12891,7 @@ int main(int argc, char** argv) {
                     cudaMemGetInfo(&free_after, &total_now);
                     auto fail_keeps_lent = [&]() -> bool {
                         rows_restore_bytes += newly;   // (reclaimed with the next successful row's release)
+                        promote_note_fail();
                         return false;
                     };
                     if ((uint64_t) free_after < need + margin) {   // (the driver gave back less than measured)
@@ -13612,6 +13627,8 @@ int main(int argc, char** argv) {
                             row_live[(size_t) tail].ids.clear();
                             row_live[(size_t) tail].valid = false;
                             row_ckpts[(size_t) tail].clear();
+                            promote_fail_at = {};
+                            promote_fail_rows = -1;   // (a release freed pinned RAM: promotions may retry)
                             if (row_df2.size() > (size_t) tail) row_df2.resize((size_t) tail);
                             while ((int) row_ple_host.size() > tail) row_ple_host.pop_back();
                             while ((int) row_ple_dev.size() > 2 * tail) {
