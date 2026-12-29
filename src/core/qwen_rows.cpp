@@ -102,6 +102,12 @@ bool QwenRows::add_row(const WeightTable& wt, const ModelGeometry& g, const Veri
     if (!tap_layers.empty()) r->ver.set_taps(tap_layers, tap_block_input);
     if (!r->ver.init(wt, g, r->ss, hits, head, max_t, err)) {
         cudaFree(r->arena);
+        for (int64_t li = 0; li < g.n_qsa_layers(); ++li) {
+            QsaState& q = r->ss.qsa_states[li];
+            if (q.host_step) { cudaFreeHost(q.host_step); q.host_step = nullptr; }
+            if (q.host_pos) { cudaFreeHost(q.host_pos); q.host_pos = nullptr; }
+            if (q.host_base) { cudaFreeHost(q.host_base); q.host_base = nullptr; }
+        }
         (void) cudaGetLastError();   // (init's failure must not surface as a stale error at the next launch check)
         return false;   // (r dies here: its Verifier frees whatever init allocated)
     }
@@ -118,7 +124,19 @@ bool QwenRows::init(const WeightTable& wt, const ModelGeometry& g, const VerifyH
 
 void QwenRows::free_row(int i) {
     if (i < 0 || i >= size()) return;
-    if (rows_[(size_t) i]->arena != nullptr) cudaFree(rows_[(size_t) i]->arena);
+    Row& r = *rows_[(size_t) i];
+    if (r.arena != nullptr) cudaFree(r.arena);
+    // (the session's pinned host allocations: freeing only the VRAM arena leaked them - at 131k
+    // KV-streaming each row pins ~2.5 GiB of host KV, so a few promote/idle-release cycles exhausted
+    // the pinned pool for good and no row could ever re-promote)
+    if (r.ss.qsa_states != nullptr && g_ != nullptr) {
+        for (int64_t li = 0; li < g_->n_qsa_layers(); ++li) {
+            QsaState& q = r.ss.qsa_states[li];
+            if (q.host_step) { cudaFreeHost(q.host_step); q.host_step = nullptr; }
+            if (q.host_pos) { cudaFreeHost(q.host_pos); q.host_pos = nullptr; }
+            if (q.host_base) { cudaFreeHost(q.host_base); q.host_base = nullptr; }
+        }
+    }
     rows_.erase(rows_.begin() + i);   // (the Verifier dies with its Row: graphs and buffers freed)
 }
 
@@ -234,11 +252,7 @@ bool QwenRows::reset_row(int i, void* stream, std::string& err) {
 
 void QwenRows::free() {
     if (dev_ >= 0) cudaSetDevice(dev_);
-    for (auto& r : rows_) {
-        if (r->arena != nullptr) cudaFree(r->arena);
-        r->arena = nullptr;
-    }
-    rows_.clear();
+    while (size() > 0) free_row(size() - 1);   // (pinned host pools freed per row, as in free_row)
     dev_ = -1;
     g_ = nullptr;
 }
