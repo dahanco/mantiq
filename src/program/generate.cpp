@@ -12442,6 +12442,7 @@ int main(int argc, char** argv) {
                     bool prompt_began = false;     // (reset_row + clone begin_request done)
                     bool prompt_taps = true;       // (clone priming usable for this request)
                     bool prompt_chunked = false;   // (this request's prompt reads via the chunked Prefill module)
+                    int64_t prompt_reused = 0;     // (tokens restored from a prefix snapshot, for the PP line)
                     bool prompt_chunk_decided = false;   // (chunked attempt settled: on, or verify-window fallback)
                     int prompt_defer = 0;        // (rounds waited for a prefill module to fit, before reading any token)
                     Clock::time_point t_prompt_start;   // (first slice: the PP progress clock)
@@ -12922,6 +12923,133 @@ int main(int argc, char** argv) {
                 const int64_t prompt_slice_w = std::max<int64_t>(1, o.prompt_window);
                 const int64_t prompt_slice =
                     ((std::max<int64_t>(prompt_slice_w, 64) + prompt_slice_w - 1) / prompt_slice_w) * prompt_slice_w;
+                // (rows prefix cache: a RAM snapshot of a completed prompt read - running state + used
+                // K/V pages + pooled rows, the single loop's ConvSnapshot shape - so a later request on
+                // ANY row restores the shared prefix and reads only the delta. Without it every row
+                // reset and re-read the whole prompt: (0 cached) on every multi-turn continuation)
+                struct RowSnapshot {
+                    ConvCheckpoint base;
+                    std::vector<int32_t> ids;      // (committed prompt tokens: all but the pending last)
+                    std::vector<uint8_t> kv, pooled;
+                    int32_t ple_prev[2] = {-1, -1};
+                    int32_t ple_token = -1;
+                    uint64_t used = 0, hits = 0;
+                };
+                std::vector<RowSnapshot> row_snaps;
+                uint64_t row_snap_clock = 0;
+                const bool rows_snap_on = [&] {
+                    const char* v = std::getenv("MNTQ_CONV_SNAPSHOTS");
+                    if (v != nullptr && v[0] == '0') return false;
+                    return g.n_qsa_layers() > 0 && o.prompt_cache_ram_mib > 0 &&
+                           rows.state(0).qsa_states[0].kv_mode == 0;
+                }();
+                const int64_t row_snap_budget = std::max<int64_t>(0, (int64_t) o.prompt_cache_ram_mib << 20);
+                auto row_snap_bytes_of = [](const RowSnapshot& s) -> int64_t {
+                    return (int64_t) (s.base.gdn.size() + s.base.ple.size() + s.base.tails.size() + s.kv.size() +
+                                      s.pooled.size());
+                };
+                auto capture_row_snap = [&](RowReq& r) {
+                    if (!rows_snap_on) return;
+                    const int64_t L = r.prompt_pos;
+                    if (L < 1024 || L != (int64_t) r.prompt.size() - 1) return;
+                    for (auto& s : row_snaps)
+                        if ((int64_t) s.ids.size() == L &&
+                            std::equal(s.ids.begin(), s.ids.end(), r.prompt.begin())) {
+                            s.used = ++row_snap_clock;
+                            return;
+                        }
+                    auto& rss = rows.state(r.row);
+                    const int64_t pages = (L + qsnap.page_size - 1) / qsnap.page_size;
+                    int64_t kv_bytes = 0;
+                    for (int64_t i = 0; i < g.n_qsa_layers(); ++i)
+                        for (const auto& [pool, w] : snap_kv_arrays(rss.qsa_states[i]))
+                            kv_bytes += pages * qsnap.n_head_kv * qsnap.page_size * w;
+                    const int64_t pooled_bytes = (L / qsnap.idx_block) * qsnap.idx_dim * 4 * g.n_qsa_layers();
+                    const ConvStateSizes cz = conv_state_sizes(g);
+                    const int64_t new_bytes = (int64_t) (cz.gdn + cz.ple + cz.tail * (size_t) g.n_qsa_layers()) +
+                                              kv_bytes + pooled_bytes;
+                    if (new_bytes > row_snap_budget) return;
+                    while (!row_snaps.empty()) {
+                        int64_t total = new_bytes;
+                        for (const auto& q : row_snaps) total += row_snap_bytes_of(q);
+                        if (total <= row_snap_budget) break;
+                        size_t v = 0;
+                        for (size_t i = 1; i < row_snaps.size(); ++i)
+                            if (row_snaps[i].used < row_snaps[v].used) v = i;
+                        row_snaps.erase(row_snaps.begin() + (ptrdiff_t) v);
+                    }
+                    if (cudaDeviceSynchronize() != cudaSuccess) return;
+                    RowSnapshot s;
+                    if (!checkpoint_save(s.base, rss, g)) return;
+                    s.ids.assign(r.prompt.begin(), r.prompt.begin() + (ptrdiff_t) L);
+                    s.base.ids = s.ids;
+                    s.kv.resize((size_t) kv_bytes);
+                    size_t at = 0;
+                    for (int64_t i = 0; i < g.n_qsa_layers(); ++i)
+                        for (const auto& [pool, w] : snap_kv_arrays(rss.qsa_states[i])) {
+                            const size_t bytes = (size_t) (pages * qsnap.n_head_kv * qsnap.page_size * w);
+                            if (cudaMemcpy(s.kv.data() + at, pool, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return;
+                            at += bytes;
+                        }
+                    s.pooled.resize((size_t) pooled_bytes);
+                    at = 0;
+                    for (int64_t i = 0; i < g.n_qsa_layers(); ++i) {
+                        const size_t bytes = (size_t) ((L / qsnap.idx_block) * qsnap.idx_dim * 4);
+                        if (bytes && cudaMemcpy(s.pooled.data() + at, rss.qsa_states[i].idx_pooled, bytes,
+                                                cudaMemcpyDeviceToHost) != cudaSuccess)
+                            return;
+                        at += bytes;
+                    }
+                    s.ple_prev[0] = rss.ple_prev[0];
+                    s.ple_prev[1] = rss.ple_prev[1];
+                    s.ple_token = rss.ple_token;
+                    s.used = ++row_snap_clock;
+                    row_snaps.push_back(std::move(s));
+                    std::fprintf(stderr, "mntq serve rows: prefix snapshot saved at %lld tokens (%zu held, %.1f MiB)\n",
+                                 (long long) L, row_snaps.size(), (double) new_bytes / 1048576.0);
+                };
+                auto restore_row_snap = [&](RowReq& r) -> bool {
+                    if (!rows_snap_on) return false;
+                    const int64_t total = (int64_t) r.prompt.size() - 1;
+                    RowSnapshot* best = nullptr;
+                    int64_t best_len = 0;
+                    for (auto& s : row_snaps) {
+                        const int64_t len = (int64_t) s.ids.size();
+                        if (len < 1024 || len > total || len <= best_len) continue;
+                        if (std::equal(s.ids.begin(), s.ids.end(), r.prompt.begin())) { best = &s; best_len = len; }
+                    }
+                    if (!best) return false;
+                    auto& rss = rows.state(r.row);
+                    const int64_t L = best_len;
+                    const int64_t pages = (L + qsnap.page_size - 1) / qsnap.page_size;
+                    if (cudaDeviceSynchronize() != cudaSuccess || !checkpoint_restore(best->base, rss, g)) return false;
+                    size_t at = 0;
+                    for (int64_t i = 0; i < g.n_qsa_layers(); ++i)
+                        for (const auto& [pool, w] : snap_kv_arrays(rss.qsa_states[i])) {
+                            const size_t bytes = (size_t) (pages * qsnap.n_head_kv * qsnap.page_size * w);
+                            if (cudaMemcpy(pool, best->kv.data() + at, bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+                                return false;
+                            at += bytes;
+                        }
+                    at = 0;
+                    for (int64_t i = 0; i < g.n_qsa_layers(); ++i) {
+                        const size_t bytes = (size_t) ((L / qsnap.idx_block) * qsnap.idx_dim * 4);
+                        if (bytes && cudaMemcpy(rss.qsa_states[i].idx_pooled, best->pooled.data() + at, bytes,
+                                                cudaMemcpyHostToDevice) != cudaSuccess)
+                            return false;
+                        at += bytes;
+                    }
+                    rss.ple_prev[0] = best->ple_prev[0];
+                    rss.ple_prev[1] = best->ple_prev[1];
+                    rss.ple_token = best->ple_token;
+                    r.prompt_pos = L;
+                    r.prompt_reused = L;
+                    best->used = ++row_snap_clock;
+                    best->hits++;
+                    std::fprintf(stderr, "mntq serve rows: row %d restored prefix snapshot (%lld cached, delta %lld)\n",
+                                 r.row, (long long) L, (long long) (total - L));
+                    return true;
+                };
                 std::vector<int64_t> pf_toks;   // (the chunked path's token scratch, main thread only)
                 auto read_prompt_slice = [&](RowReq& r, Drive& drv, std::string& e) -> bool {
                     const int row = r.row;
@@ -12930,7 +13058,7 @@ int main(int argc, char** argv) {
                     if (!r.prompt_began) {
                         r.prompt_began = true;
                         r.t_prompt_start = Clock::now();
-                        if (!rows.reset_row(row, main_cs, e)) return false;
+                        if (!restore_row_snap(r) && !rows.reset_row(row, main_cs, e)) return false;
                         df = row_df2.size() > (size_t) row && row_df2[(size_t) row] ? row_df2[(size_t) row].get() : nullptr;
                         bool cold = false;
                         if (df && !df->begin_request(r.prompt.data(), (int64_t) r.prompt.size(), 0, &cold)) {
@@ -13016,9 +13144,10 @@ int main(int argc, char** argv) {
                                         const int64_t done = std::min<int64_t>(p0 + T, (int64_t) r.prompt.size() - 1);
                                         const double ms = std::chrono::duration<double, std::milli>(
                                             Clock::now() - r.t_prompt_start).count();
-                                        std::printf("PP %d %lld %lld %.1f %.1f 0\n", r.rid, (long long) done,
+                                        std::printf("PP %d %lld %lld %.1f %.1f %lld\n", r.rid, (long long) done,
                                                     (long long) r.prompt.size() - 1, ms,
-                                                    ms > 0 ? 1000.0 * (double) done / ms : 0.0);
+                                                    ms > 0 ? 1000.0 * (double) done / ms : 0.0,
+                                                    (long long) r.prompt_reused);
                                         strata::core::progress_beat();
                                         return true;
                                     };
@@ -13108,8 +13237,8 @@ int main(int argc, char** argv) {
                     // the keep-alive that resets its 10 s wait during a long read)
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - r.t_prompt_start).count();
                     const double rate = ms > 0 ? (double) r.prompt_pos * 1000.0 / ms : 0.0;
-                    std::printf("PP %d %lld %lld %.1f %.1f 0\n", r.rid, (long long) r.prompt_pos,
-                                (long long) r.prompt.size() - 1, ms, rate);
+                    std::printf("PP %d %lld %lld %.1f %.1f %lld\n", r.rid, (long long) r.prompt_pos,
+                                (long long) r.prompt.size() - 1, ms, rate, (long long) r.prompt_reused);
                 };
                 auto prompt_slice_done = [&](RowReq& r) {
                     if (r.prompt_pos < (int64_t) r.prompt.size() - 1) return;
@@ -13175,6 +13304,7 @@ int main(int argc, char** argv) {
                                 continue;
                             }
                             emit_prompt_pp(r);
+                            capture_row_snap(r);
                             prompt_slice_done(r);
                             if (r.prompt_read) destroy_row_prefill(r.row);   // (the module's job is done)
                         }
