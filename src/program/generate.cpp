@@ -13278,7 +13278,7 @@ int main(int argc, char** argv) {
                     return true;
                 };
                 std::vector<int64_t> pf_toks;   // (the chunked path's token scratch, main thread only)
-                auto read_prompt_slice = [&](RowReq& r, Drive& drv, std::string& e) -> bool {
+                std::function<bool(RowReq&, Drive&, std::string&)> read_prompt_slice = [&](RowReq& r, Drive& drv, std::string& e) -> bool {
                     const int row = r.row;
                     drv.d.plan = rows.verifier(row).plan_sink();
                     strata::core::Dflash2Drafter* df = nullptr;
@@ -13469,6 +13469,24 @@ int main(int argc, char** argv) {
                     if (remain <= 0) return true;
                     if (r.prompt_chunked && row_prefill[(size_t) row]) {
                         auto* m = row_prefill[(size_t) row].get();
+                        if (m->chunk() < 1024) {
+                            // (module upgrade: created at 512 under momentary VRAM pressure; once the
+                            // pressure eases (a lent voucher reclaimed, another row finished), swap it
+                            // for a 1024 module mid-read - the state lives in the session, only the
+                            // module's buffers are replaced. Conservative: only when free VRAM covers
+                            // the new module even with the old one still alive)
+                            size_t fb = 0, tb = 0;
+                            cudaMemGetInfo(&fb, &tb);
+                            const uint64_t need1024 = strata::prefill::Prefill::bytes_needed(g, rows.state(row), 1024);
+                            const uint64_t cur_bytes = strata::prefill::Prefill::bytes_needed(g, rows.state(row), m->chunk());
+                            if ((uint64_t) fb >= need1024 + (128ull << 20) + cur_bytes) {
+                                destroy_row_prefill(row);
+                                r.prompt_chunked = false;
+                                r.prompt_chunk_decided = false;
+                                std::fprintf(stderr, "mntq serve rows: row %d upgraded its prefill module to 1024 tokens mid-read\n", row);
+                                return read_prompt_slice(r, drv, e);   // (re-enter: creation picks 1024 now)
+                            }
+                        }
                         bool others_decoding = false;
                         for (const auto& o2 : reqs)
                             if (&o2 != &r && o2.active && o2.prompt_read) others_decoding = true;
