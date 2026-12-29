@@ -12524,8 +12524,14 @@ int main(int argc, char** argv) {
                         if (rows_refill_lent) rows_refill_lent();
                     }
                 };
+                // (the idle release exists to return a promoted row's VRAM/pinned RAM, but releasing
+                // destroys that row's retained prefix and checkpoints - the very state the next
+                // continuation turn reuses. Human-paced clients pause well over 30 s between turns,
+                // which made most continuations land on a freshly promoted row and re-read in full.
+                // Five minutes keeps the memory win for genuinely abandoned rows; KV-streaming has
+                // no cross-row snapshot to fall back on, so the retained state is worth more)
                 const int rows_idle_timeout_s = std::getenv("MNTQ_ROWS_IDLE_S")
-                    ? std::atoi(std::getenv("MNTQ_ROWS_IDLE_S")) : 30;   // (0 = never release)
+                    ? std::atoi(std::getenv("MNTQ_ROWS_IDLE_S")) : 300;   // (0 = never release)
                 auto row_of = [&](int rid) -> RowReq* {
                     for (auto& r : reqs)
                         if (r.active && r.rid == rid) return &r;
