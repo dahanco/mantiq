@@ -12443,6 +12443,9 @@ int main(int argc, char** argv) {
                     bool prompt_taps = true;       // (clone priming usable for this request)
                     bool prompt_chunked = false;   // (this request's prompt reads via the chunked Prefill module)
                     int64_t prompt_reused = 0;     // (tokens restored from a prefix snapshot, for the PP line)
+                    int64_t next_bound_at = 4096;  // (next prefix length at which to snapshot/checkpoint mid-read)
+                    std::vector<int32_t> live_prompt;    // (prompt kept after its read: the row's retained prefix)
+                    std::vector<int32_t> produced_ids;   // (tokens emitted, for the retained prefix)
                     bool prompt_chunk_decided = false;   // (chunked attempt settled: on, or verify-window fallback)
                     int prompt_defer = 0;        // (rounds waited for a prefill module to fit, before reading any token)
                     Clock::time_point t_prompt_start;   // (first slice: the PP progress clock)
@@ -12464,6 +12467,15 @@ int main(int argc, char** argv) {
                 // (lazy promotion state: when each row went idle, GENs parked for want of a row, the cache
                 // experts evicted for promoted rows and the bytes lent per promoted row)
                 std::vector<Clock::time_point> row_idle_since((size_t) n_rows);
+                // (per-row live prefix: the committed token stream this row's state still holds. A new
+                // prompt that extends it exactly resumes in place - no reset, no snapshot copy - which
+                // works under KV streaming too, where snapshots are unavailable. Cleared whenever the
+                // row's state is replaced (reset/restore) or the row is freed)
+                struct RowLive {
+                    std::vector<int32_t> ids;
+                    bool valid = false;
+                };
+                std::vector<RowLive> row_live((size_t) n_rows);
                 std::vector<std::string> pending_gens;
                 std::vector<std::pair<int32_t, int32_t>> rows_lent;
                 std::vector<uint64_t> rows_lent_bytes;
@@ -12529,6 +12541,22 @@ int main(int argc, char** argv) {
                                 (long long) r.draft_accepted, (long long) r.draft_offered);
                     r.active = false;
                     free_rows.push_back(r.row);
+                    if (r.row >= 0 && r.row < n_rows) {
+                        // (retain the committed stream for live reuse: the full prompt plus every emitted
+                        // token but the last - the last is still pending, never committed as an input;
+                        // with nothing emitted the prompt's own last token is the pending one)
+                        auto& liv = row_live[(size_t) r.row];
+                        liv.ids.clear();
+                        liv.valid = false;
+                        if (r.prompt_read && !r.live_prompt.empty()) {
+                            liv.ids = r.live_prompt;
+                            if (r.produced_ids.empty())
+                                liv.ids.pop_back();
+                            else
+                                liv.ids.insert(liv.ids.end(), r.produced_ids.begin(), r.produced_ids.end() - 1);
+                            liv.valid = true;
+                        }
+                    }
                     destroy_row_prefill(r.row);
                     rows_changed_since_park = true;
                     if (r.row >= 0 && r.row < n_rows) row_idle_since[(size_t) r.row] = now;
@@ -12625,6 +12653,7 @@ int main(int argc, char** argv) {
                              rows_conc ? "concurrent" : "sequential");
                 const auto take_token = [&](RowReq& r, int32_t out) {
                     ++r.produced;
+                    r.produced_ids.push_back(out);
                     std::printf("T %d %d\n", r.rid, out);
                     r.pos += 1;
                     r.pending = out;
@@ -12937,6 +12966,65 @@ int main(int argc, char** argv) {
                 // K/V pages + pooled rows, the single loop's ConvSnapshot shape - so a later request on
                 // ANY row restores the shared prefix and reads only the delta. Without it every row
                 // reset and re-read the whole prompt: (0 cached) on every multi-turn continuation)
+                // (per-row GDN checkpoints at read boundaries: when a later prompt diverges from this
+                // row's retained stream (an edited message, a re-rendered assistant turn), the live
+                // prefix cannot roll back - but the checkpoint at the last matching boundary can:
+                // restore it, keep the KV cells below it (still resident, untouched), read the delta.
+                // Works under KV streaming too, where snapshots are unavailable)
+                std::vector<std::vector<ConvCheckpoint>> row_ckpts((size_t) n_rows);
+                uint64_t row_ckpt_seq = 0;
+                auto capture_row_ckpt = [&](RowReq& r) {
+                    const int64_t L = r.prompt_pos;
+                    if (L < 4096) return;
+                    auto& vec = row_ckpts[(size_t) r.row];
+                    for (auto& c : vec)
+                        if ((int64_t) c.ids.size() == L &&
+                            std::equal(c.ids.begin(), c.ids.end(), r.prompt.begin())) {
+                            c.used = ++row_ckpt_seq;
+                            return;
+                        }
+                    if (cudaDeviceSynchronize() != cudaSuccess) return;
+                    ConvCheckpoint c;
+                    if (!checkpoint_save(c, rows.state(r.row), g)) return;
+                    c.ids.assign(r.prompt.begin(), r.prompt.begin() + (ptrdiff_t) L);
+                    c.used = ++row_ckpt_seq;
+                    vec.push_back(std::move(c));
+                    while (vec.size() > 3) vec.erase(vec.begin());
+                    auto ckpt_bytes = [](const ConvCheckpoint& c2) {
+                        return (int64_t) (c2.gdn.size() + c2.ple.size() + c2.tails.size());
+                    };
+                    int64_t tot = 0;
+                    for (auto& v2 : row_ckpts) for (auto& c2 : v2) tot += ckpt_bytes(c2);
+                    while (tot > (int64_t) (1ll << 30)) {
+                        uint64_t oldest = UINT64_MAX;
+                        for (auto& v2 : row_ckpts) for (auto& c2 : v2) oldest = std::min(oldest, c2.used);
+                        if (oldest == UINT64_MAX) break;
+                        for (auto& v2 : row_ckpts) {
+                            auto it = std::find_if(v2.begin(), v2.end(),
+                                                   [&](const ConvCheckpoint& c2) { return c2.used == oldest; });
+                            if (it != v2.end()) { tot -= ckpt_bytes(*it); v2.erase(it); break; }
+                        }
+                    }
+                };
+                auto restore_row_ckpt = [&](RowReq& r) -> bool {
+                    const int64_t total = (int64_t) r.prompt.size() - 1;
+                    ConvCheckpoint* best = nullptr;
+                    int64_t best_len = 0;
+                    for (auto& c : row_ckpts[(size_t) r.row]) {
+                        const int64_t len = (int64_t) c.ids.size();
+                        if (len < 1024 || len > total || len <= best_len) continue;
+                        if (std::equal(c.ids.begin(), c.ids.end(), r.prompt.begin())) { best = &c; best_len = len; }
+                    }
+                    if (!best) return false;
+                    if (cudaDeviceSynchronize() != cudaSuccess ||
+                        !checkpoint_restore(*best, rows.state(r.row), g))
+                        return false;
+                    r.prompt_pos = best_len;
+                    r.prompt_reused = best_len;
+                    std::fprintf(stderr, "mntq serve rows: row %d restored live checkpoint (%lld cached, delta %lld)\n",
+                                 r.row, (long long) best_len, (long long) (total - best_len));
+                    return true;
+                };
                 struct RowSnapshot {
                     ConvCheckpoint base;
                     std::vector<int32_t> ids;      // (committed prompt tokens: all but the pending last)
@@ -12961,7 +13049,7 @@ int main(int argc, char** argv) {
                 auto capture_row_snap = [&](RowReq& r) {
                     if (!rows_snap_on) return;
                     const int64_t L = r.prompt_pos;
-                    if (L < 1024 || L != (int64_t) r.prompt.size() - 1) return;
+                    if (L < 1024) return;
                     for (auto& s : row_snaps)
                         if ((int64_t) s.ids.size() == L &&
                             std::equal(s.ids.begin(), s.ids.end(), r.prompt.begin())) {
@@ -13068,7 +13156,40 @@ int main(int argc, char** argv) {
                     if (!r.prompt_began) {
                         r.prompt_began = true;
                         r.t_prompt_start = Clock::now();
-                        if (!restore_row_snap(r) && !rows.reset_row(row, main_cs, e)) return false;
+                        bool live_hit = false;
+                        {
+                            auto& liv = row_live[(size_t) row];
+                            const int64_t total_now = (int64_t) r.prompt.size() - 1;
+                            if (liv.valid && (int64_t) liv.ids.size() <= total_now &&
+                                std::equal(liv.ids.begin(), liv.ids.end(), r.prompt.begin())) {
+                                r.prompt_pos = (int64_t) liv.ids.size();
+                                r.prompt_reused = r.prompt_pos;
+                                live_hit = true;
+                                std::fprintf(stderr, "mntq serve rows: row %d reused its live prefix (%lld cached, delta %lld)\n",
+                                             row, (long long) r.prompt_pos, (long long) (total_now - r.prompt_pos));
+                            }
+                        }
+                        if (!live_hit) {
+                            auto& liv = row_live[(size_t) row];
+                            if (liv.valid && std::getenv("STRATA_ROWS_LIVE_DEBUG") != nullptr) {
+                                int64_t common = 0;
+                                const int64_t lim = std::min<int64_t>((int64_t) liv.ids.size(), (int64_t) r.prompt.size());
+                                while (common < lim && liv.ids[(size_t) common] == r.prompt[(size_t) common]) ++common;
+                                std::fprintf(stderr, "mntq serve rows: row %d live miss: retained %lld, common %lld, "
+                                                     "retained tok %d vs prompt tok %lld\n", row,
+                                             (long long) liv.ids.size(), (long long) common,
+                                             common < (int64_t) liv.ids.size() ? liv.ids[(size_t) common] : -1,
+                                             common < (int64_t) r.prompt.size() ? (long long) r.prompt[(size_t) common] : -1LL);
+                            }
+                            liv.ids.clear();
+                            liv.valid = false;   // (checkpoint/snapshot restore or reset replaces the retained state)
+                            bool restored = restore_row_ckpt(r);
+                            if (!restored) restored = restore_row_snap(r);
+                            if (!restored) {
+                                row_ckpts[(size_t) row].clear();
+                                if (!rows.reset_row(row, main_cs, e)) return false;
+                            }
+                        }
                         df = row_df2.size() > (size_t) row && row_df2[(size_t) row] ? row_df2[(size_t) row].get() : nullptr;
                         bool cold = false;
                         if (df && !df->begin_request(r.prompt.data(), (int64_t) r.prompt.size(), 0, &cold)) {
@@ -13221,6 +13342,8 @@ int main(int argc, char** argv) {
                                                  "tokens - re-reading via verify windows\n", row, e.c_str(),
                                          (long long) r.prompt_pos);
                             destroy_row_prefill(row);
+                            row_live[(size_t) row].ids.clear();
+                            row_live[(size_t) row].valid = false;   // (the reset below replaces the state)
                             r.prompt_chunked = false;
                             r.prompt_pos = 0;
                             std::string e2;
@@ -13314,7 +13437,15 @@ int main(int argc, char** argv) {
                                 continue;
                             }
                             emit_prompt_pp(r);
-                            capture_row_snap(r);
+                            if (r.prompt_pos >= (int64_t) r.prompt.size() - 1) {
+                                capture_row_snap(r);
+                                capture_row_ckpt(r);
+                                if (r.live_prompt.empty()) r.live_prompt = r.prompt;
+                            } else if (r.prompt_pos >= r.next_bound_at) {
+                                capture_row_snap(r);
+                                capture_row_ckpt(r);
+                                r.next_bound_at = r.prompt_pos + 4096;
+                            }
                             prompt_slice_done(r);
                             if (r.prompt_read) destroy_row_prefill(r.row);   // (the module's job is done)
                         }
@@ -13368,6 +13499,9 @@ int main(int argc, char** argv) {
                         if (!tail_busy && since.time_since_epoch().count() &&
                             std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - since).count() >= rows_idle_timeout_s) {
                             destroy_row_prefill(tail);
+                            row_live[(size_t) tail].ids.clear();
+                            row_live[(size_t) tail].valid = false;
+                            row_ckpts[(size_t) tail].clear();
                             if (row_df2.size() > (size_t) tail) row_df2.resize((size_t) tail);
                             while ((int) row_ple_host.size() > tail) row_ple_host.pop_back();
                             while ((int) row_ple_dev.size() > 2 * tail) {
