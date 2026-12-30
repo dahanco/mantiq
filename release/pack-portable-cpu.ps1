@@ -47,6 +47,16 @@ if (Test-Path $vexe) {
 } else {
     Write-Warning "vision encoder not found at $vexe - the package ships without pictures (mntq.py would try to compile it)"
 }
+# the metadata-only Qwen4 vision stub beside the encoder (tools/make_vision_stub.py): split/ple text models
+# resolve to it automatically instead of being read whole by the encoder.
+$stub = @((Join-Path $src 'build\qwen4-35b-vision-stub.gguf'), 'C:\gguf\vision\qwen4-35b-vision-stub.gguf') |
+    Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($stub) {
+    Copy-Item $stub (Join-Path $dst 'build-vision\bin\qwen4-35b-vision-stub.gguf')
+    Write-Output "vision stub (qwen4-35b-vision-stub.gguf) <- $stub"
+} else {
+    Write-Warning "vision stub not found - regenerate with tools/make_vision_stub.py"
+}
 
 # ---- the llama-server lane (Qwen4-35B-A3B on CPU: mntq-cpu does not implement qwen4exp).  Static, single exe.
 $llamaBin = 'C:\Users\doko\AppData\Local\Temp\opencode\llama-static\bin'

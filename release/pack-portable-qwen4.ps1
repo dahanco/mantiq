@@ -38,17 +38,27 @@ foreach ($dll in @('cublas64_13.dll','cublasLt64_13.dll')) {
     Copy-Item (Join-Path $cudaBin $dll) (Join-Path $folder $dll)
 }
 
-# ---- the image encoder (build-vision/bin/mntq-vision.exe): Qwen4 reads pictures through it with an mmproj file.
-# A portable download must neither compile nor fetch it - mntq.py's --build-vision needs llama.cpp's source, which
-# this package deliberately does not carry (only its gguf-py) - so a working encoder ships here.  It shares the
-# cuBLAS copies above through the config's lib_dirs (build/ is on the encoder's PATH), so no DLL is duplicated.
+# ---- the image encoder beside the engine (build\mntq-vision.exe, the unified layout): Qwen4 reads pictures
+# through it with an mmproj file.  A portable download must neither compile nor fetch it - mntq.py's
+# --build-vision needs llama.cpp's source, which this package deliberately does not carry (only its gguf-py) -
+# so a working encoder ships here, sharing the one CUDA 13.5 DLL set in build\ above (no duplication).
 $vexe = Join-Path $src 'build-vision\bin\mntq-vision.exe'
 if (Test-Path $vexe) {
-    New-Item -ItemType Directory -Path (Join-Path $dst 'build-vision\bin') -Force | Out-Null
-    Copy-Item $vexe (Join-Path $dst 'build-vision\bin\mntq-vision.exe')
-    Write-Output "vision encoder (mntq-vision) <- $vexe"
+    Copy-Item $vexe (Join-Path $folder 'mntq-vision.exe')
+    Write-Output "vision encoder (mntq-vision) <- $vexe (into build\, unified layout)"
 } else {
     Write-Warning "vision encoder not found at $vexe - the package ships without pictures (mntq.py would try to compile it)"
+}
+# ---- the metadata-only Qwen4 vision stub (tools/make_vision_stub.py): the encoder loads its text model
+# vocab-only, so this ~11 MB stub replaces a 10-20 GB text file (and never trips on split strata-ple
+# shards).  Shipped when one is on this machine (build\ from a previous run, else C:\gguf\vision\).
+$stub = @((Join-Path $src 'build\qwen4-35b-vision-stub.gguf'), 'C:\gguf\vision\qwen4-35b-vision-stub.gguf') |
+    Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($stub) {
+    Copy-Item $stub (Join-Path $folder 'qwen4-35b-vision-stub.gguf')
+    Write-Output "vision stub (qwen4-35b-vision-stub.gguf) <- $stub"
+} else {
+    Write-Warning "vision stub not found - regenerate with tools/make_vision_stub.py (split/ple models then read the text file whole)"
 }
 
 # ---- the bundled llama-server (b13171, trimmed) beside the engine: mntq.py's llama lane resolves build/llama-server.exe
@@ -79,7 +89,7 @@ src = setup.source_hash(setup.ENGINE_SOURCES)
 version = (root / "VERSION").read_text(encoding="utf-8").strip()
 for folder, geom in (("build", "q4_lite"),):
     meta = {"backend": "cuda", "src": src, "archs": [75, 86, 90, 100, 120],
-            "nvcc": r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4\bin\nvcc.exe",
+            "nvcc": r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\bin\nvcc.exe",
             "llama": str(root / "third_party" / "llama.cpp"),
             "lib_dirs": [str(root / folder)],
             "version": version,
@@ -89,7 +99,7 @@ for folder, geom in (("build", "q4_lite"),):
     (root / folder / "MNTQ-BUILD.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
 # the image encoder's own stamp: vision_encoder_ready accepts a shipped mntq-vision when its tools/vision hash and
 # its GPUs match this, so Qwen4's pictures need no compile on a download (its archs cover the engine's).
-if (root / "build-vision" / "bin" / "mntq-vision.exe").is_file():
+if (root / "build" / "mntq-vision.exe").is_file():
     vmeta = {"src": setup.source_hash(("tools/vision",)), "archs": [75, 86, 90, 100, 120],
              "llama": str(root / "third_party" / "llama.cpp"), "backend": "cuda",
              "date": time.strftime("%Y-%m-%d %H:%M")}
