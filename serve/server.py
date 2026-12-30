@@ -78,7 +78,7 @@ from mantiq_core.connect import (CheckResult, SUPPORTED_HARNESSES, audit_config,
                                  probe_server, probe_tool_call, provider_config, resolve_target,
                                  write_connect_config)
 from mantiq_core.constants import VEXE  # noqa: E402  (the image encoder build-vision/bin/mntq-vision)
-from mantiq_core.utils import gguf_has_mtp, validate_external_mtp, validate_vision_mmproj, validate_mmproj_compat, write_mtp_marker  # noqa: E402
+from mantiq_core.utils import gguf_has_mtp, gguf_metadata, validate_external_mtp, validate_vision_mmproj, validate_mmproj_compat, write_mtp_marker  # noqa: E402
 
 try:                        # Mantiq's release (the dashboard's About; the engine's INFO carries none)
     MNTQ_VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip() or None
@@ -2670,8 +2670,41 @@ class Vision:
             n = None
         return max(1, n or os.cpu_count() or 4)
 
+    @staticmethod
+    def _stub_model(exe_dir, model, mmproj):
+        """The metadata-only vision stub beside the encoder exe, when this config's text model is one the
+        encoder cannot/need not read whole: a split shard (llama's loader wants split.* in every part; the
+        strata-ple part 2 has none), a ple sidecar, or a missing file. The encoder loads its text model
+        vocab-only - architecture, embedding width and tokenizer - which the stub carries (tools/
+        make_vision_stub.py). Used only when the stub describes the same trunk (embedding length) and the
+        projector fits it; else None (the config's model stands)."""
+        stub = Path(exe_dir) / "qwen4-35b-vision-stub.gguf"
+        if not stub.is_file():
+            return None
+        meta = gguf_metadata(Path(model)) if model and Path(model).is_file() else {}
+        split = bool(meta.get("split.count")) or meta.get("general.architecture") == "strata-ple"
+        if meta and not split:
+            return None
+        try:
+            validate_mmproj_compat(mmproj, stub)
+        except Exception:   # noqa: BLE001 - a stub this projector does not fit is not this model's stub
+            return None
+        def embd(m):
+            return next((int(v) for k, v in m.items() if k.endswith(".embedding_length") and int(v or 0)), 0)
+        if embd(meta) and embd(meta) != embd(gguf_metadata(stub)):
+            return None
+        return stub
+
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True):
-        args = [cfg["exe"], "--mmproj", cfg["mmproj"], "--model", cfg["model"]]
+        model = cfg["model"]
+        stub = self._stub_model(Path(cfg["exe"]).parent, model, cfg["mmproj"])
+        if stub is not None:
+            if Path(model) != stub:
+                print(f"[mntq] images: vision.model = {stub} (metadata stub for the split/ple text model)", flush=True)
+            model = str(stub)
+        elif "vision-stub" in Path(model).name:
+            print(f"[mntq] images: vision.model = {model}", flush=True)
+        args = [cfg["exe"], "--mmproj", cfg["mmproj"], "--model", model]
         if cfg.get("gpu"):
             args.append("--gpu")
             if cfg.get("threads"):
@@ -4646,8 +4679,16 @@ class Service:
                 self.vision_job["log"] = (self.vision_job.get("log") or [])[-59:] + [text]
 
     def _vision_vocab(self, cfg: dict, fam: str, cand: Path) -> str:
-        """The GGUF `mntq-vision` reads beside the mmproj (`--model`): the config's own vision entry's, else - Qwen -
-        the model's own GGUF, else a *vocab*.gguf beside the mmproj (GLM's encoder reads its vocabulary from one)."""
+        """The GGUF `mntq-vision` reads beside the mmproj (`--model`): the metadata stub beside the encoder
+        when this model's text file is a split/ple shard the encoder cannot read whole, else the config's own
+        vision entry's, else - Qwen - the model's own GGUF, else a *vocab*.gguf beside the mmproj (GLM's
+        encoder reads its vocabulary from one)."""
+        have = next((str(cfg[key]["model"]) for key in ("vision", "vision_off")
+                     if isinstance(cfg.get(key), dict) and cfg[key].get("model")), None)
+        files0 = models.model_gguf_files(cfg)
+        stub = Vision._stub_model(VEXE.parent, have or (str(files0[0]) if files0 else None), cand)
+        if stub is not None:
+            return str(stub)
         for key in ("vision", "vision_off"):
             v = cfg.get(key)
             if isinstance(v, dict) and v.get("model") and Path(str(v["model"])).is_file():

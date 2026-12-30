@@ -23,7 +23,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from serve import models
-from serve.server import Service, StrataEngine, hot_draft_from_cfg
+from serve.server import Service, StrataEngine, Vision, hot_draft_from_cfg
 
 
 def _cfg(args):
@@ -242,6 +242,72 @@ class MmprojCompatTest(unittest.TestCase):
             validate_mmproj_compat(Path(self.REAL_BAD), Path(self.REAL_TEXT))
         self.assertIn("2560", str(cm.exception))
         self.assertIn("2048", str(cm.exception))
+
+
+class VisionStubTest(unittest.TestCase):
+    def _src(self, d, split=True):
+        src = Path(d) / "model-00001-of-00002.gguf"
+        kvs = [("general.architecture", 8, "qwen4exp"), ("qwen4exp.embedding_length", 4, 2048),
+               ("tokenizer.ggml.tokens", 9, None)]
+        # (synthetic writer only supports scalar/string KVs: tokens array added manually below)
+        import struct as _st
+        out = [b"GGUF", _st.pack("<IQQ", 3, 7, 5)]
+        def kv(k, t, v):
+            kb = k.encode()
+            seg = _st.pack("<Q", len(kb)) + kb + _st.pack("<I", t)
+            if t == 8:
+                vb = v.encode(); seg += _st.pack("<Q", len(vb)) + vb
+            elif t == 4:
+                seg += _st.pack("<I", v)
+            elif t == 9:   # string array ["a", "b"]
+                seg += _st.pack("<IQ", 8, 2)
+                for s in v:
+                    sb = s.encode(); seg += _st.pack("<Q", len(sb)) + sb
+            return seg
+        out.append(kv("general.architecture", 8, "qwen4exp"))
+        out.append(kv("qwen4exp.embedding_length", 4, 2048))
+        out.append(kv("tokenizer.ggml.tokens", 9, ["a", "b"]))
+        if split:
+            out.append(kv("split.no", 8, "0000"))
+            out.append(kv("split.count", 8, "0200"))
+        data = b"".join(out)
+        data += b"\x00" * (-len(data) % 32) + b"\x00" * 64   # (tensor infos: none; padding + slack)
+        src.write_bytes(data)
+        return src
+
+    def test_stub_strips_split_drops_tensors_keeps_metadata(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+        from make_vision_stub import make_stub
+        from mantiq_core.utils import gguf_metadata
+        with tempfile.TemporaryDirectory() as d:
+            src = self._src(d)
+            out = Path(d) / "build" / "qwen4-35b-vision-stub.gguf"
+            make_stub(src, out)
+            meta = gguf_metadata(out)
+            self.assertEqual(meta.get("general.architecture"), "qwen4exp")
+            self.assertEqual(meta.get("qwen4exp.embedding_length"), 2048)
+            self.assertEqual(meta.get("tokenizer.ggml.tokens"), ["a", "b"])
+            self.assertFalse([k for k in meta if k.startswith("split.")])
+            self.assertLess(out.stat().st_size, 4096)
+
+    def test_vision_resolves_split_model_to_stub_beside_exe(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            src = self._src(str(d))
+            bindir = d / "bin"; bindir.mkdir()
+            stub = bindir / "qwen4-35b-vision-stub.gguf"
+            _synth_gguf(stub, [("general.architecture", 8, "qwen4exp"),
+                               ("qwen4exp.embedding_length", 4, 2048)])
+            mm = d / "mmproj.gguf"
+            _synth_gguf(mm, [("general.architecture", 8, "clip"),
+                             ("clip.has_vision_encoder", 4, 1),
+                             ("clip.vision.projection_dim", 4, 2048)])
+            cfg = {"exe": str(bindir / "mntq-vision.exe"), "mmproj": str(mm),
+                   "model": str(src), "gpu": False}
+            v = Vision(cfg, start=False)
+            self.assertIn(str(stub), v.args)   # (split shard -> stub)
+            v2 = Vision({**cfg, "model": str(stub)}, start=False)
+            self.assertIn(str(stub), v2.args)  # (already the stub: stands)
 
 
 class SamplingKeysTest(unittest.TestCase):
