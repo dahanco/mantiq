@@ -753,7 +753,7 @@ def vision_step(a, pc, meta, llama: Path, d: Path, quant: str) -> dict | None:
             return None
     ok(f"vision encoder: {VEXE}")
     return {"exe": str(VEXE), "mmproj": str(files["mmproj"]), "model": str(files["vocab"]),
-            "gpu": pc.get("backend") not in ("cpu", "vulkan")}
+            "gpu": False}   # (CPU by default; Engine Settings -> Vision device switches it to the GPU)
 
 
 # ------------------------------------------------------------------------------------------------ DeepSeek-V4.1-Flash
@@ -2126,9 +2126,9 @@ def qwen_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, gguf: Path) 
     if not vision_encoder_ready(a, pc, meta, llama):
         return None
     ok(f"pictures: ON - the vision encoder {VEXE} with {files[0].name} ({m['download_gb']:.1f} GB on the SSD); it "
-       "starts only when a picture arrives, no VRAM kept for it")
+       "runs on the CPU by default (Engine Settings -> Vision device: GPU moves it onto the first GPU)")
     return {"exe": str(VEXE), "mmproj": str(files[0]), "model": str(gguf),
-            "gpu": pc.get("backend") not in ("cpu", "vulkan")}
+            "gpu": False}   # (CPU by default; Engine Settings -> Vision device switches it to the GPU)
 
 
 # ----------------------- the qwen35moe models: Qwen-3.8-35B-A3B (Distill), the setup's first, and Escha-W2's

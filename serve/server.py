@@ -4804,9 +4804,9 @@ class Service:
             cfg = models.read(p)
             args = [x for x in (cfg.get("args") or []) if x != "--vision"]
             if cand:
-                # `gpu` drives mntq-vision's --gpu: a CPU / Vulkan lane runs the encoder on the CPU (no --gpu)
-                cfg["vision"] = {"exe": str(VEXE), "mmproj": str(cand), "model": str(vocab),
-                                 "gpu": cfg.get("backend") not in ("cpu", "vulkan")}
+                # `gpu` drives mntq-vision's --gpu: CPU by default (Engine Settings -> Vision device switches
+                # it to the GPU, where the engine lends it VRAM while a picture is read)
+                cfg["vision"] = {"exe": str(VEXE), "mmproj": str(cand), "model": str(vocab), "gpu": False}
                 cfg.pop("vision_off", None)
                 args = args + ["--vision"]                 # (the engine's GENI requests, as the setup writes it)
                 self._vision_log(f"vision.exe    = {VEXE}")
