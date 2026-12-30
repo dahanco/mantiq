@@ -251,7 +251,7 @@ class VisionStubTest(unittest.TestCase):
                ("tokenizer.ggml.tokens", 9, None)]
         # (synthetic writer only supports scalar/string KVs: tokens array added manually below)
         import struct as _st
-        out = [b"GGUF", _st.pack("<IQQ", 3, 7, 5)]
+        out = [b"GGUF", _st.pack("<IQQ", 3, 0, 5)]
         def kv(k, t, v):
             kb = k.encode()
             seg = _st.pack("<Q", len(kb)) + kb + _st.pack("<I", t)
@@ -308,6 +308,34 @@ class VisionStubTest(unittest.TestCase):
             self.assertIn(str(stub), v.args)   # (split shard -> stub)
             v2 = Vision({**cfg, "model": str(stub)}, start=False)
             self.assertIn(str(stub), v2.args)  # (already the stub: stands)
+
+    def test_ensure_generates_once_and_reuses(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+        from make_vision_stub import ensure_vision_stub
+        from mantiq_core.utils import gguf_metadata
+        with tempfile.TemporaryDirectory() as d:
+            src = self._src(d)                    # split shard, synthetic
+            cache = Path(d) / "vision-stubs"
+            mm = Path(d) / "mmproj.gguf"
+            _synth_gguf(mm, [("general.architecture", 8, "clip"),
+                             ("clip.has_vision_encoder", 4, 1),
+                             ("clip.vision.projection_dim", 4, 2048)])
+            first = ensure_vision_stub(src, cache, mm)
+            self.assertIsNotNone(first)
+            self.assertTrue(first.is_file())
+            self.assertEqual(first.parent, cache)
+            meta = gguf_metadata(first)
+            self.assertEqual(meta.get("qwen4exp.embedding_length"), 2048)
+            self.assertFalse([k for k in meta if k.startswith("split.")])
+            mtime = first.stat().st_mtime_ns
+            second = ensure_vision_stub(src, cache, mm)   # (cached: same file, not regenerated)
+            self.assertEqual(second, first)
+            self.assertEqual(first.stat().st_mtime_ns, mtime)
+            # (a missing source falls back to the cached stub matched by projection width)
+            third = ensure_vision_stub(Path(d) / "gone.gguf", cache, mm)
+            self.assertEqual(third, first)
+            # (no match anywhere: None)
+            self.assertIsNone(ensure_vision_stub(Path(d) / "gone.gguf", Path(d) / "empty", None))
 
 
 class SamplingKeysTest(unittest.TestCase):

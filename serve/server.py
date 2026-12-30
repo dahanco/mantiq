@@ -2672,28 +2672,43 @@ class Vision:
 
     @staticmethod
     def _stub_model(exe_dir, model, mmproj):
-        """The metadata-only vision stub beside the encoder exe, when this config's text model is one the
-        encoder cannot/need not read whole: a split shard (llama's loader wants split.* in every part; the
+        """The metadata-only vision stub for this config's text model, when that file is one the encoder
+        cannot/need not read whole: a split shard (llama's loader wants split.* in every part; the
         strata-ple part 2 has none), a ple sidecar, or a missing file. The encoder loads its text model
         vocab-only - architecture, embedding width and tokenizer - which the stub carries (tools/
-        make_vision_stub.py). Used only when the stub describes the same trunk (embedding length) and the
-        projector fits it; else None (the config's model stands)."""
-        stub = Path(exe_dir) / "qwen4-35b-vision-stub.gguf"
-        if not stub.is_file():
-            return None
+        make_vision_stub.py). A stub beside the exe is used as-is; otherwise one is generated on demand
+        into vision-stubs/ next to the exe and cached there (tools.make_vision_stub.ensure_vision_stub).
+        Used only when the stub describes the same trunk (embedding length) and the projector fits it;
+        else None (the config's model stands)."""
         meta = gguf_metadata(Path(model)) if model and Path(model).is_file() else {}
         split = bool(meta.get("split.count")) or meta.get("general.architecture") == "strata-ple"
         if meta and not split:
             return None
+        exe_dir = Path(exe_dir)
+        cands = [exe_dir / "qwen4-35b-vision-stub.gguf"]
         try:
-            validate_mmproj_compat(mmproj, stub)
-        except Exception:   # noqa: BLE001 - a stub this projector does not fit is not this model's stub
-            return None
+            from make_vision_stub import ensure_vision_stub
+            gen = ensure_vision_stub(model, exe_dir / "vision-stubs", mmproj)
+            if gen is not None:
+                cands.append(Path(gen))
+        except Exception:   # noqa: BLE001 - no generator importable here: the beside-exe stub still counts
+            pass
+
         def embd(m):
             return next((int(v) for k, v in m.items() if k.endswith(".embedding_length") and int(v or 0)), 0)
-        if embd(meta) and embd(meta) != embd(gguf_metadata(stub)):
-            return None
-        return stub
+        seen = set()
+        for stub in cands:
+            if stub in seen or not stub.is_file():
+                continue
+            seen.add(stub)
+            try:
+                validate_mmproj_compat(mmproj, stub)
+            except Exception:   # noqa: BLE001 - a stub this projector does not fit is not this model's stub
+                continue
+            if embd(meta) and embd(meta) != embd(gguf_metadata(stub)):
+                continue
+            return stub
+        return None
 
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True):
         model = cfg["model"]
