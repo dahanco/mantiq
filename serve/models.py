@@ -630,6 +630,33 @@ def _vision_gpu(cfg: dict) -> bool:
     return bool(v.get("gpu")) if isinstance(v, dict) else False
 
 
+def _check_vision_mmproj(out: dict, cfg: dict) -> None:
+    """Refuse (ValueError, nothing saved) a save whose vision entry names an mmproj that does not project
+    into this model's embedding (its clip.vision.projection_dim != the model file's embedding length):
+    the encoder would run and the engine would refuse its records per request. Checked only when both
+    files are readable here - a config whose paths do not resolve on this PC keeps the picker/startup
+    checks (serve/server.py's set_model_vision validates strictly against the resolved text model)."""
+    v = out.get("vision")
+    if not isinstance(v, dict) or not v.get("mmproj"):
+        return
+    mm = Path(str(v["mmproj"]))
+    if not mm.is_file():
+        return
+    text = None
+    if v.get("model") and Path(str(v["model"])).is_file():
+        text = Path(str(v["model"]))
+    else:
+        files = model_gguf_files(cfg)
+        text = files[0] if files else None
+    if text is None:
+        return
+    try:
+        from mantiq_core.utils import validate_mmproj_compat
+    except Exception:   # noqa: BLE001 - no utils importable (a bare test run): the picker still checks
+        return
+    validate_mmproj_compat(mm, text)
+
+
 def _apply_vision_gpu(out: dict, s: dict) -> None:
     """The Vision device choice into the config's vision entry (and its kept-off twin, so turning Images back
     on keeps it). No encoder entry: nothing to write (a setup that never added one)."""
@@ -1007,6 +1034,7 @@ def apply(cfg: dict, settings: dict) -> dict:
             out["vision_off"] = out.pop("vision")
         args = [x for x in args if x != "--vision"] + (["--vision"] if out.get("vision") else [])
         _apply_vision_gpu(out, s)
+        _check_vision_mmproj(out, cfg)
         args = set_flag(args, "--vram-reserve-mib", reserve) if reserve is not None else \
             drop_flag(args, "--vram-reserve-mib")
         ec = _num(s, "expert_cache", 1, 1000000, "Expert cache")
@@ -1143,6 +1171,7 @@ def apply(cfg: dict, settings: dict) -> dict:
         elif not s.get("images") and out.get("vision"):
             out["vision_off"] = out.pop("vision")       # (kept, so Images can be switched on again)
         _apply_vision_gpu(out, s)
+        _check_vision_mmproj(out, cfg)
         args = set_flag(args, "--vram-reserve-mib", reserve) if reserve is not None else \
             drop_flag(args, "--vram-reserve-mib")
         # (a flag the config does not have is written only when its value changes: a config from an older setup, run

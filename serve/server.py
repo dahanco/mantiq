@@ -78,7 +78,7 @@ from mantiq_core.connect import (CheckResult, SUPPORTED_HARNESSES, audit_config,
                                  probe_server, probe_tool_call, provider_config, resolve_target,
                                  write_connect_config)
 from mantiq_core.constants import VEXE  # noqa: E402  (the image encoder build-vision/bin/mntq-vision)
-from mantiq_core.utils import gguf_has_mtp, validate_external_mtp, validate_vision_mmproj, write_mtp_marker  # noqa: E402
+from mantiq_core.utils import gguf_has_mtp, validate_external_mtp, validate_vision_mmproj, validate_mmproj_compat, write_mtp_marker  # noqa: E402
 
 try:                        # Mantiq's release (the dashboard's About; the engine's INFO carries none)
     MNTQ_VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip() or None
@@ -4698,6 +4698,7 @@ class Service:
             cand = Path(str(mmproj)).expanduser()
             validate_vision_mmproj(cand)                # (a ValueError naming what does not match)
             vocab = self._vision_vocab(cfg, fam, cand)  # (the encoder is compiled in _vision_run when it is missing)
+            validate_mmproj_compat(cand, vocab)         # (its projector must land in this model's embedding width)
         else:
             cand, vocab = None, None
         self._restart_busy()

@@ -1547,6 +1547,34 @@ def validate_vision_mmproj(cand) -> None:
         raise ValueError(f"{cand.name}: its header names no vision encoder (clip.has_vision_encoder is 0)")
 
 
+def validate_mmproj_compat(cand, text_model) -> None:
+    """Raise ValueError unless the mmproj `cand` projects into the text model `text_model`'s embedding:
+    a clip projector whose clip.vision.projection_dim is the model's embedding length. A projector made
+    for a wider/narrower trunk (e.g. Qwen3.8-Flash-Next's 2560 against Qwen4-35B's 2048) encodes fine but
+    the engine refuses its records per request ("bad embeddings file ... width 2048") - refuse it here,
+    at selection/save time, with the numbers named. A regular LLM GGUF (its architecture is not clip)
+    and a strata-ple sidecar are rejected the same way."""
+    cand, text_model = Path(cand), Path(text_model)
+    validate_vision_mmproj(cand)
+    meta = gguf_metadata(cand)
+    arch = str(meta.get("general.architecture") or "")
+    if arch and arch != "clip":
+        raise ValueError(f"{cand.name}: not an mmproj file (its architecture is {arch!r}, not 'clip') - "
+                         "choose the vision projector made for this model")
+    proj = int(meta.get("clip.vision.projection_dim") or 0)
+    if not proj:
+        raise ValueError(f"{cand.name}: its header names no clip.vision.projection_dim")
+    tmeta = gguf_metadata(text_model)
+    tarch = str(tmeta.get("general.architecture") or "")
+    n_embd = int(tmeta.get(f"{tarch}.embedding_length") or 0) if tarch else 0
+    if not n_embd:
+        raise ValueError(f"{text_model.name}: cannot read its embedding length to check a vision projector against")
+    if proj != n_embd:
+        raise ValueError(f"{cand.name}: incompatible vision projector - its projection_dim is {proj}, but "
+                         f"{text_model.name} requires {n_embd} (its embedding length). Choose the mmproj made "
+                         f"for this model, not another model's projector")
+
+
 def read_mtp_marker(pack: Path) -> dict | None:
     """A pack's mtp-source.json (what its mtp/ was built from), or None."""
     try:

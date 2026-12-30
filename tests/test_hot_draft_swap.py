@@ -153,6 +153,97 @@ class VisionGpuTest(unittest.TestCase):
         self.assertFalse(out["vision_off"]["gpu"])
 
 
+def _synth_gguf(path, kvs):
+    """A minimal GGUF header (version 3, no tensors): kvs = [(key, type, value)] with type 8=string, 4=uint32."""
+    import struct
+    out = [b"GGUF", struct.pack("<IQQ", 3, 0, len(kvs))]
+    for k, t, v in kvs:
+        kb = k.encode()
+        out.append(struct.pack("<Q", len(kb)) + kb)
+        out.append(struct.pack("<I", t))
+        if t == 8:
+            vb = v.encode()
+            out.append(struct.pack("<Q", len(vb)) + vb)
+        elif t == 4:
+            out.append(struct.pack("<I", v))
+        else:
+            raise AssertionError(t)
+    data = b"".join(out)
+    data += b"\x00" * (-len(data) % 32)
+    Path(path).write_bytes(data)
+
+
+class MmprojCompatTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.text = self.dir / "model.gguf"
+        _synth_gguf(self.text, [("general.architecture", 8, "qwen4exp"),
+                                ("qwen4exp.embedding_length", 4, 2048)])
+        self.good = self.dir / "mmproj-good.gguf"
+        _synth_gguf(self.good, [("general.architecture", 8, "clip"),
+                                ("clip.has_vision_encoder", 4, 1),
+                                ("clip.vision.projection_dim", 4, 2048)])
+        self.bad = self.dir / "mmproj-2560.gguf"
+        _synth_gguf(self.bad, [("general.architecture", 8, "clip"),
+                               ("clip.has_vision_encoder", 4, 1),
+                               ("clip.vision.projection_dim", 4, 2560)])
+
+    def test_matching_projection_accepted(self):
+        from mantiq_core.utils import validate_mmproj_compat
+        validate_mmproj_compat(self.good, self.text)   # (no raise)
+
+    def test_mismatched_projection_rejected_with_numbers(self):
+        from mantiq_core.utils import validate_mmproj_compat
+        with self.assertRaises(ValueError) as cm:
+            validate_mmproj_compat(self.bad, self.text)
+        msg = str(cm.exception)
+        self.assertIn("2560", msg)
+        self.assertIn("2048", msg)
+        self.assertIn("incompatible vision projector", msg)
+
+    def test_llm_file_and_ple_sidecar_rejected_as_mmproj(self):
+        from mantiq_core.utils import validate_mmproj_compat
+        with self.assertRaises(ValueError):
+            validate_mmproj_compat(self.text, self.text)          # a text model is not an mmproj
+        ple = self.dir / "ple.gguf"
+        _synth_gguf(ple, [("general.architecture", 8, "strata-ple"),
+                          ("clip.vision.projection_dim", 4, 2048)])
+        with self.assertRaises(ValueError):
+            validate_mmproj_compat(ple, self.text)
+
+    def test_apply_rejects_mismatch_and_save_leaves_config_untouched(self):
+        cfg = _cfg(GGUF_ARGS)
+        cfg["args"] = [str(self.text) if a == "model.gguf" else a for a in cfg["args"]]
+        cfg["vision"] = {"exe": "mntq-vision.exe", "mmproj": str(self.bad),
+                         "model": str(self.text), "gpu": True}
+        s = dict(models.shown_settings(cfg))
+        s["images"] = True
+        with self.assertRaises(ValueError) as cm:
+            models.apply(cfg, s)
+        self.assertIn("2560", str(cm.exception))
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "m.json"
+            p.write_text(json.dumps(cfg), encoding="utf-8")
+            before = p.read_bytes()
+            with self.assertRaises(ValueError):
+                models.save(p, s)
+            self.assertEqual(p.read_bytes(), before)   # (nothing was written)
+
+    REAL_TEXT = r"C:\gguf\Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf"
+    REAL_GOOD = r"C:\gguf\vision\Qwen4-35B-A3B-mmproj-Q4_K_S.gguf"
+    REAL_BAD = r"C:\gguf\vision\mmproj-F16.gguf"
+
+    @unittest.skipUnless(Path(REAL_TEXT).is_file() and Path(REAL_GOOD).is_file()
+                         and Path(REAL_BAD).is_file(), "real Qwen4/mmproj files not on this PC")
+    def test_real_mmproj_files(self):
+        from mantiq_core.utils import validate_mmproj_compat
+        validate_mmproj_compat(Path(self.REAL_GOOD), Path(self.REAL_TEXT))
+        with self.assertRaises(ValueError) as cm:
+            validate_mmproj_compat(Path(self.REAL_BAD), Path(self.REAL_TEXT))
+        self.assertIn("2560", str(cm.exception))
+        self.assertIn("2048", str(cm.exception))
+
+
 class SamplingKeysTest(unittest.TestCase):
     def test_hot_scalars_emitted(self):
         keys = StrataEngine.sampling_keys({"temperature": 0.7, "draft_conf": 0.4, "mtp_drafts": 2,
