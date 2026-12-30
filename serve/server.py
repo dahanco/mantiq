@@ -1627,6 +1627,7 @@ class StrataEngine:
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, required: bool = True):
         self.spawn = (exe, list(args), cwd, log, env)   # to start it again after it died (issue #27)
+        self.hot_draft = self.hot_from_args(args)   # the draft scalars this start carries (per-request GEN keys)
         self.start_error = None   # (required=False: why the start failed, the object still built - see below)
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
         self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
@@ -2037,6 +2038,63 @@ class StrataEngine:
         hist.append(st)
 
     @staticmethod
+    def hot_from_args(args: list) -> dict:
+        """The draft scalars an engine start's args carry, as the per-request overrides sampling_keys sends
+        (draft_conf / mtp_drafts / dflash_drafts / prompt_lookup): only what the flags name - an absent flag
+        keeps the engine's own default and sends nothing."""
+        out: dict = {}
+        dc = models.flag(list(args), "--draft-conf")
+        if dc is not None:
+            try:
+                out["draft_conf"] = float(dc)
+            except ValueError:
+                pass
+        mt = models.flag(list(args), "--mtp-max-t")   # drafts + 1 (the pending token); 1 = off
+        if mt is not None:
+            try:
+                out["mtp_drafts"] = max(0, int(mt) - 1)
+            except ValueError:
+                pass
+        if models.flag(list(args), "--draft") == "dflash2":
+            sp = models.flag(list(args), "--spec")   # the pack's window is drafts + 1
+            if sp is not None:
+                try:
+                    out["dflash_drafts"] = max(1, min(7, int(sp) - 1))
+                except ValueError:
+                    pass
+        else:
+            dn = models.flag(list(args), "--spec-draft-n-max")
+            if dn is not None:
+                try:
+                    out["dflash_drafts"] = max(1, min(7, int(dn)))
+                except ValueError:
+                    pass
+        sd = models.flag(list(args), "--suffix-draft")
+        if sd is not None:
+            try:
+                out["prompt_lookup"] = int(sd) != 0
+            except ValueError:
+                pass
+        return out
+
+    def set_hot_draft(self, hot: dict | None) -> None:
+        """Replace the per-request draft scalars (a settings save on the running model: they apply from the
+        next request, no engine restart)."""
+        self.hot_draft = {k: v for k, v in (hot or {}).items() if v is not None}
+
+    def _with_hot(self, sampling: dict | None) -> dict | None:
+        """`sampling` with the engine's hot draft scalars merged UNDER the request's own values. Only an
+        engine that advertises draft_swap=1 (the native Qwen serve) reads the keys; others keep their line."""
+        hot = getattr(self, "hot_draft", None)
+        if not hot or not (getattr(self, "info", None) or {}).get("draft_swap"):
+            return sampling
+        merged = dict(hot)
+        for k, v in (sampling or {}).items():
+            if v is not None:
+                merged[k] = v
+        return merged
+
+    @staticmethod
     def sampling_keys(sampling: dict) -> str:
         keys = ""
         t = sampling.get("temperature")
@@ -2074,6 +2132,21 @@ class StrataEngine:
             sn = tune.get("spec_n_min")   # ... drafts it keeps whatever their confidence
             if isinstance(sn, int) and not isinstance(sn, bool) and 0 <= sn <= 15:
                 tune_keys += f" spec_n_min={sn}"
+        # hot draft scalars (the run config's Engine Settings, merged under the request's own values by
+        # _with_hot): the native Qwen engine reads them per round and clamps them down-only to what it
+        # loaded (INFO draft_swap=1); other engines skip the unknown keys.
+        draft_keys = ""
+        dc = sampling.get("draft_conf")
+        if isinstance(dc, (int, float)) and not isinstance(dc, bool) and 0.0 <= float(dc) <= 1.0:
+            draft_keys += f" draft_conf={float(dc)!r}"
+        md = sampling.get("mtp_drafts")   # drafts an MTP round offers (0 = off: --mtp-max-t 1)
+        if isinstance(md, int) and not isinstance(md, bool) and 0 <= md <= 15:
+            draft_keys += f" mtp_drafts={md}"
+        dd = sampling.get("dflash_drafts")   # the cap of drafts a DFlash2 round offers (1..7)
+        if isinstance(dd, int) and not isinstance(dd, bool) and 1 <= dd <= 7:
+            draft_keys += f" dflash_drafts={dd}"
+        if isinstance(sampling.get("prompt_lookup"), bool):
+            draft_keys += f" prompt_lookup={1 if sampling['prompt_lookup'] else 0}"
         bias = sampling.get("logit_bias")      # {id: bias}, checked by the handler (logit_bias_of)
         bias_key = (" logit_bias=" + ",".join(f"{int(i)}:{float(b):g}" for i, b in sorted(bias.items()))
                     if isinstance(bias, dict) and bias else "")
@@ -2082,7 +2155,7 @@ class StrataEngine:
             # temperature 0 is greedy: the engine reads temperature=0 as that whatever else the line says, and no other
             # sampler key goes (with only a config's top_p the engine took its sampled path: not deterministic) - but
             # the penalties do: they change the logits greedy picks from (#273: a greedy answer's loops)
-            return (" temperature=0" + penalty_keys + think + tune_keys + StrataEngine.projection_key(sampling) +
+            return (" temperature=0" + penalty_keys + think + tune_keys + draft_keys + StrataEngine.projection_key(sampling) +
                     bias_key + StrataEngine.restore_keys(sampling) + StrataEngine.logprob_key(sampling) +
                     StrataEngine.keep_key(sampling) + StrataEngine.minreuse_key(sampling))
         if isinstance(t, (int, float)) and float(t) > 0.0:
@@ -2101,7 +2174,7 @@ class StrataEngine:
         seed = sampling.get("seed")
         if isinstance(seed, int) and seed > 0:
             keys += f" seed={seed}"
-        keys += think + tune_keys
+        keys += think + tune_keys + draft_keys
         return (keys + StrataEngine.projection_key(sampling) + bias_key + StrataEngine.restore_keys(sampling) +
                 StrataEngine.logprob_key(sampling) + StrataEngine.keep_key(sampling) +
                 StrataEngine.minreuse_key(sampling))
@@ -2209,8 +2282,8 @@ class StrataEngine:
         self.progress = None
         self.prefill_tok_s_mean = None
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})}{self.open_key(sampling or {})} {embeddings}" \
-            if embeddings else f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}{self.open_key(sampling or {})}"
+        head = f"GENI {int(max_new)}{self.sampling_keys(self._with_hot(sampling) or {})}{self.open_key(sampling or {})} {embeddings}" \
+            if embeddings else f"GEN {int(max_new)}{self.sampling_keys(self._with_hot(sampling) or {})}{self.open_key(sampling or {})}"
         try:
             self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
             self.proc.stdin.flush()
@@ -2399,7 +2472,7 @@ class StrataEngine:
         self._tls.rid = rid
         self.progress = None
         self.prefill_tok_s_mean = None
-        keys = self.sampling_keys(sampling or {}) + self.open_key(sampling or {}) + f" rid={rid}"
+        keys = self.sampling_keys(self._with_hot(sampling) or {}) + self.open_key(sampling or {}) + f" rid={rid}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         done = False
         try:
@@ -3344,6 +3417,29 @@ class Detokenizer:
         return delta
 
 
+def vision_start_safe(vcfg, log=None, env=None):
+    """A started Vision encoder, or None (pictures refused): an encoder that cannot load its text model -
+    e.g. a Mantiq split whose part 2 is the strata-ple sidecar the bundled llama loader rejects - must not
+    kill the whole server at startup (the restart-sync path already degrades this way)."""
+    if not (vcfg or {}).get("gpu"):   # CPU encoder chosen: launch it directly, no GPU attempt first
+        try:
+            return Vision(vcfg, log=log, env=env)
+        except Exception as e:  # noqa: BLE001
+            print(f"[mntq] images: the vision encoder did not start ({e}) - pictures are refused until it does",
+                  flush=True)
+            return None
+    try:
+        return Vision(vcfg, log=log, env=env)
+    except Exception as e:  # noqa: BLE001 - a GPU encoder that cannot start (a tight card) retries on the CPU
+        print(f"[mntq] images: the vision encoder did not start ({e}); trying the CPU", flush=True)
+    try:
+        return Vision(dict(vcfg, gpu=False), log=log, env=env)
+    except Exception as e:  # noqa: BLE001
+        print(f"[mntq] images: the vision encoder did not start ({e}) - pictures are refused until it does",
+              flush=True)
+        return None
+
+
 def speculation_modes(info: dict, dspark=None, lookup=None) -> list:
     """The drafters an engine runs with, for the Monitor's Speculation: DSpark (DeepSeek's server says, MiniMax's engine
     itself), DFlash2 or MTP (GLM's INFO dflash= / mtp=: its DFlash decode takes the request first, else MTP; CYBER-FROST's
@@ -3371,6 +3467,17 @@ def request_spec_off(sampling) -> bool:
     """A request that switches drafting off for itself (the GLM engine's spec=1: the plain token loop)."""
     tune = (sampling or {}).get("strata_tune")
     return isinstance(tune, dict) and tune.get("spec") == 1 and not isinstance(tune.get("spec"), bool)
+
+
+def hot_draft_from_cfg(cfg: dict) -> dict:
+    """The hot draft scalars a config carries (models.shown_settings' draft_conf / mtp_drafts /
+    dflash_drafts / prompt_lookup), for StrataEngine.set_hot_draft after a save on the running model."""
+    try:
+        shown = models.shown_settings(cfg)
+    except Exception:   # noqa: BLE001 - a config the page cannot show keeps the engine's current scalars
+        return {}
+    return {k: shown[k] for k in ("draft_conf", "mtp_drafts", "dflash_drafts", "prompt_lookup")
+            if shown.get(k) is not None}
 
 
 class RequestStat:
@@ -4196,12 +4303,26 @@ class Service:
         if running:
             self._restart_busy()
         out = models.save(p, settings)
-        restarts = bool(running and out["changed"] and os.environ.get("MNTQ_RESTART_ON_UPDATE"))
-        if restarts:
-            self._restart_into(p, "settings")
+        restarts = swapped = False
+        if running and (out.get("changed") or out.get("swap") or out.get("hot")):
+            cfg = models.read(p)
+            # (a drafter kind/file change the resident engine can hot-swap: no restart, the trunk stays loaded)
+            if out.get("swap") and not out.get("changed") and self._try_swap_draft(cfg):
+                swapped = True
+            else:
+                if hasattr(self.engine, "set_hot_draft"):   # hot scalars: live from the next request
+                    self.engine.set_hot_draft(hot_draft_from_cfg(cfg))
+                restarts = bool((out.get("changed") or out.get("swap"))
+                                and os.environ.get("MNTQ_RESTART_ON_UPDATE"))
+                if restarts:
+                    self._restart_into(p, "settings")
         print(f"[mntq] {p.name}: engine settings saved" + (": Mantiq starts again with them" if restarts else
-              " - they apply from its next start" if out["changed"] else " (nothing changed)"), flush=True)
-        return {**out, "running": running, "restarts": restarts}
+              ": the model hot-swapped its drafter (weights stayed loaded)" if swapped else
+              ": draft settings live from the next request" if running and out.get("hot") and not out.get("changed")
+              and not out.get("swap") else
+              " - they apply from its next start" if (out.get("changed") or out.get("swap")) else " (nothing changed)"),
+              flush=True)
+        return {**out, "running": running, "restarts": restarts, "swapped": swapped}
 
     # ------------------------------------------------ external MTP (the Models page's Draft chip)
     def _refresh_spawn(self, cfg: dict) -> None:
@@ -4215,6 +4336,58 @@ class Service:
             return
         exe0, _args0, cwd0, log0, _env0 = spawn
         self.engine.spawn = (exe0, engine_args(cfg), cwd0, log0, child_env(cfg))
+
+    # ------------------------------------------------ in-engine draft hot-swap (the resident Qwen engine)
+    def _swap_eligible(self) -> bool:
+        """The resident engine can swap its drafter between requests (its INFO advertises draft_swap=1: the
+        native Qwen single-conversation serve; multi-row engines and every other family keep the reload)."""
+        eng = self.engine
+        info = getattr(eng, "info", {}) or {}
+        return bool(hasattr(eng, "command") and not getattr(eng, "multi", 0) and info.get("draft_swap") == 1)
+
+    @staticmethod
+    def _draft_target(cfg: dict) -> tuple[str, str, str, int]:
+        """(kind, path, vocab, spec) the config's args draft with, for a DRAFT swap: the DF2P pack, the
+        DFlash2 GGUF, the MTP pack dir (kind "none" with its path when --mtp-max-t 1 keeps drafting off -
+        the MTP layer stays loaded so a later swap back needs no reload), or none without a drafter."""
+        args = cfg.get("args") or []
+        spec = models._int(models.flag(args, "--spec"), 0) or 0
+        if models.flag(args, "--draft") == "dflash2":
+            return ("dflash2", str(models.flag(args, "--draft-model") or ""),
+                    str(models.flag(args, "--mtp-draft-vocab") or ""), spec)
+        if models.flag(args, "--dflash"):
+            return ("dflash", str(models.flag(args, "--dflash")), "", spec)
+        if models.flag(args, "--mtp"):
+            kind = "none" if models.flag(args, "--mtp-max-t") == "1" else "mtp"
+            return (kind, str(models.flag(args, "--mtp")), "", spec)
+        return ("none", "", "", spec)
+
+    def _try_swap_draft(self, cfg: dict, target: tuple | None = None) -> bool:
+        """Hot-swap the resident engine's drafter to `cfg`'s (between requests, under the FIFO; the base
+        weights and the conversations' KV stay resident).  False - nothing sent, or the engine declined
+        and rolled back - when the engine cannot swap to it (a wider verify window than it loaded, an old
+        or multi-row engine): the caller then takes its usual reload/next-start path."""
+        if not self._swap_eligible():
+            return False
+        kind, path, vocab, spec = target or self._draft_target(cfg)
+        info = getattr(self.engine, "info", {}) or {}
+        if isinstance(info.get("spec"), int) and spec > info["spec"]:
+            return False   # (the verify window is sized at load; a wider one needs the reload)
+        if kind != "none" and not path:
+            return False
+        line = "DRAFT\t" + kind + "\t" + path + (("\t" + vocab) if vocab else "")
+        try:
+            with self.fifo:   # (no request in flight: the engine answers between requests only)
+                self.engine.command(line, "DRAFTED", timeout=180)
+        except (ValueError, EngineDied) as e:
+            print(f"[mntq] the in-engine draft swap was declined ({e}); it applies from the next start",
+                  flush=True)
+            return False
+        if hasattr(self.engine, "set_hot_draft"):
+            self.engine.set_hot_draft(hot_draft_from_cfg(cfg))
+        print(f"[mntq] the drafter hot-swapped to {kind}{f' ({Path(path).name})' if path else ''}"
+              " - the model stayed loaded", flush=True)
+        return True
 
     def mtp_snapshot(self) -> dict | None:
         """The external-MTP build running now (or the last one), as the page polls it.  Its last output lines
@@ -4284,8 +4457,11 @@ class Service:
         back the current <pack>/mtp up, build the new drafter beside it, swap it in, record the choice in
         the config (installer.mtp_external) and the pack marker, then load the model again if it was loaded."""
         was_loaded = False
+        # (the resident native Qwen engine can hot-swap its MTP pack in place: build beside the running
+        # model, swap the files under the FIFO, and swap the drafter in the engine - no unload, no reload)
+        hot = bool(self._is_running(p) and self._swap_eligible())
         try:
-            if self._is_running(p):
+            if self._is_running(p) and not hot:
                 self._mtp_set(state="working", stage="stopping",
                               message="Stopping the model so its drafter files are free…")
                 for _ in range(30):                   # (unload waits for no request in flight or queued)
@@ -4398,6 +4574,19 @@ class Service:
             models.write(p, cfg)
             self._refresh_spawn(cfg)   # (the reload below must run the flags just written, not the spawn's)
             write_mtp_marker(pack, cand, external)
+            if hot:
+                if self._try_swap_draft(cfg):
+                    self._mtp_set(stage="done",
+                                  message="The model is running with the new MTP drafter (hot-swapped, weights stayed loaded)")
+                    self._mtp_set(state="success", error=None)
+                    print(f"[mntq] {p.name}: MTP drafter now built from {cand.name} (hot-swapped, model stayed loaded)",
+                          flush=True)
+                    return
+                was_loaded = True   # (declined: stop cleanly and take the reload path below)
+                for _ in range(30):
+                    if self.unload() in ("unloaded", "not loaded"):
+                        break
+                    time.sleep(2)
             self._mtp_set(stage="done" if not was_loaded else "restarting",
                           message="Loading the model with the new MTP drafter…" if was_loaded
                           else "The new MTP drafter applies from its next start")
@@ -4637,8 +4826,9 @@ class Service:
         config's --dflash (dropping --mtp so DFlash2 runs alone, and raising --spec to fit its block), and load the
         model again if it was loaded."""
         was_loaded = False
+        hot = bool(self._is_running(p) and self._swap_eligible())   # (swap in place, no unload: see _mtp_run)
         try:
-            if self._is_running(p):
+            if self._is_running(p) and not hot:
                 self._dflash_set(state="working", stage="stopping",
                                  message="Stopping the model so its drafter can change…")
                 for _ in range(30):                       # (unload waits for no request in flight or queued)
@@ -4695,6 +4885,20 @@ class Service:
             cfg["args"] = args
             models.write(p, cfg)
             self._refresh_spawn(cfg)   # (the reload below must run the flags just written, not the spawn's)
+            if hot:
+                if self._try_swap_draft(cfg):
+                    self._dflash_set(stage="done",
+                                     message="The model is running with the new DFlash2 drafter (hot-swapped, weights stayed loaded)")
+                    self._dflash_set(state="success", error=None)
+                    print(f"[mntq] {p.name}: DFlash2 drafter "
+                          + (f"set to {cand.name}" if cand else "back to the file beside the model")
+                          + " (hot-swapped, model stayed loaded)", flush=True)
+                    return
+                was_loaded = True   # (declined: stop cleanly and take the reload path below)
+                for _ in range(30):
+                    if self.unload() in ("unloaded", "not loaded"):
+                        break
+                    time.sleep(2)
             self._dflash_set(stage="done" if not was_loaded else "restarting",
                              message="Loading the model with the new DFlash2 drafter…" if was_loaded
                              else "The DFlash2 drafter applies from the model's next start")
@@ -4739,13 +4943,19 @@ class Service:
         p = Path(self.config_path)
         self._restart_busy()
         out = models.turbo_enable(p) if on else models.turbo_disable(p)
-        restarts = bool(out["changed"] and os.environ.get("MNTQ_RESTART_ON_UPDATE"))
-        if restarts:
-            self._restart_into(p, "settings")
+        restarts = swapped = False
+        if out.get("swap") and not out.get("changed") and self._try_swap_draft(models.read(p)):
+            swapped = True   # (Turbo's drafter change, hot-swapped like a Draft-chip change)
+        else:
+            if hasattr(self.engine, "set_hot_draft"):
+                self.engine.set_hot_draft(hot_draft_from_cfg(models.read(p)))
+            restarts = bool((out.get("changed") or out.get("swap")) and os.environ.get("MNTQ_RESTART_ON_UPDATE"))
+            if restarts:
+                self._restart_into(p, "settings")
         print(f"[mntq] Turbo {'on' if on else 'off'}: {p.name}" + (": Mantiq starts again" if restarts else
               " - the engine settings apply from its next start" if out["changed"] else " (the engine needs no restart)"),
               flush=True)
-        return {**self.turbo_info(), "restarting_now": restarts, "changed": out["changed"]}
+        return {**self.turbo_info(), "restarting_now": restarts, "changed": out["changed"], "swapped": swapped}
 
     def switch_model(self, name) -> dict:
         """The Models page's Switch: the config `name` becomes the most recently used one (a start without --config
@@ -10235,7 +10445,7 @@ def main() -> int:
             print("loading the vision encoder ...", flush=True)
             if svc is not None:
                 engine.load_progress.update(label="Loading the vision encoder…")
-            vision = Vision(vcfg, log=vlog, env=venv)
+            vision = vision_start_safe(vcfg, log=vlog, env=venv)
         print("loading the model (the first start takes a minute or two) ...", flush=True)
         if len(gpu_list(cfg)) > 1:
             print(f"[mntq] layer split across GPUs {gpu_list(cfg)} ({cfg.get('layer_split') or 'auto'})", flush=True)
@@ -10286,7 +10496,7 @@ def main() -> int:
             else:   # the model's GPU memory is too small to lend that much (or an engine without lending)
                 print("[mntq] images: the model cannot lend the vision encoder its GPU memory here - the encoder "
                       "runs on the CPU", flush=True)
-                vision = Vision(dict(vcfg, gpu=False), log=vlog, env=venv)
+                vision = vision_start_safe(dict(vcfg, gpu=False), log=vlog, env=venv)
     elif a.engine == "llama" and cfg:
         # The bundled llama-server behind Mantiq's dashboard: Qwen4's qwen4exp on a CPU-only install (the ggml CPU
         # engine does not implement it).  A dense lane added by add_dense_model keeps its direct llama-server start.

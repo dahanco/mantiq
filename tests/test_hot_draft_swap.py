@@ -1,0 +1,296 @@
+"""Hot/live draft settings + the in-engine draft hot-swap (serve/server.py, serve/models.py):
+
+  python -m unittest tests.test_hot_draft_swap -v     (pytest-compatible)
+
+Covered without a GPU or a real engine:
+  - models._classify / save: which Engine Settings changes are hot (per-request GEN keys, no restart),
+    which are a draft swap, and which still need the reload (context, --parallel slots, spec raised).
+  - StrataEngine.sampling_keys: the draft_conf=/mtp_drafts=/dflash_drafts=/prompt_lookup= keys and
+    their validation/clamping; _with_hot: the run config's scalars under the request's own values.
+  - Service._draft_target / _try_swap_draft against a fake engine: the DRAFT line's framing and the
+    eligibility rules (draft_swap advertised, single-conversation, spec not wider than loaded).
+The engine side (src/program/generate.cpp's DRAFT command + the per-round clamps) is exercised by a
+live serve; see docs in the PR/commit message.
+"""
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from serve import models
+from serve.server import Service, StrataEngine, hot_draft_from_cfg
+
+
+def _cfg(args):
+    return {"args": list(args), "gpu": [0], "model_name": "qwen4exp",
+            "installer": {"family": "qwen"}}
+
+
+GGUF_ARGS = ["--pack", "packdir", "--native", "model.gguf", "--max-context", "32768",
+             "--spec", "4", "--suffix-draft", "4",
+             "--dflash", "Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf",
+             "--spec-draft-n-max", "3", "--draft-conf", "0.7"]
+MTP_ARGS = ["--pack", "packdir", "--native", "model.gguf", "--max-context", "32768",
+            "--spec", "6", "--suffix-draft", "4", "--mtp", "packdir/mtp", "--mtp-max-t", "2"]
+
+
+class SaveClassifyTest(unittest.TestCase):
+    def _save(self, args, **changes):
+        # (normalize through apply() first: a setup-written config already carries apply's defaults,
+        # so the classification measures only the change under test)
+        cfg = models.apply(_cfg(args), models.shown_settings(_cfg(args)))
+        s = dict(models.shown_settings(cfg))
+        s.update(changes)
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "m.json"
+            p.write_text(json.dumps(cfg), encoding="utf-8")
+            return models.save(p, s)
+
+    def _classify_args(self, old_args, new_args):
+        return models._classify(_cfg(old_args), _cfg(new_args))
+
+    def test_draft_conf_is_hot_only(self):
+        out = self._save(GGUF_ARGS, draft_conf=0.4)
+        self.assertTrue(out["hot"])
+        self.assertFalse(out["changed"])
+        self.assertFalse(out["swap"])
+
+    def test_prompt_lookup_toggle_is_hot_only(self):
+        out = self._save(GGUF_ARGS, prompt_lookup=False)
+        self.assertTrue(out["hot"])
+        self.assertFalse(out["changed"])
+        self.assertFalse(out["swap"])
+
+    def test_mtp_drafts_within_spec_is_hot(self):
+        # (hand-built: apply() would need a built <pack>/mtp on disk; _classify reads args only)
+        args = list(MTP_ARGS)                             # --mtp-max-t 2 -> 4 (3 drafts), --spec stays 6
+        args[args.index("--mtp-max-t") + 1] = "4"
+        reload_needed, hot, swap = self._classify_args(MTP_ARGS, args)
+        self.assertTrue(hot)
+        self.assertFalse(reload_needed)
+
+    def test_mtp_drafts_forcing_spec_up_reloads(self):
+        args = list(MTP_ARGS)
+        args[args.index("--mtp-max-t") + 1] = "6"         # 5 drafts needs --spec 7 (apply's drafts+2)
+        args[args.index("--spec") + 1] = "7"
+        reload_needed, hot, swap = self._classify_args(MTP_ARGS, args)
+        self.assertTrue(reload_needed)
+
+    def test_dflash_drafts_gguf_is_hot(self):
+        out = self._save(GGUF_ARGS, dflash_drafts=5)      # --spec-draft-n-max 5 (spec 6 > 4 also raised!)
+        # (apply raises --spec to drafts+1 = 6: wider than loaded, so this one is a reload)
+        self.assertTrue(out["changed"])
+
+    def test_pack_dflash_drafts_lower_hot_raise_reloads(self):
+        pack = Path(r"C:\gguf\Dflash\dflash2-q4_0-sel4.pack")
+        if not pack.is_file():
+            self.skipTest("DF2P pack not on this PC")
+        args = ["--pack", "packdir", "--native", "model.gguf", "--max-context", "32768",
+                "--spec", "4", "--suffix-draft", "4", "--draft", "dflash2",
+                "--draft-model", str(pack), "--draft-conf", "0.7"]
+        low = self._save(args, dflash_drafts=2)           # --spec 3 <= 4: live-clamped down
+        self.assertTrue(low["hot"])
+        self.assertFalse(low["changed"])
+        high = self._save(args, dflash_drafts=6)          # --spec 7 > 4: the window widens at load
+        self.assertTrue(high["changed"])
+
+    def test_context_change_reloads(self):
+        shown = models.shown_settings(_cfg(GGUF_ARGS))
+        other = next(c for c in models.CONTEXTS if c != shown["context"])
+        out = self._save(GGUF_ARGS, context=other)
+        self.assertTrue(out["changed"])
+        self.assertFalse(out["hot"])
+
+    def test_parallel_change_reloads(self):
+        out = self._save(GGUF_ARGS, parallel=2)
+        self.assertTrue(out["changed"])
+        self.assertFalse(out["hot"])
+
+    def test_draft_off_is_hot_not_reload(self):
+        args = list(MTP_ARGS)                             # draft "none" is --mtp-max-t 1 (apply's form)
+        args[args.index("--mtp-max-t") + 1] = "1"
+        reload_needed, hot, swap = self._classify_args(MTP_ARGS, args)
+        self.assertFalse(reload_needed)                   # the hot key mtp_drafts=0 carries it live
+        self.assertTrue(hot)
+        self.assertFalse(swap)
+
+    def test_draft_file_change_is_swap(self):
+        args = list(MTP_ARGS)
+        args[args.index("--mtp") + 1] = "packdir/mtp-v2"
+        reload_needed, hot, swap = self._classify_args(MTP_ARGS, args)
+        self.assertFalse(reload_needed)
+        self.assertTrue(swap)
+
+
+class VisionGpuTest(unittest.TestCase):
+    def _cfg_vision(self, gpu):
+        cfg = _cfg(GGUF_ARGS)
+        cfg["vision"] = {"exe": "mntq-vision.exe", "mmproj": "mm.gguf", "model": "t.gguf", "gpu": gpu}
+        return cfg
+
+    def test_shown_and_apply_round_trip(self):
+        cfg = self._cfg_vision(True)
+        shown = models.shown_settings(cfg)
+        self.assertTrue(shown["vision_gpu"])
+        out = models.apply(cfg, {**shown, "vision_gpu": False})
+        self.assertFalse(out["vision"]["gpu"])
+
+    def test_gpu_flip_is_reload_class(self):
+        cfg = self._cfg_vision(True)
+        new = models.apply(cfg, {**models.shown_settings(cfg), "vision_gpu": False})
+        reload_needed, hot, swap = models._classify(cfg, new)
+        self.assertTrue(reload_needed)   # vis_cap sizing + encoder launch flags change at start
+        self.assertFalse(hot)
+
+    def test_choice_rides_in_vision_off(self):
+        cfg = self._cfg_vision(True)
+        out = models.apply(cfg, {**models.shown_settings(cfg), "vision_gpu": False, "images": False})
+        self.assertFalse(out["vision_off"]["gpu"])
+
+
+class SamplingKeysTest(unittest.TestCase):
+    def test_hot_scalars_emitted(self):
+        keys = StrataEngine.sampling_keys({"temperature": 0.7, "draft_conf": 0.4, "mtp_drafts": 2,
+                                           "dflash_drafts": 3, "prompt_lookup": False})
+        self.assertIn("draft_conf=0.4", keys)
+        self.assertIn("mtp_drafts=2", keys)
+        self.assertIn("dflash_drafts=3", keys)
+        self.assertIn("prompt_lookup=0", keys)
+
+    def test_hot_scalars_on_greedy_path_too(self):
+        keys = StrataEngine.sampling_keys({"temperature": 0, "mtp_drafts": 0, "prompt_lookup": True})
+        self.assertIn("mtp_drafts=0", keys)               # 0 = drafting off, a deliberate ask
+        self.assertIn("prompt_lookup=1", keys)
+        self.assertNotIn("draft_conf=", keys)
+
+    def test_out_of_range_values_skipped(self):
+        keys = StrataEngine.sampling_keys({"draft_conf": 1.5, "mtp_drafts": 99, "dflash_drafts": 9,
+                                           "prompt_lookup": "yes"})
+        self.assertNotIn("draft_conf=", keys)
+        self.assertNotIn("mtp_drafts=", keys)
+        self.assertNotIn("dflash_drafts=", keys)
+        self.assertNotIn("prompt_lookup=", keys)
+
+    def test_absent_by_default(self):
+        self.assertNotIn("draft_conf=", StrataEngine.sampling_keys({}))
+        self.assertNotIn("mtp_drafts=", StrataEngine.sampling_keys({"temperature": 0}))
+
+
+class HotFromArgsTest(unittest.TestCase):
+    def test_derivation(self):
+        hot = StrataEngine.hot_from_args(GGUF_ARGS)
+        self.assertEqual(hot["draft_conf"], 0.7)
+        self.assertEqual(hot["dflash_drafts"], 3)
+        self.assertTrue(hot["prompt_lookup"])
+        self.assertNotIn("mtp_drafts", hot)
+
+    def test_mtp_args(self):
+        hot = StrataEngine.hot_from_args(MTP_ARGS)
+        self.assertEqual(hot["mtp_drafts"], 1)            # --mtp-max-t 2 = 1 draft a round
+        self.assertNotIn("dflash_drafts", hot)
+
+    def test_pack_spec_maps_to_drafts(self):
+        hot = StrataEngine.hot_from_args(
+            ["--draft", "dflash2", "--draft-model", "x.pack", "--spec", "5"])
+        self.assertEqual(hot["dflash_drafts"], 4)
+
+
+class WithHotTest(unittest.TestCase):
+    def _engine(self, info):
+        e = object.__new__(StrataEngine)
+        e.hot_draft = {"draft_conf": 0.3, "mtp_drafts": 2}
+        e.info = info
+        return e
+
+    def test_merged_under_request_values(self):
+        merged = self._engine({"draft_swap": 1})._with_hot({"temperature": 0.7, "mtp_drafts": 4})
+        self.assertEqual(merged["draft_conf"], 0.3)
+        self.assertEqual(merged["mtp_drafts"], 4)         # (the request's own wins)
+
+    def test_not_sent_to_engines_without_draft_swap(self):
+        e = self._engine({})
+        self.assertEqual(e._with_hot({"temperature": 0.7}), {"temperature": 0.7})
+
+    def test_none_values_do_not_override(self):
+        merged = self._engine({"draft_swap": 1})._with_hot({"draft_conf": None})
+        self.assertEqual(merged["draft_conf"], 0.3)
+
+
+class FakeEngine:
+    def __init__(self, info=None, multi=0, error=None):
+        self.info = info if info is not None else {"draft_swap": 1, "spec": 4}
+        self.multi = multi
+        self.error = error
+        self.sent = []
+        self.hot = None
+
+    def command(self, line, expect, timeout=60):
+        if self.error:
+            raise ValueError(self.error)
+        self.sent.append((line, expect))
+        return "DRAFTED mtp"
+
+    def set_hot_draft(self, hot):
+        self.hot = hot
+
+
+class SwapDraftTest(unittest.TestCase):
+    def _svc(self, engine):
+        svc = object.__new__(Service)
+        svc.engine = engine
+        svc.fifo = threading.Lock()
+        return svc
+
+    def test_target_from_args(self):
+        self.assertEqual(Service._draft_target(_cfg(MTP_ARGS)), ("mtp", "packdir/mtp", "", 6))
+        none_cfg = _cfg(["--mtp", "packdir/mtp", "--mtp-max-t", "1", "--spec", "4"])
+        self.assertEqual(Service._draft_target(none_cfg), ("none", "packdir/mtp", "", 4))
+        pack_cfg = _cfg(["--draft", "dflash2", "--draft-model", "x.pack",
+                         "--mtp-draft-vocab", "v.bin", "--spec", "4"])
+        self.assertEqual(Service._draft_target(pack_cfg), ("dflash2", "x.pack", "v.bin", 4))
+        gguf_cfg = _cfg(["--dflash", "d.gguf", "--spec", "4"])
+        self.assertEqual(Service._draft_target(gguf_cfg), ("dflash", "d.gguf", "", 4))
+
+    def test_swap_sends_tabbed_draft_line(self):
+        eng = FakeEngine()
+        svc = self._svc(eng)
+        cfg = _cfg(["--mtp", "packdir/mtp", "--mtp-max-t", "2", "--spec", "4"])
+        self.assertTrue(svc._try_swap_draft(cfg))
+        line, expect = eng.sent[0]
+        self.assertEqual(line, "DRAFT\tmtp\tpackdir/mtp")
+        self.assertEqual(expect, "DRAFTED")
+        self.assertIsNotNone(eng.hot)                     # (the hot scalars follow the swap)
+
+    def test_wider_spec_declined_without_sending(self):
+        eng = FakeEngine()
+        svc = self._svc(eng)
+        cfg = _cfg(["--mtp", "packdir/mtp", "--spec", "9"])   # engine loaded a 4-wide window
+        self.assertFalse(svc._try_swap_draft(cfg))
+        self.assertEqual(eng.sent, [])
+
+    def test_multi_row_engine_declined(self):
+        eng = FakeEngine(multi=4)
+        self.assertFalse(self._svc(eng)._try_swap_draft(_cfg(MTP_ARGS)))
+
+    def test_engine_without_draft_swap_declined(self):
+        eng = FakeEngine(info={"spec": 4})
+        self.assertFalse(self._svc(eng)._try_swap_draft(_cfg(MTP_ARGS)))
+        self.assertEqual(eng.sent, [])
+
+    def test_engine_err_declined(self):
+        eng = FakeEngine(error="pack hidden does not match target n_embd (previous drafter restored)")
+        self.assertFalse(self._svc(eng)._try_swap_draft(_cfg(MTP_ARGS)))
+
+    def test_hot_from_cfg(self):
+        hot = hot_draft_from_cfg(_cfg(MTP_ARGS))
+        self.assertEqual(hot["mtp_drafts"], 1)
+        self.assertTrue(hot["prompt_lookup"])
+
+
+if __name__ == "__main__":
+    unittest.main()

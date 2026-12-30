@@ -105,6 +105,9 @@ EXE = BUILD / ("mntq.exe" if WIN else "mntq")
 STAMP = BUILD / "MNTQ-BUILD.json"                  # what the engine in build/ was compiled from and for
 VBUILD = ROOT / "build-vision"
 VEXE = VBUILD / "bin" / ("mntq-vision.exe" if WIN else "mntq-vision")  # the image encoder (llama.cpp's mtmd)
+_unified_vexe = BUILD / ("mntq-vision.exe" if WIN else "mntq-vision")
+if _unified_vexe.is_file():   # unified layout: the encoder beside the engine, sharing its CUDA DLLs
+    VEXE = _unified_vexe
 VSTAMP = VBUILD / "MNTQ-BUILD.json"
 MIN_CC = 60                                        # Pascal and newer (the GLM path; see arch_setting) ...
 VALIDATED_CC = 70                                  # ... Volta (V100) and newer validated, Pascal experimental (#212)

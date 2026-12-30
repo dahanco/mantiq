@@ -8196,6 +8196,7 @@ int main(int argc, char** argv) {
         // the non-pipelined single-GPU flow).  Returns the draft count, or -1 on a CUDA error.
         // MNTQ_DFLASH_NO_DRAFT takes the third DFlash2 step out (with verify.cpp's NO_TAP / NO_INJ): the bisect that
         // separates a fault in the drafter itself from one in the tap / injection plumbing.  A diagnostic, not a setting.
+        float live_draft_conf = -1.0f;   // per-request --draft-conf override (GEN draft_conf=; <0: startup)
         const bool dflash_no_draft = std::getenv("MNTQ_DFLASH_NO_DRAFT") != nullptr;
         auto dflash_round = [&](int32_t anchor, int64_t N, int room, float p_min, int32_t* d, std::string& e) -> int {
             if (room <= 0) return 0;
@@ -8208,8 +8209,9 @@ int main(int argc, char** argv) {
             // STRATA_GLM_DFLASH_CUM, else 0.7; an explicit --draft-conf 0 disables it)
             static const float dflash_env_cum = std::getenv("STRATA_GLM_DFLASH_CUM")
                 ? (float) std::atof(std::getenv("STRATA_GLM_DFLASH_CUM")) : -1.0f;
-            const float p_cum = o.draft_conf_set ? (float) o.draft_conf
-                                                 : (dflash_env_cum >= 0.0f ? dflash_env_cum : 0.7f);
+            const float p_cum = live_draft_conf >= 0.0f ? live_draft_conf
+                            : (o.draft_conf_set ? (float) o.draft_conf
+                                                 : (dflash_env_cum >= 0.0f ? dflash_env_cum : 0.7f));
             if (!dflash.draft_finish(dfl_out, e, nullptr, 0, p_cum)) return -1;
             const int n = (int) std::min<size_t>(dfl_out.size(), (size_t) room);
             for (int i = 0; i < n; ++i) d[i] = dfl_out[i];
@@ -8262,6 +8264,22 @@ int main(int argc, char** argv) {
         }
         if (df2_solo_srv && o.draft == "dflash2" && o.dflash.empty() && n_stages == 1 && !use_df2pak) return 1;
 #endif
+        // The drafter actually bound at start (a failed pack/GGUF load fell back to the MTP above): the
+        // draft hot-swap's rollback target and INFO's draft= (serve/server.py's DRAFT command).
+        std::string cur_draft_kind = "none", cur_draft_path, cur_draft_vocab;
+        if (use_df2pak) {
+            cur_draft_kind = "dflash2";
+            cur_draft_path = o.draft_model;
+            cur_draft_vocab = !o.mtp_draft_vocab.empty() ? o.mtp_draft_vocab
+                            : (!o.mtp.empty() ? o.mtp + "/draft_vocab.bin" : std::string());
+        } else if (use_dflash) {
+            cur_draft_kind = "dflash";
+            cur_draft_path = o.dflash;
+        } else if (mtp_loaded && !o.mtp.empty()) {
+            cur_draft_kind = "mtp";
+            cur_draft_path = o.mtp;
+        }
+        bool draft_fresh = false;        // a swap just rebuilt the drafter: the next prompt re-reads in full
         for (int st = 0; st < n_stages && n_stages > 1; ++st) {
             split_drive.plan[st] = stage_ver(st).plan_sink();
             if (st > 0) {
@@ -8679,13 +8697,13 @@ int main(int argc, char** argv) {
             const int64_t all_experts = (int64_t) g.n_layers * g.n_expert;
             const int64_t ram_experts = from_gguf ? gguf_src.resident_blobs() : all_experts;
             std::printf("INFO engine_kind=qwen experts=%lld vram_slots=%lld vram_gb=%.1f ram_slots=%lld ram_gb=%.1f mtp=%d"
-                        " dflash=%d vision_lend=%llu\n",
+                        " dflash=%d vision_lend=%llu draft_swap=%d draft=%s\n",
                         (long long) all_experts, (long long) xcache.slots(), (double) xcache.bytes() / 1073741824.0,
                         (long long) ram_experts,
                         (double) (from_gguf ? gguf_src.resident_bytes() : strata::kernels::cpu::expert_layout().total) /
                             1073741824.0,
                         o.mtp.empty() ? 0 : 1, (use_dflash || use_df2pak) ? 1 : 0,
-                        (unsigned long long) vis_cap);
+                        (unsigned long long) vis_cap, n_stages == 1 ? 1 : 0, cur_draft_kind.c_str());
         }
         start_serve_watchdog(60);   // one step (a prompt layer, a verify window) takes seconds
         std::printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
@@ -8695,13 +8713,177 @@ int main(int argc, char** argv) {
         const int S = o.spec;
         const int mtp_cap = o.mtp_load_t > 0 ? o.mtp_load_t : S;
         // The MTP is loaded with mtp_load_t (the pre-lookup --spec); never draft wider than its loaded graphs.
-        const int S_mtp = std::min(o.mtp_max_t > 0 ? o.mtp_max_t : S, std::min(S, mtp_cap));
+        const int S_mtp_boot = std::min(o.mtp_max_t > 0 ? o.mtp_max_t : S, std::min(S, mtp_cap));
+        int S_mtp = S_mtp_boot;   // per-request mtp_drafts= may narrow it (down-only vs S_mtp_cap, below)
+        int S_mtp_cap = S_mtp_boot;   // the widest the CURRENT drafter allows (kind none: 1)
         if (S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         policy.set_sizes(lookup_size_mask(o));  // --lookup-max-t: MTP sizes plus the lookup-only widths
         strata::core::Rtx30SpecSelector evsel(!strata::core::rtx30_q4_resident_card());   // STRATA_RTX30_EV (Tier-2)
         evsel.reset_calibration(use_df2pak);   // the mode's calibration prior until the first begin_request
+        // ---- draft hot-swap (the DRAFT line below): rebuild the drafter in place between requests ----
+        // Teardown order matters: the verifier holds pointers at the drafters, so it goes first
+        // (release() frees its arena/graphs and syncs its streams); each drafter's destructor frees its
+        // graphs/buffers (placement-new rebuilds the object at the same address the verifier and the
+        // decode loop already name); then the new drafter loads, the verifier re-inits around its taps
+        // (or none) and the MTP binds. The trunk weights, session/KV and expert cache never move. A
+        // failure rolls back to the drafter that was running (swap_drafter), so a bad file costs an ERR,
+        // never the model.
+        auto load_mtp_at = [&](const std::string& p) -> bool {
+            const strata::core::OnDevice on_mtp(last_st ? last_st->dev : -1);
+            int dev0 = 0;
+            cudaGetDevice(&dev0);
+            if (o.vision && vision_lend_need() > 0 && (last_st == nullptr || last_st->dev == dev0))
+                mtp.set_lendable(true);   // (as at start: the draft layer can lend its experts to the encoder)
+            const int mtp_rows = o.mtp_load_t > 0 ? o.mtp_load_t : o.spec;
+            if (!mtp.load(p, mtp_geometry, last_st ? last_st->ss : ss, mtp_rows, err, o.mtp_window)) return false;
+            mtp_loaded = true;
+            return true;
+        };
+        std::string bring_kind_result;   // the drafter actually bound by the last bring_up (a failed pack
+                                         // that fell back to the MTP reports "mtp", not the asked kind)
+        auto bring_up_drafter = [&](const std::string& kind, const std::string& path,
+                                    const std::string& vocab) -> bool {
+            if (n_stages != 1) { err = "a layer-split engine reloads its drafter"; return false; }
+            cudaDeviceSynchronize();
+            ver.release();
+            ver.clear_drafting();
+#if defined(STRATA_HAVE_DFLASH2)
+            df2pak.~Dflash2Drafter();
+            new (&df2pak) strata::core::Dflash2Drafter();
+#endif
+            dflash.~GlmDflash();
+            new (&dflash) strata::core::GlmDflash();
+            mtp.~MtpDrafter();
+            new (&mtp) strata::core::MtpDrafter();
+            mtp_loaded = false;
+            use_dflash = false;
+            use_df2pak = false;
+            df2pak_dead = false;
+            df2pak_maxd = 0;
+            df2pak_block_input = false;
+            dflash_head = strata::core::WSlot{};
+            dflash_emb = nullptr;
+            dflash_emb_type = -1;
+            const bool solo = (kind == "dflash2" && o.draft_fallback != "mtp");
+            if (kind == "dflash") {
+                const strata::core::NativeEmbed* ne = strata::core::native_embed();
+                if (!native_head.loaded() || ne == nullptr) {
+                    err = "--dflash needs --native-head-gguf and a --native pack";
+                    return false;
+                }
+                if (!dflash.load(path, 0, err) ||
+                    !dflash.bind((int) g.n_embd, (int) n_vocab, (int) g.n_layers, err)) return false;
+                dflash_head = strata::core::WSlot{nullptr, native_head.type(), native_head.weights(), g.n_embd, n_vocab};
+                dflash_emb = ne->host();
+                dflash_emb_type = ne->type();
+                ver.set_dflash(&dflash);
+                use_dflash = true;
+            } else if (kind == "dflash2") {
+#if defined(STRATA_HAVE_DFLASH2)
+                std::string why;
+                if (!df2pak.load(path, 0, err)) {
+                    why = err;
+                } else if (df2pak.n_embd() != (int) g.n_embd) {
+                    why = "pack hidden does not match target n_embd";
+                } else {
+                    const strata::core::tap_plan::Style st =
+                        o.draft_tap.empty() ? strata::core::tap_plan::resolve_default(df2pak.pack_tap(), df2pak.pack_source(),
+                                                                                     (int) g.n_embd, (int) g.n_layers)
+                                            : (o.draft_tap == "output" ? strata::core::tap_plan::Style::Output
+                                                                       : strata::core::tap_plan::Style::BlockInput);
+                    df2pak_block_input = st == strata::core::tap_plan::Style::BlockInput;
+                    for (int tl : df2pak.tap_layers())
+                        if (!strata::core::tap_plan::requested_ok(tl, (int) g.n_layers)) {
+                            why = "pack tap layer out of range for this trunk";
+                            break;
+                        }
+                }
+                if (!why.empty()) {
+                    err = why;
+                    if (solo) return false;   // (with the MTP fallback it simply drafts with MTP, as at start)
+                } else {
+                    use_df2pak = true;
+                    ver.set_taps(df2pak.tap_layers(), df2pak_block_input);   // before the re-init below
+                }
+#else
+                err = "this build has no DFlash2 pack drafter (STRATA_HAVE_DFLASH2)";
+                return false;
+#endif
+            } else if (kind == "mtp" || kind == "none") {
+                if (path.empty()) {
+                    err = "drafting off or MTP needs the model's MTP layer (--mtp) to bind";
+                    return false;
+                }
+            } else if (!kind.empty()) {
+                err = "unknown draft kind '" + kind + "'";
+                return false;
+            }
+            if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, ver_max_t, err)) return false;
+#if defined(STRATA_HAVE_DFLASH2)
+            if (use_df2pak) {   // bind + capture the round graphs on the verifier's tap buffer (as at start)
+                const std::string df2_vocab_path = !vocab.empty() ? vocab
+                    : (!o.mtp_draft_vocab.empty() ? o.mtp_draft_vocab
+                       : (!o.mtp.empty() ? o.mtp + "/draft_vocab.bin" : std::string()));
+                const strata::core::NativeHead& df2_head = last_st ? last_st->head : native_head;
+                bool pack_ok = ver.tapping() && df2pak.bind(wt, &df2_head, df2_vocab_path, err);
+                if (pack_ok) {
+                    df2pak_maxd = std::min(o.spec, 8) - 1;
+                    df2pak.set_max_drafts(df2pak_maxd);
+                    pack_ok = df2pak.prepare(ver.tap_dev(), err);
+                }
+                if (!pack_ok) {
+                    if (solo) return false;   // (the solo pack is the only drafter: the swap fails whole)
+                    use_df2pak = false;       // (the MTP drafts instead)
+                }
+            }
+#endif
+            // The MTP binds unless a bound GGUF drafter or a solo pack drafts alone (as at start); with the
+            // fallback it comes from the startup --mtp (its pack did not change), for kind mtp/none from `path`.
+            const bool mtp_needed = (kind == "mtp" || kind == "none")
+                || (!use_dflash && !(use_df2pak && solo));
+            if (mtp_needed) {
+                const std::string& p = (kind == "mtp" || kind == "none") ? path : o.mtp;
+                if (!p.empty()) {
+                    if (!load_mtp_at(p)) return false;
+                    if (!mtp.bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
+                                  ver.final_R_all(), err)) return false;
+                }
+            }
+            bring_kind_result = use_df2pak ? "dflash2" : use_dflash ? "dflash"
+                              : mtp_loaded ? (kind == "none" ? "none" : "mtp") : "none";
+            return true;
+        };
+        auto swap_drafter = [&](const std::string& kind, const std::string& path,
+                                const std::string& vocab) -> bool {
+            const std::string old_kind = cur_draft_kind, old_path = cur_draft_path, old_vocab = cur_draft_vocab;
+            auto finish = [&](const std::string& k, const std::string& p, const std::string& v) {
+                cur_draft_kind = bring_kind_result;
+                cur_draft_path = (bring_kind_result == "mtp" && k == "dflash2") ? o.mtp : p;
+                cur_draft_vocab = v;
+                S_mtp_cap = (cur_draft_kind == "none") ? 1 : S_mtp_boot;   // drafting off: no MTP drafts a round offers
+                evsel.reset_calibration(use_df2pak);
+                draft_fresh = true;   // the new drafter's KV/ring starts cold: re-read the next prompt whole
+            };
+            if (bring_up_drafter(kind, path, vocab)) {
+                finish(kind, path, vocab);
+                return true;
+            }
+            const std::string first_err = err;
+            std::fprintf(stderr, "mntq serve: draft swap to %s (%s) failed: %s; loading the previous drafter\n",
+                         kind.c_str(), path.c_str(), first_err.c_str());
+            if (bring_up_drafter(old_kind, old_path, old_vocab)) {
+                finish(old_kind, old_path, old_vocab);
+                err = first_err + " (previous drafter restored)";
+                return false;
+            }
+            S_mtp_cap = 1;   // draftless until the server reloads the engine whole (its fallback on ERR)
+            std::fprintf(stderr, "mntq serve: draft rollback failed too (%s): drafting is off until a reload\n",
+                         err.c_str());
+            err = first_err + "; rollback failed: " + err;
+            return false;
+        };
         // PolyStrata's timing choice of whole vs split-halves verify windows (strata/spec/window_split.hpp);
         // `--spec-split` / `--no-spec-split` force one mode instead.
         strata::spec::WindowSplitPolicy wsplit;
@@ -8867,6 +9049,44 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 continue;
             }
+            // DRAFT\t<kind>\t<path>[\t<vocab>] (tabs: paths carry spaces; the server sends tabs): swap the
+            // drafter between requests, keeping the trunk weights/KV resident. Answered DRAFTED <kind>, or
+            // ERR (the previous drafter restored where possible): the server then reloads the engine whole.
+            if (line.rfind("DRAFT\t", 0) == 0 || line.rfind("DRAFT ", 0) == 0) {
+                std::string kind, dpath, dvocab;
+                {
+                    std::vector<std::string> parts;
+                    std::string cur;
+                    for (char c : line.substr(6)) {
+                        if (c == '\t') { parts.push_back(cur); cur.clear(); }
+                        else cur += c;
+                    }
+                    parts.push_back(cur);
+                    if (parts.size() >= 2 && !parts[0].empty() && parts[0][0] != ' ') {
+                        kind = parts[0];
+                        dpath = parts.size() > 1 ? parts[1] : std::string();
+                        dvocab = parts.size() > 2 ? parts[2] : std::string();
+                    } else {   // (space form: DRAFT <kind> <path…>, no vocab)
+                        const size_t sp = line.find(' ', 6);
+                        kind = (sp == std::string::npos) ? line.substr(6)
+                                                         : line.substr(6, sp - 6);
+                        dpath = (sp == std::string::npos) ? std::string() : line.substr(sp + 1);
+                    }
+                }
+                if (n_stages != 1) {
+                    std::printf("ERR a layer-split engine reloads its drafter (swap declined)\n");
+                } else if (xcache.lent() || mtp.experts_lent()) {
+                    std::printf("ERR the vision encoder holds lent memory (swap declined)\n");
+                } else if (swap_drafter(kind, dpath, dvocab)) {
+                    std::fprintf(stderr, "mntq serve: drafter hot-swapped to %s (%s)\n",
+                                 cur_draft_kind.c_str(), cur_draft_path.c_str());
+                    std::printf("DRAFTED %s\n", cur_draft_kind.c_str());
+                } else {
+                    std::printf("ERR draft swap failed: %s\n", err.c_str());
+                }
+                std::fflush(stdout);
+                continue;
+            }
             if (xcache.lent() || mtp.experts_lent()) {
                 // a request while the encoder's memory is still out (the server reclaims it first, so only when
                 // that kept failing): it is taken back first - the prompt path's buffers live in that tail
@@ -8906,6 +9126,11 @@ int main(int argc, char** argv) {
             // tuning keys (setup's calibration measures settings without restarting the engine): the PCIe share of
             // the missed experts and the draft-probability floor, for this request only
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
+            float req_draft_conf = -1.0f;   // GEN draft_conf=: <0 keeps the startup gate
+            int req_mtp_drafts = -1;        // GEN mtp_drafts=: drafts a round offers (0 = off); -1 startup
+            int req_dflash_drafts = 0;      // GEN dflash_drafts=: cap a DFlash2 round offers; 0 = startup
+            int req_prompt_lookup = -1;     // GEN prompt_lookup=: 0/1; -1 keeps the startup setting
+            bool req_lookup = o.suffix_draft > 0;   // the lookup's effective on/off for this request
             if (endp != nullptr) {   // GENI takes the same keys (#75: image requests were always greedy); its
                                      // embedding file path is the first token without an =
                 for (;;) {
@@ -8930,6 +9155,10 @@ int main(int argc, char** argv) {
                     else if (key == "seed") req_seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10);
                     else if (key == "pcie_frac") req_pcie_frac = std::clamp((double) fv, 0.0, 1.0);
                     else if (key == "spec_min_p") req_spec_min_p = std::clamp((double) fv, 0.0, 1.0);
+                    else if (key == "draft_conf") req_draft_conf = std::clamp(fv, 0.0f, 1.0f);
+                    else if (key == "mtp_drafts") req_mtp_drafts = std::atoi(tok.c_str() + eq + 1);
+                    else if (key == "dflash_drafts") req_dflash_drafts = std::clamp(std::atoi(tok.c_str() + eq + 1), 0, 7);
+                    else if (key == "prompt_lookup") req_prompt_lookup = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "think_budget") req_think_budget = std::max(0LL, std::atoll(tok.c_str() + eq + 1));
                     else if (key == "think_end") req_think_end = std::atoll(tok.c_str() + eq + 1);
                     else if (key == "keep") {
@@ -8957,6 +9186,11 @@ int main(int argc, char** argv) {
                 std::printf("ERR bad request: %s\n", pe.empty() ? "max_new" : pe.c_str());
                 continue;
             }
+            // hot draft scalars for this request: down-only clamps against what the engine loaded (the
+            // MTP's graphs, the pack's set_max_drafts, the startup window) - a wider ask waits for a reload
+            live_draft_conf = req_draft_conf;
+            S_mtp = req_mtp_drafts >= 0 ? std::min(std::max(req_mtp_drafts + 1, 1), S_mtp_cap) : S_mtp_cap;
+            req_lookup = req_prompt_lookup >= 0 ? req_prompt_lookup != 0 : o.suffix_draft > 0;
             const int64_t n = (int64_t) ids.size();
             req_imgs.clear();
             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
@@ -9101,6 +9335,7 @@ int main(int argc, char** argv) {
                     }
             }
             if (!from_live && resume > 0 && resume < req_minreuse) resume = 0;   // minreuse: not worth its restore
+            if (draft_fresh) { resume = 0; from_live = false; draft_fresh = false; }   // (a draft swap rebuilt the drafter cold: re-read whole)
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
             // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
             checks.erase(std::remove_if(checks.begin(), checks.end(), [&](const ConvCheckpoint& c) {
@@ -9516,7 +9751,7 @@ int main(int argc, char** argv) {
             std::vector<int32_t> drafts((size_t) S, 0), window((size_t) S), outv((size_t) S);
             std::vector<float> dprob((size_t) S, 0.0f);
             std::vector<int32_t> sbuf((size_t) S, 0);
-            if (o.suffix_draft > 0) {
+            if (req_lookup) {
                 sfx.reset();
                 for (int64_t t : ids) sfx.append((int32_t) t);
             }
@@ -9607,7 +9842,8 @@ int main(int argc, char** argv) {
                 // ring.  A draft failure falls back to the single-token window; the request is not lost.
                 if (use_dflash && !first_window && !force_end) {
                     int room = (int) std::min<int64_t>((int64_t) (S - 1), (int64_t) (o.max_context - p - 1));
-                    if (o.spec_draft_n_max > 0 && room > o.spec_draft_n_max) room = o.spec_draft_n_max;  // --spec-draft-n-max
+                    const int dn_max = req_dflash_drafts > 0 ? req_dflash_drafts : o.spec_draft_n_max;
+                    if (dn_max > 0 && room > dn_max) room = dn_max;  // --spec-draft-n-max (or GEN dflash_drafts=)
                     if (room > 0) {
                         // The per-token gate is OFF unless --spec-min-p asks for it: `draft_finish` cuts the block at
                         // the FIRST position whose selector confidence is below p_min, and that confidence is a softmax
@@ -9630,11 +9866,14 @@ int main(int argc, char** argv) {
                 if (use_df2pak && !df2pak_dead && !first_window && !force_end) {
                     int keep = 0;
                     double cum = 1.0;
-                    while (keep < df2pak_ndraft) {
+                    const float dc = live_draft_conf >= 0.0f ? live_draft_conf : (float) o.draft_conf;
+                    const int pack_cap = req_dflash_drafts > 0 ? std::min(req_dflash_drafts, df2pak_ndraft)
+                                                               : df2pak_ndraft;
+                    while (keep < pack_cap) {
                         const double pr = dprob[(size_t) keep];
-                        if (o.draft_conf > 0.0) {
+                        if (dc > 0.0f) {
                             cum *= pr;
-                            if (cum < o.draft_conf) break;
+                            if (cum < dc) break;
                         } else if (req_spec_min_p > 0.0 && pr < (float) req_spec_min_p) {
                             break;
                         }
@@ -9656,7 +9895,7 @@ int main(int argc, char** argv) {
                 // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
                 bool from_sfx = false;
                 int sfx_match = 0;
-                if (o.suffix_draft > 0 && !first_window && !force_end && !req_sp.greedy && !use_dflash && !use_df2pak) {
+                if (req_lookup && !first_window && !force_end && !req_sp.greedy && !use_dflash && !use_df2pak) {
                     const int k = sfx.propose(S - 1, sbuf.data());
                     sfx_match = sfx.last_match();
                     if (k > 0 && sbuf[0] == drafts[0]) {
@@ -9754,7 +9993,7 @@ int main(int argc, char** argv) {
                     std::printf("T %d\n", (int) outv[(size_t) i]);
                     strata::core::progress_beat();
                     ++produced_n;
-                    if (o.suffix_draft > 0) sfx.append(outv[(size_t) i]);
+                    if (req_lookup) sfx.append(outv[(size_t) i]);
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
                 // (v1.1.32) live expert-tier counters for the server's Monitor, as the GLM engine's STAT lines, every 8
@@ -10532,7 +10771,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "mntq generate: %s\n", err.c_str());
             return 1;
         }
-        const bool use_mtp = !o.mtp.empty() && vle == nullptr && !(use_df2pak && df2_solo);
+        bool use_mtp = !o.mtp.empty() && vle == nullptr && !(use_df2pak && df2_solo);   // (mutable: the draft hot-swap re-binds it)
         if (use_mtp && (!ensure_mtp_loaded() || !mtp.bind(wt, &native_head, ver.final_R_all(), err))) {
             std::fprintf(stderr, "mntq generate: %s\n", err.c_str());
             return 1;
@@ -10577,6 +10816,7 @@ int main(int argc, char** argv) {
         // A draft for the anchor token at position N into `d` (see Glm5Model::decode_dflash, the non-pipelined
         // single-GPU flow).  Returns the draft count, or -1 on a CUDA error.
         // MNTQ_DFLASH_NO_DRAFT: the CLI loop's mirror of the serve loop's bisect (see there).  A diagnostic.
+        float live_draft_conf_b = -1.0f;   // per-request draft_conf= in the serve loop below (<0: startup)
         const bool dflash_no_draft = std::getenv("MNTQ_DFLASH_NO_DRAFT") != nullptr;
         auto dflash_round = [&](int32_t anchor, int64_t N, int room, float p_min, int32_t* d, std::string& e) -> int {
             if (room <= 0) return 0;
@@ -10589,8 +10829,9 @@ int main(int argc, char** argv) {
             // STRATA_GLM_DFLASH_CUM, else 0.7; an explicit --draft-conf 0 disables it)
             static const float dflash_env_cum = std::getenv("STRATA_GLM_DFLASH_CUM")
                 ? (float) std::atof(std::getenv("STRATA_GLM_DFLASH_CUM")) : -1.0f;
-            const float p_cum = o.draft_conf_set ? (float) o.draft_conf
-                                                 : (dflash_env_cum >= 0.0f ? dflash_env_cum : 0.7f);
+            const float p_cum = live_draft_conf_b >= 0.0f ? live_draft_conf_b
+                            : (o.draft_conf_set ? (float) o.draft_conf
+                                                 : (dflash_env_cum >= 0.0f ? dflash_env_cum : 0.7f));
             if (!dflash.draft_finish(dfl_out, e, nullptr, 0, p_cum)) return -1;
             const int n = (int) std::min<size_t>(dfl_out.size(), (size_t) room);
             for (int i = 0; i < n; ++i) d[i] = dfl_out[i];
@@ -10789,7 +11030,9 @@ int main(int argc, char** argv) {
         bool first_window = native_pack;
         const int mtp_cap = o.mtp_load_t > 0 ? o.mtp_load_t : o.spec;
         // The MTP is loaded with mtp_load_t (the pre-lookup --spec); never draft wider than its loaded graphs.
-        const int S_mtp = std::min(o.mtp_max_t > 0 ? o.mtp_max_t : o.spec, std::min(o.spec, mtp_cap));
+        const int S_mtp_boot_b = std::min(o.mtp_max_t > 0 ? o.mtp_max_t : o.spec, std::min(o.spec, mtp_cap));
+        int S_mtp = S_mtp_boot_b;   // per-request mtp_drafts= in the serve loop may narrow it (down-only)
+        int S_mtp_cap_b = S_mtp_boot_b;   // the widest the CURRENT drafter allows (kind none: 1)
         if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
         if (use_mtp && !first_window &&
             !mtp.draft_first(S_mtp, ss.R, x, p - 1, drafts.data(), err, dprob.data(), (float) o.spec_min_p)) {
@@ -10835,6 +11078,177 @@ int main(int argc, char** argv) {
         evsel.reset_calibration(use_df2pak);   // the mode's calibration prior until the first begin_request
         // PolyStrata's timing choice of whole vs split-halves verify windows (strata/spec/window_split.hpp).
         strata::spec::WindowSplitPolicy wsplit;
+        // ---- draft hot-swap for THIS serve loop (the DRAFT line below): the same in-place rebuild as the
+        // qm_prompt loop's (teardown verifier first, then the drafters, then load/bind/re-init), keeping
+        // the trunk weights/KV resident. Layer-split and VER_LE engines decline (they reload instead).
+        std::string cur_draft_kind_b = "none", cur_draft_path_b, cur_draft_vocab_b;
+        if (use_df2pak) {
+            cur_draft_kind_b = "dflash2";
+            cur_draft_path_b = o.draft_model;
+            cur_draft_vocab_b = !o.mtp_draft_vocab.empty() ? o.mtp_draft_vocab
+                              : (!o.mtp.empty() ? o.mtp + "/draft_vocab.bin" : std::string());
+        } else if (use_dflash) {
+            cur_draft_kind_b = "dflash";
+            cur_draft_path_b = o.dflash;
+        } else if (use_mtp) {
+            cur_draft_kind_b = "mtp";
+            cur_draft_path_b = o.mtp;
+        }
+        const bool draft_swap_ok_b = stages.empty() && vle == nullptr;
+        bool draft_fresh_b = false;   // a swap rebuilt the drafter cold: the next prompt re-reads whole
+        std::string bring_kind_result_b;
+        auto load_mtp_at_b = [&](const std::string& p) -> bool {
+            const strata::core::OnDevice on_mtp(last_st ? last_st->dev : -1);
+            int dev0 = 0;
+            cudaGetDevice(&dev0);
+            if (o.vision && vision_lend_need() > 0 && (last_st == nullptr || last_st->dev == dev0))
+                mtp.set_lendable(true);
+            const int mtp_rows = o.mtp_load_t > 0 ? o.mtp_load_t : o.spec;
+            if (!mtp.load(p, mtp_geometry, last_st ? last_st->ss : ss, mtp_rows, err, o.mtp_window)) return false;
+            mtp_loaded = true;
+            return true;
+        };
+        auto bring_up_drafter_b = [&](const std::string& kind, const std::string& path,
+                                      const std::string& vocab) -> bool {
+            if (!draft_swap_ok_b) { err = "this engine reloads its drafter (layer split / VER_LE)"; return false; }
+            cudaDeviceSynchronize();
+            ver.release();
+            ver.clear_drafting();
+#if defined(STRATA_HAVE_DFLASH2)
+            df2pak.~Dflash2Drafter();
+            new (&df2pak) strata::core::Dflash2Drafter();
+#endif
+            dflash.~GlmDflash();
+            new (&dflash) strata::core::GlmDflash();
+            mtp.~MtpDrafter();
+            new (&mtp) strata::core::MtpDrafter();
+            mtp_loaded = false;
+            use_dflash = false;
+            use_df2pak = false;
+            df2pak_dead = false;
+            df2pak_maxd = 0;
+            df2pak_block_input = false;
+            dflash_head = strata::core::WSlot{};
+            dflash_emb = nullptr;
+            dflash_emb_type = -1;
+            const bool solo = (kind == "dflash2" && o.draft_fallback != "mtp");
+            bool mtp_bound = false;
+            if (kind == "dflash") {
+                const strata::core::NativeEmbed* ne = strata::core::native_embed();
+                if (!native_head.loaded() || ne == nullptr) {
+                    err = "--dflash needs --native-head-gguf and a --native pack";
+                    return false;
+                }
+                if (!dflash.load(path, 0, err) ||
+                    !dflash.bind((int) g.n_embd, (int) n_vocab, (int) g.n_layers, err)) return false;
+                dflash_head = strata::core::WSlot{nullptr, native_head.type(), native_head.weights(), g.n_embd, n_vocab};
+                dflash_emb = ne->host();
+                dflash_emb_type = ne->type();
+                ver.set_dflash(&dflash);
+                use_dflash = true;
+            } else if (kind == "dflash2") {
+#if defined(STRATA_HAVE_DFLASH2)
+                std::string why;
+                if (!df2pak.load(path, 0, err)) {
+                    why = err;
+                } else if (df2pak.n_embd() != (int) g.n_embd) {
+                    why = "pack hidden does not match target n_embd";
+                } else {
+                    const strata::core::tap_plan::Style st =
+                        o.draft_tap.empty() ? strata::core::tap_plan::resolve_default(df2pak.pack_tap(), df2pak.pack_source(),
+                                                                                     (int) g.n_embd, (int) g.n_layers)
+                                            : (o.draft_tap == "output" ? strata::core::tap_plan::Style::Output
+                                                                       : strata::core::tap_plan::Style::BlockInput);
+                    df2pak_block_input = st == strata::core::tap_plan::Style::BlockInput;
+                    for (int tl : df2pak.tap_layers())
+                        if (!strata::core::tap_plan::requested_ok(tl, (int) g.n_layers)) {
+                            why = "pack tap layer out of range for this trunk";
+                            break;
+                        }
+                }
+                if (!why.empty()) {
+                    err = why;
+                    if (solo) return false;
+                } else {
+                    use_df2pak = true;
+                    ver.set_taps(df2pak.tap_layers(), df2pak_block_input);
+                }
+#else
+                err = "this build has no DFlash2 pack drafter (STRATA_HAVE_DFLASH2)";
+                return false;
+#endif
+            } else if (kind == "mtp" || kind == "none") {
+                if (path.empty()) {
+                    err = "drafting off or MTP needs the model's MTP layer (--mtp) to bind";
+                    return false;
+                }
+            } else if (!kind.empty()) {
+                err = "unknown draft kind '" + kind + "'";
+                return false;
+            }
+            if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, ver_max_t, err)) return false;
+#if defined(STRATA_HAVE_DFLASH2)
+            if (use_df2pak) {
+                const std::string df2_vocab_path = !vocab.empty() ? vocab
+                    : (!o.mtp_draft_vocab.empty() ? o.mtp_draft_vocab
+                       : (!o.mtp.empty() ? o.mtp + "/draft_vocab.bin" : std::string()));
+                bool pack_ok = ver.tapping() && df2pak.bind(wt, &native_head, df2_vocab_path, err);
+                if (pack_ok) {
+                    df2pak_maxd = std::min(o.spec, 8) - 1;
+                    df2pak.set_max_drafts(df2pak_maxd);
+                    pack_ok = df2pak.prepare(ver.tap_dev(), err);
+                }
+                if (!pack_ok) {
+                    if (solo) return false;
+                    use_df2pak = false;
+                }
+            }
+#endif
+            const bool mtp_needed = (kind == "mtp" || kind == "none")
+                || (!use_dflash && !(use_df2pak && solo));
+            if (mtp_needed) {
+                const std::string& p = (kind == "mtp" || kind == "none") ? path : o.mtp;
+                if (!p.empty()) {
+                    if (!load_mtp_at_b(p)) return false;
+                    if (!mtp.bind(wt, &native_head, ver.final_R_all(), err)) return false;
+                    mtp_bound = true;
+                }
+            }
+            use_mtp = mtp_bound;   // (this loop's decode drafts with the MTP only when one is bound)
+            bring_kind_result_b = use_df2pak ? "dflash2" : use_dflash ? "dflash"
+                              : mtp_bound ? (kind == "none" ? "none" : "mtp") : "none";
+            return true;
+        };
+        auto swap_drafter_b = [&](const std::string& kind, const std::string& path,
+                                  const std::string& vocab) -> bool {
+            const std::string old_kind = cur_draft_kind_b, old_path = cur_draft_path_b, old_vocab = cur_draft_vocab_b;
+            auto finish = [&](const std::string& k, const std::string& p, const std::string& v) {
+                cur_draft_kind_b = bring_kind_result_b;
+                cur_draft_path_b = (bring_kind_result_b == "mtp" && k == "dflash2") ? o.mtp : p;
+                cur_draft_vocab_b = v;
+                S_mtp_cap_b = (cur_draft_kind_b == "none") ? 1 : S_mtp_boot_b;
+                evsel.reset_calibration(use_df2pak);
+                draft_fresh_b = true;
+            };
+            if (bring_up_drafter_b(kind, path, vocab)) {
+                finish(kind, path, vocab);
+                return true;
+            }
+            const std::string first_err = err;
+            std::fprintf(stderr, "mntq serve: draft swap to %s (%s) failed: %s; loading the previous drafter\n",
+                         kind.c_str(), path.c_str(), first_err.c_str());
+            if (bring_up_drafter_b(old_kind, old_path, old_vocab)) {
+                finish(old_kind, old_path, old_vocab);
+                err = first_err + " (previous drafter restored)";
+                return false;
+            }
+            use_mtp = false;
+            S_mtp_cap_b = 1;
+            std::fprintf(stderr, "mntq serve: draft rollback failed too (%s): drafting is off until a reload\n",
+                         err.c_str());
+            err = first_err + "; rollback failed: " + err;
+            return false;
+        };
         std::vector<int32_t> sbuf((size_t) o.spec, 0);
         int64_t sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
         if (o.suffix_draft > 0) {
@@ -12438,13 +12852,93 @@ int main(int argc, char** argv) {
                 if (use_mtp && (!ensure_mtp_loaded() || !mtp.bind(wt, &native_head, ver.final_R_all(), err)))
                     std::fprintf(stderr, "mntq serve rows: MTP bind on fallback failed (%s) - drafting off\n", err.c_str());
             }
+            // The on-demand vision encoder's lend room on THIS loop (the qm_prompt loop computes its own):
+            // what free VRAM plus the expert cache's tail (and the draft layer's edges) can spare - the
+            // INFO's vision_lend; 0 keeps the encoder on the CPU, as before.
+            const uint64_t vis_need_b = (o.vision && !rows_active) ? vision_lend_need() : 0;
+            constexpr uint64_t kVisMarginB = (uint64_t) 128 << 20;
+            const bool vis_tail_ok_b = xcache.lendable() && !host_res.empty() && d_res != nullptr && srcp != nullptr;
+            constexpr uint64_t vis_keep_b = 0;
+            const uint64_t vis_mtp_tail_b = !o.mtp.empty() ? mtp.lendable_bytes() : 0;
+            uint64_t vis_cap_b = 0;
+            if (vis_need_b > 0) {
+                size_t free_b = 0, total_b = 0;
+                cudaMemGetInfo(&free_b, &total_b);
+                const uint64_t have = free_b > kVisMarginB ? (uint64_t) free_b - kVisMarginB : 0;
+                const uint64_t tail = vis_tail_ok_b ? xcache.lendable_bytes(vis_keep_b) : 0;
+                if (have >= vis_need_b || have + tail >= vis_need_b || have + tail + vis_mtp_tail_b >= vis_need_b) {
+                    vis_cap_b = vis_need_b;
+                    std::fprintf(stderr, "mntq serve: pictures: the vision encoder (%.2f GB) runs on this GPU in "
+                                         "VRAM that is free or lent by the expert cache\n",
+                                 (double) vis_need_b / 1073741824.0);
+                } else {
+                    std::fprintf(stderr, "mntq serve: pictures: this GPU cannot spare the %.2f GB the vision "
+                                         "encoder needs - it runs on the CPU\n",
+                                 (double) vis_need_b / 1073741824.0);
+                }
+            }
+            std::vector<std::pair<int32_t, int32_t>> vis_lent_b;
+            uint64_t vis_mtp_given_b = 0;
+            auto vis_res_upload_b = [&]() {
+                if (d_res != nullptr)
+                    cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                for (auto& st : stages) {
+                    const strata::core::OnDevice on(st->dev);
+                    cudaMemcpy(st->d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                }
+            };
+            auto vis_reclaim_b = [&](std::string& e) -> bool {
+                if (xcache.lent()) {
+                    const auto t0 = Clock::now();
+                    if (!xcache.reclaim_tail(e)) return false;
+                    uint64_t bytes = 0;
+                    bool filled = true;
+                    for (const auto& [i, slot] : vis_lent_b) {
+                        const int64_t l = i / g.n_expert, ex = i % g.n_expert;
+                        const uint8_t* b = srcp->blob(l, ex);
+                        const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l);
+                        if (b == nullptr || !xcache.fill_slot_blocking(slot, b, e, nb)) { filled = false; break; }
+                        bytes += (uint64_t) nb;
+                    }
+                    if (!filled) {
+                        std::fprintf(stderr, "mntq serve: refilling the expert cache after the vision encoder "
+                                             "failed (%s): %zu experts are read from RAM until the engine restarts\n",
+                                     e.c_str(), vis_lent_b.size());
+                        vis_lent_b.clear();
+                    } else {
+                        for (const auto& [i, slot] : vis_lent_b) host_res[(size_t) i] = slot;
+                        vis_res_upload_b();
+                        std::fprintf(stderr, "mntq serve: the vision encoder's VRAM is back: %zu experts "
+                                             "(%.2f GB) refilled in %.0f ms\n", vis_lent_b.size(),
+                                     (double) bytes / 1073741824.0,
+                                     std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                        vis_lent_b.clear();
+                    }
+                }
+                if (!mtp.experts_lent()) return true;
+                const auto t0 = Clock::now();
+                if (!mtp.reclaim_experts(e)) {
+                    if (mtp.experts_lent()) return false;
+                    std::fprintf(stderr, "mntq serve: %s - drafts are rejected until the engine restarts\n", e.c_str());
+                    vis_mtp_given_b = 0;
+                    return true;
+                }
+                std::fprintf(stderr, "mntq serve: the draft layer's experts are back: %.2f GB read again in %.0f ms\n",
+                             (double) vis_mtp_given_b / 1073741824.0,
+                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                vis_mtp_given_b = 0;
+                return true;
+            };
             if (native_serve) {
                 std::printf("INFO context=%lld kv=%s spec=%d mtp_max=%d lookup=%d lookup_max=%d dflash=%d engine=" STRATA_VERSION "\n",
                             (long long) o.max_context, o.kv.c_str(), o.spec, o.mtp_max_t, o.suffix_draft,
                             o.lookup_max_t, (use_dflash || use_df2pak) ? 1 : 0);
-                std::printf("INFO engine_kind=qwen experts=%lld vram_slots=%lld mtp=%d dflash=%d vision_lend=0\n",
+                std::printf("INFO engine_kind=qwen experts=%lld vram_slots=%lld mtp=%d dflash=%d vision_lend=%llu"
+                            " draft_swap=%d draft=%s\n",
                             (long long) (g.n_layers * g.n_expert), (long long) xcache.slots(),
-                            o.mtp.empty() ? 0 : 1, (use_dflash || use_df2pak) ? 1 : 0);
+                            o.mtp.empty() ? 0 : 1, (use_dflash || use_df2pak) ? 1 : 0,
+                            (unsigned long long) vis_cap_b,
+                            draft_swap_ok_b ? 1 : 0, cur_draft_kind_b.c_str());
                 std::fflush(stdout);
                 if (!rows_active && !ctx_reset()) {   // (rows mode: the main session/verifier do not exist; each row resets its own state)
                     turn_failed("the context reset failed");
@@ -13791,6 +14285,114 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                     continue;
                 }
+                // DRAFT\t<kind>\t<path>[\t<vocab>]: swap the drafter between requests (see bring_up_drafter_b).
+                if (line.rfind("DRAFT\t", 0) == 0 || line.rfind("DRAFT ", 0) == 0) {
+                    std::string kind, dpath, dvocab;
+                    {
+                        std::vector<std::string> parts;
+                        std::string cur;
+                        for (char c : line.substr(6)) {
+                            if (c == '\t') { parts.push_back(cur); cur.clear(); }
+                            else cur += c;
+                        }
+                        parts.push_back(cur);
+                        if (parts.size() >= 2 && !parts[0].empty() && parts[0][0] != ' ') {
+                            kind = parts[0];
+                            dpath = parts.size() > 1 ? parts[1] : std::string();
+                            dvocab = parts.size() > 2 ? parts[2] : std::string();
+                        } else {
+                            const size_t sp = line.find(' ', 6);
+                            kind = (sp == std::string::npos) ? line.substr(6)
+                                                             : line.substr(6, sp - 6);
+                            dpath = (sp == std::string::npos) ? std::string() : line.substr(sp + 1);
+                        }
+                    }
+                    if (!draft_swap_ok_b) {
+                        std::printf("ERR this engine reloads its drafter (swap declined)\n");
+                    } else if (xcache.lent() || mtp.experts_lent()) {
+                        std::printf("ERR the vision encoder holds lent memory (swap declined)\n");
+                    } else if (swap_drafter_b(kind, dpath, dvocab)) {
+                        std::fprintf(stderr, "mntq serve: drafter hot-swapped to %s (%s)\n",
+                                     cur_draft_kind_b.c_str(), cur_draft_path_b.c_str());
+                        std::printf("DRAFTED %s\n", cur_draft_kind_b.c_str());
+                    } else {
+                        std::printf("ERR draft swap failed: %s\n", err.c_str());
+                    }
+                    std::fflush(stdout);
+                    continue;
+                }
+                // VLEND / VRECLAIM (between requests, as in the qm_prompt loop): the on-demand vision
+                // encoder is about to start on this GPU - the expert cache's tail is emptied and freed
+                // for it ("VLENT <bytes>") - and has ended ("VRECLAIMED").
+                if (line == "VLEND") {
+                    std::string ve;
+                    uint64_t given = 0, from = 0;
+                    if (vis_cap_b == 0) {
+                        std::printf("ERR this GPU cannot spare the memory the vision encoder needs\n");
+                    } else {
+                        apply_pending(true);
+                        cudaDeviceSynchronize();
+                        size_t free_b = 0, total_b = 0;
+                        cudaMemGetInfo(&free_b, &total_b);
+                        const uint64_t have = free_b > kVisMarginB ? (uint64_t) free_b - kVisMarginB : 0;
+                        uint64_t mtp_given = 0;
+                        const uint64_t short_b = have < vis_need_b ? vis_need_b - have : 0;
+                        if (short_b > 0 && vis_tail_ok_b) (void) xcache.lend_tail(short_b, vis_keep_b, from, given, ve);
+                        if (short_b > given && vis_mtp_tail_b > 0) {
+                            std::string me;
+                            (void) mtp.lend_experts(short_b - given, mtp_given, me);
+                            vis_mtp_given_b = mtp_given;
+                            if (!me.empty()) ve = ve.empty() ? me : ve + "; " + me;
+                        }
+                        const bool ok = given + mtp_given >= short_b;
+                        if (!ok) {
+                            char buf[200];
+                            std::snprintf(buf, sizeof buf, "the GPU could give the vision encoder only %.2f of the %.2f GB "
+                                                           "it needs", (double) (have + given + mtp_given) / 1073741824.0,
+                                          (double) vis_need_b / 1073741824.0);
+                            ve = ve.empty() ? std::string(buf) : std::string(buf) + " (" + ve + ")";
+                        }
+                        if (xcache.lent()) {
+                            int32_t first = 0;
+                            const uint8_t* base = xcache.device_slot(0);
+                            while (first < (int32_t) xcache.slots() &&
+                                   (first + 1 < (int32_t) xcache.slots()
+                                        ? (uint64_t) (xcache.device_slot(first + 1) - base)
+                                        : (uint64_t) xcache.bytes()) <= from)
+                                ++first;
+                            for (size_t i = 0; i < host_res.size(); ++i)
+                                if (host_res[i] >= first) {
+                                    vis_lent_b.emplace_back((int32_t) i, host_res[i]);
+                                    host_res[i] = strata::core::kNotResident;
+                                }
+                            vis_res_upload_b();
+                        }
+                        if (ok) std::printf("VLENT %llu\n", (unsigned long long) (given + mtp_given));
+                        else std::printf("ERR %s\n", ve.c_str());
+                    }
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (line == "VRECLAIM") {
+                    std::string ve;
+                    if (vis_reclaim_b(ve)) std::printf("VRECLAIMED\n");
+                    else std::printf("ERR %s\n", ve.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (xcache.lent() || mtp.experts_lent()) {
+                    // a request while the encoder's memory is still out: it is taken back first
+                    std::string ve;
+                    bool back = false;
+                    for (int i = 0; i < 120 && !(back = vis_reclaim_b(ve)); ++i) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                        strata::core::progress_beat();
+                    }
+                    if (!back) {
+                        turn_failed("the GPU memory lent to the vision encoder is not free yet (" + ve + ")");
+                        continue;
+                    }
+                }
                 const bool geni = line.rfind("GENI ", 0) == 0;
                 if (!geni && line.rfind("GEN ", 0) != 0) {
                     turn_failed("expected `GEN <max_new> [keys] <id,id,...>`, "
@@ -13813,6 +14415,11 @@ int main(int argc, char** argv) {
                 bool have_keys = false;
                 req_keep.clear();
                 req_minreuse = 0;
+                float req_draft_conf = -1.0f;   // GEN draft_conf=: <0 keeps the startup gate
+                int req_mtp_drafts = -1;        // GEN mtp_drafts=: drafts a round offers (0 = off); -1 startup
+                int req_dflash_drafts = 0;      // GEN dflash_drafts=: cap a DFlash2 round offers; 0 = startup
+                int req_prompt_lookup = -1;     // GEN prompt_lookup=: 0/1; -1 keeps the startup setting
+                bool req_lookup = o.suffix_draft > 0;
                 for (;;) {
                     while (endp != nullptr && *endp == ' ') ++endp;
                     char* const tok0 = endp;
@@ -13844,6 +14451,10 @@ int main(int argc, char** argv) {
                     else if (key == "minreuse") req_minreuse = std::atoll(val);
                     else if (key == "think_budget") req_think_budget = std::max<int64_t>(0, std::atoll(val));
                     else if (key == "think_end") req_think_end = (int32_t) std::atoll(val);
+                    else if (key == "draft_conf") req_draft_conf = std::clamp(std::strtof(val, nullptr), 0.0f, 1.0f);
+                    else if (key == "mtp_drafts") req_mtp_drafts = std::atoi(val);
+                    else if (key == "dflash_drafts") req_dflash_drafts = std::clamp(std::atoi(val), 0, 7);
+                    else if (key == "prompt_lookup") req_prompt_lookup = std::atoi(val);
                     // a key this engine does not implement (penalties, the tuning keys) is
                     // skipped, exactly as the artifact's serve does
                 }
@@ -13859,6 +14470,14 @@ int main(int argc, char** argv) {
                 if (cap < 1 || endp == nullptr || (geni && emb_path.empty()) || !parse_i64_list(endp, ids, perr)) {
                     turn_failed("bad token list: " + (perr.empty() ? std::string("max_new") : perr));
                     continue;
+                }
+                // hot draft scalars for this request (down-only clamps, as in the qm_prompt loop above)
+                live_draft_conf_b = req_draft_conf;
+                S_mtp = req_mtp_drafts >= 0 ? std::min(std::max(req_mtp_drafts + 1, 1), S_mtp_cap_b) : S_mtp_cap_b;
+                req_lookup = req_prompt_lookup >= 0 ? req_prompt_lookup != 0 : o.suffix_draft > 0;
+                if (draft_fresh_b) {   // (a draft swap rebuilt the drafter cold: re-read this prompt whole)
+                    if (!ctx_reset()) { turn_failed("the context reset failed"); continue; }
+                    draft_fresh_b = false;
                 }
                 // ---- the request's pictures: read `GENI`'s embeddings file (mntq-vision records), build the per-cell
                 // M-rope table and the row per position the chunked prompt path embeds in place of the token (see the
@@ -14227,7 +14846,7 @@ int main(int argc, char** argv) {
                                     continue;
                                 }
                                 if (use_mtp) mtp.reset();
-                                if (o.suffix_draft > 0) sfx.reset();
+                                if (req_lookup) sfx.reset();
                                 ver.reset();
                                 checks[best_i].used = ++check_clock;
                                 checks[best_i].hits++;
@@ -14320,7 +14939,7 @@ int main(int argc, char** argv) {
                             ss.ple_prev[1] = s.ple_prev[1];
                             ss.ple_token = s.ple_token;
                             if (use_mtp) mtp.reset();
-                            if (o.suffix_draft > 0) sfx.reset();
+                            if (req_lookup) sfx.reset();
                             ver.reset();
                             std::fprintf(stderr, "mntq repl:   -> snapshot restore resets done\n");
                             hist.assign(s.ids.begin(), s.ids.end());
@@ -14536,7 +15155,7 @@ int main(int argc, char** argv) {
                 }
                 // The suffix drafter was seeded with the CLI's prompt and answer; a whole prompt here takes all of
                 // the turn's tokens, a delta skips its first one (the pending token, already in the drafter).
-                if (o.suffix_draft > 0)
+                if (req_lookup)
                     for (size_t i = whole_prompt ? 0 : 1; i < turn.size(); ++i) sfx.append((int32_t) turn[i]);
                 bool fw = true;
                 // The thinking budget (as the non-native loop's force_end): tokens of thinking left; when it
@@ -14603,7 +15222,7 @@ int main(int argc, char** argv) {
                         // suffix-drafted multi-row windows.  DFlash is exempt (as in the serve/CLI loops):
                         // each row's argmax IS greedy, so a greedy request still speculates.
                         T = 1;
-                    } else if (o.suffix_draft > 0 && !use_dflash && !use_df2pak) {
+                    } else if (req_lookup && !use_dflash && !use_df2pak) {
                         const int k = sfx.propose(o.spec - 1, sbuf.data());
                         sfx_match = sfx.last_match();
                         if (k > 0 && (!use_mtp || sbuf[0] == drafts[0])) {
@@ -14620,7 +15239,8 @@ int main(int argc, char** argv) {
                     if (use_dflash && !fw && !force_end) {
                         int room = (int) std::min<int64_t>((int64_t) (o.spec - 1),
                                                          (int64_t) (o.max_context - p - 1));
-                        if (o.spec_draft_n_max > 0 && room > o.spec_draft_n_max) room = o.spec_draft_n_max;  // --spec-draft-n-max
+                        const int dn_max_b = req_dflash_drafts > 0 ? req_dflash_drafts : o.spec_draft_n_max;
+                        if (dn_max_b > 0 && room > dn_max_b) room = dn_max_b;  // --spec-draft-n-max (or GEN dflash_drafts=)
                         if (room > 0) {
                             // No per-token gate unless --spec-min-p sets one; the cumulative gate is inside dflash_round (see the serve loop).
                             const float pmin = o.spec_min_p > 0.0 ? (float) o.spec_min_p : 0.0f;
@@ -14640,11 +15260,14 @@ int main(int argc, char** argv) {
                     if (use_df2pak && !df2pak_dead && !fw && !force_end) {
                         int keep = 0;
                         double cum = 1.0;
-                        while (keep < df2pak_ndraft) {
+                        const float dc_b = live_draft_conf_b >= 0.0f ? live_draft_conf_b : (float) o.draft_conf;
+                        const int pack_cap_b = req_dflash_drafts > 0 ? std::min(req_dflash_drafts, df2pak_ndraft)
+                                                                     : df2pak_ndraft;
+                        while (keep < pack_cap_b) {
                             const double pr = dprob[(size_t) keep];
-                            if (o.draft_conf > 0.0) {
+                            if (dc_b > 0.0f) {
                                 cum *= pr;
-                                if (cum < o.draft_conf) break;
+                                if (cum < dc_b) break;
                             } else if (o.spec_min_p > 0.0 && pr < (float) o.spec_min_p) {
                                 break;
                             }
@@ -14736,7 +15359,7 @@ int main(int argc, char** argv) {
                     bool eos = false;
                     while (emit <= a && n_out < cap && !eos) {
                         const int32_t id = outv[(size_t) emit];
-                        if (o.suffix_draft > 0) sfx.append(id);
+                        if (req_lookup) sfx.append(id);
                         std::printf("T %lld\n", (long long) id);
                         ++n_out;
                         eos = o.stop_eos &&

@@ -530,7 +530,12 @@ const MmqPlan& mmq_plan() {
         p.fallback = !on || layers <= 0;
         for (int64_t l = 0; on && l < layers; ++l) {
             const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
-            if (!mmq::supported(gt) || !mmq::supported(dt)) { p.fallback = true; continue; }
+            // (the grouped MMQ product runs ONE weight type over the gate+up matrix: a layer whose up
+            // half is a different type than its gate (IQ1_S packs: layers 8+ gate IQ1_S, up IQ2_XS) would
+            // be misread at the gate's stride - non-finite GU from that layer on. Those layers keep the
+            // FP16 dequant path, which reads each half at its own type.)
+            if (!mmq::supported(gt) || !mmq::supported(dt) ||
+                (lay.native && lay.fmt[(size_t) l].up_type != gt)) { p.fallback = true; continue; }
             p.layer[(size_t) l] = 1;
             p.any = true;
             p.gu_max = std::max(p.gu_max, mmq::matrix_bytes(gt, (2 * FF), N));

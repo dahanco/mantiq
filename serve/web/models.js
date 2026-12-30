@@ -393,6 +393,10 @@ function fieldsOf(m, d) {
       : glm && m.backend === "hip" ? "The setup does not build GLM's image encoder for AMD GPUs (HIP) yet: this model reads text only."
       : glm ? "This model was set up without its image encoder: the setup adds it." : "This pack has no vision tower."}>
     <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`;
+  const visionDevice = html`<${Row} label="Vision device" flag="vision.gpu" changed=${ch("vision_gpu")}
+    hint="GPU: the image encoder runs on the first GPU - the engine lends it expert memory while a picture is read. CPU: no VRAM lent, slower encoding. Applies from the model's next start with images on.">
+    <${Seg} label="Vision device" value=${d.vision_gpu ? "gpu" : "cpu"} options=${[{id: "gpu", label: "GPU"}, {id: "cpu", label: "CPU"}]}
+      onChange=${(v) => setDraft({vision_gpu: v === "gpu"})}/><//>`;
   const gpus = html`<${Row} label="GPUs" flag="gpu" changed=${ch("gpus")} hint="The engine splits the model across the GPUs picked. At least one."
     below=${html`<div class="mdl-gpus">${(MS.data.gpus || []).map((g) => {
       const on = d.gpus.includes(g.index);
@@ -425,7 +429,7 @@ function fieldsOf(m, d) {
           <${Seg} label="Drafting" value=${d.draft}
             options=${[{id: "mtp", label: "MTP"}, ...(dflash ? [{id: "dflash2", label: "DFlash2"}] : []), ...(ggml ? [{id: "none", label: "Off"}] : [])]}
             onChange=${(v) => setDraft({draft: v})}/><//>`,
-        images]},
+        images, visionDevice]},
       {label: "GPUs and memory", rows: [gpus, reserve,
         html`<${Row} label="Expert cache" flag="--expert-cache" changed=${ch("expert_cache")}
           hint="Auto takes the VRAM left free, less the reserve. A number caps the first GPU's pool at that many experts."
@@ -570,6 +574,10 @@ function qwenFields(m, d, s, ch, gpus) {
         hint=${m.choices.images ? "Reads images in chats: the image encoder starts when a picture arrives, no VRAM kept for it. Off reads text only."
           : "This model was set up without its image encoder: the setup adds it."}>
         <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
+      html`<${Row} label="Vision device" flag="vision.gpu" changed=${ch("vision_gpu")}
+        hint="GPU: the image encoder runs on the first GPU - the engine lends it expert memory while a picture is read. CPU: no VRAM lent, slower encoding. Applies from the model's next start with images on.">
+        <${Seg} label="Vision device" value=${d.vision_gpu ? "gpu" : "cpu"} options=${[{id: "gpu", label: "GPU"}, {id: "cpu", label: "CPU"}]}
+          onChange=${(v) => setDraft({vision_gpu: v === "gpu"})}/><//>`,
       html`<${Row} label="Drafting" flag=${d.draft === "dflash2" ? "--draft" : (ggml ? "MNTQ_GLM_MTP_DECODE" : "--mtp-max-t")} changed=${ch("draft", "mtp_drafts", "dflash_drafts", "dflash_kind", "draft_conf")}
         hint="Off drafts nothing. MTP is the model's draft block (its own NextN block, or an external MTP file chosen with the Draft button - switching between them rebuilds it there); DFlash is a separate block-diffusion drafter - a .pack or a .gguf - drafting several tokens a round for the model to check (the same answers)."
         below=${["mtp-in", "mtp"].includes(d.draft) ? html`<div class="mdl-sub"><span>Drafts a round${ggml ? " (MNTQ_GLM_MTP_DRAFT)" : ""}</span>

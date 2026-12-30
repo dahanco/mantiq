@@ -399,6 +399,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: the stage's layer range or its hand-off buffers are wrong";
         return false;
     }
+    n_taps_ = 0;   // (a re-init after release() with no drafter wired must not keep the old tap count)
     // DFlash2: the drafter reads the residual after its `target_layers`, which only the whole model's window can
     // capture (a layer-split stage sees just part of the trunk).
     if (dflash_ != nullptr) {

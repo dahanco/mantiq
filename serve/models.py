@@ -62,14 +62,15 @@ SECRET = re.compile(r"key|token|secret|password", re.I)   # (the server's report
 MASK = "***"
 ENV_LOADER = re.compile(r"^(?:LD_\w*|DYLD_\w*|PYTHON\w*|PATH|PATHEXT|BASH_ENV|ENV|IFS|COMSPEC|SYSTEMROOT)$", re.I)
 TIER_KEYS = ("tier_mode", "manual_vram_target_gb", "manual_ram_target_gb")   # (serve/tier_alloc.py)
-GLM_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "parallel", "draft", "expert_cache", "prefill",
-            "kv_streaming", "kv_resident", *TIER_KEYS)
+GLM_KEYS = ("context", "images", "vision_gpu", "gpus", "reserve_mib", "env", "parallel", "draft", "expert_cache",
+            "prefill", "kv_streaming", "kv_resident", *TIER_KEYS)
 DS4_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "parallel", "draft", "tp", "mmap", "prefill_chunk",
             "cpu_threads", "prompt_lookup", "dspark_conf", *TIER_KEYS)
 MM3_KEYS = ("context", "images", "gpus", "env", "parallel", "draft", "tp", "kv_cache", "kv_streaming", "kv_resident",
             "cpu_threads", "reserve_gb", "prefill_chunk", "cache_gb", "dspark_conf", *TIER_KEYS)
-QWEN_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "draft", "mtp_drafts", "dflash_drafts", "dflash_kind",
-             "draft_conf", "prompt_lookup", "expert_cache", "prefill", "kv", "ram_gb", "parallel", *TIER_KEYS)
+QWEN_KEYS = ("context", "images", "vision_gpu", "gpus", "reserve_mib", "env", "draft", "mtp_drafts", "dflash_drafts",
+             "dflash_kind", "draft_conf", "prompt_lookup", "expert_cache", "prefill", "kv", "ram_gb", "parallel",
+             *TIER_KEYS)
 
 
 # ------------------------------------------------------------------ the engine's arguments
@@ -622,6 +623,25 @@ def choices(cfg: dict) -> dict:
 
 
 # ------------------------------------------------------------------ settings <-> the config
+def _vision_gpu(cfg: dict) -> bool:
+    """The image encoder's device as the run config carries it (vision.gpu; a kept-off encoder's choice rides
+    in vision_off). Absent: CPU, as serve/server.py's vision sync runs it then."""
+    v = cfg.get("vision") or cfg.get("vision_off") or {}
+    return bool(v.get("gpu")) if isinstance(v, dict) else False
+
+
+def _apply_vision_gpu(out: dict, s: dict) -> None:
+    """The Vision device choice into the config's vision entry (and its kept-off twin, so turning Images back
+    on keeps it). No encoder entry: nothing to write (a setup that never added one)."""
+    if "vision_gpu" not in s:
+        return
+    if not isinstance(s["vision_gpu"], bool):
+        raise ValueError("Vision device: GPU or CPU")
+    for k in ("vision", "vision_off"):
+        if isinstance(out.get(k), dict):
+            out[k] = {**out[k], "gpu": s["vision_gpu"]}
+
+
 def settings_of(cfg: dict) -> dict:
     args = cfg.get("args") or []
     env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()}
@@ -646,7 +666,8 @@ def settings_of(cfg: dict) -> dict:
     if family(cfg) == "qwen":
         ec, pf = flag(args, "--expert-cache", "auto"), flag(args, "--prefill", "auto")
         ram = mntq_names.lookup(env, "MNTQ_EXPERT_RAM_GB")
-        out.update(images=bool(cfg.get("vision")), reserve_mib=_int(flag(args, "--vram-reserve-mib")),
+        out.update(images=bool(cfg.get("vision")), vision_gpu=_vision_gpu(cfg),
+                   reserve_mib=_int(flag(args, "--vram-reserve-mib")),
                    expert_cache=None if ec == "auto" else _int(ec), prefill=None if pf == "auto" else _int(pf),
                    kv=flag(args, "--kv", "fp16"), ram_gb=_int(ram), parallel=_int(flag(args, "--parallel"), 1))
         if ggml(cfg):
@@ -706,7 +727,8 @@ def settings_of(cfg: dict) -> dict:
         dec = mntq_names.lookup(env, "MNTQ_GLM_MTP_DECODE")
         off = str(mntq_names.lookup(env, "MNTQ_GLM_NO_MTP", "") or "").strip() not in ("", "0")
         draft = "none" if (off or _int(dec, 1) == 0) else "mtp"
-    out.update(images=bool(cfg.get("vision")), reserve_mib=_int(flag(args, "--vram-reserve-mib")),
+    out.update(images=bool(cfg.get("vision")), vision_gpu=_vision_gpu(cfg),
+               reserve_mib=_int(flag(args, "--vram-reserve-mib")),
                parallel=_int(flag(args, "--parallel"), 1), draft=draft,
                expert_cache=None if ec == "auto" else _int(ec), prefill=None if pf == "auto" else _int(pf),
                kv_streaming=glm_streams(cfg), kv_resident=_int(flag(args, "--kv-resident")))
@@ -984,6 +1006,7 @@ def apply(cfg: dict, settings: dict) -> dict:
         elif not s.get("images") and out.get("vision"):
             out["vision_off"] = out.pop("vision")
         args = [x for x in args if x != "--vision"] + (["--vision"] if out.get("vision") else [])
+        _apply_vision_gpu(out, s)
         args = set_flag(args, "--vram-reserve-mib", reserve) if reserve is not None else \
             drop_flag(args, "--vram-reserve-mib")
         ec = _num(s, "expert_cache", 1, 1000000, "Expert cache")
@@ -1119,6 +1142,7 @@ def apply(cfg: dict, settings: dict) -> dict:
             out["vision"] = out.pop("vision_off")
         elif not s.get("images") and out.get("vision"):
             out["vision_off"] = out.pop("vision")       # (kept, so Images can be switched on again)
+        _apply_vision_gpu(out, s)
         args = set_flag(args, "--vram-reserve-mib", reserve) if reserve is not None else \
             drop_flag(args, "--vram-reserve-mib")
         # (a flag the config does not have is written only when its value changes: a config from an older setup, run
@@ -1367,14 +1391,70 @@ def own_defaults(path: Path) -> bool:
     return True
 
 
+# Settings classes for a save on the RUNNING model (serve/server.py's model_settings):
+#  hot:     per-request GEN keys the Qwen engine reads each round (draft_conf, mtp_drafts,
+#           dflash_drafts, prompt_lookup on/off) - they apply from the next request, clamped
+#           down-only to what the running engine loaded. Lowering --spec (the pack's drafts+1)
+#           is hot too; raising it widens the verify window loaded at start, so it reloads.
+#  swap:    which drafter/file the engine runs (kind or file flags): the resident engine can
+#           hot-swap it between requests (its DRAFT command) keeping the trunk weights/KV.
+#           Only the native Qwen engine; every other family keeps the reload path.
+#  changed: anything else in the engine's command/environment (context, --parallel slots, KV,
+#           GPUs, expert cache, vision, ...) sizes buffers/KV/graphs at load - a restart is due
+#           (a Turbo marker alone is not one).
+HOT_FLAGS = ("--draft-conf", "--spec-draft-n-max", "--mtp-max-t", "--suffix-draft")
+SWAP_FLAGS = ("--mtp", "--draft", "--draft-model", "--dflash", "--mtp-draft-vocab",
+              "--draft-tap", "--draft-fallback")
+
+
+def _flag_map(args: list, names) -> dict:
+    """{flag: value} for the named flags in `args` (last occurrence wins, as the engine's parse)."""
+    out = {}
+    for i, a in enumerate(args or []):
+        if a in names and i + 1 < len(args):
+            out[a] = args[i + 1]
+    return out
+
+
+def _strip_flags(args: list, names) -> list:
+    out, skip = [], False
+    for a in args or []:
+        if skip:
+            skip = False
+            continue
+        if a in names:
+            skip = True
+            continue
+        out.append(a)
+    return out
+
+
+def _classify(cfg: dict, new: dict) -> tuple[bool, bool, bool]:
+    """(reload, hot, swap) for writing `new` over `cfg`: see HOT_FLAGS/SWAP_FLAGS above."""
+    qwen_native = family(cfg) == "qwen" and not ggml(cfg)
+    old_args, new_args = cfg.get("args") or [], new.get("args") or []
+    spec_old = _int(flag(old_args, "--spec"), 0) or 0
+    spec_new = _int(flag(new_args, "--spec"), 0) or 0
+    spec_hot = spec_new <= spec_old        # a narrower verify window than the running one: live-clamped
+    strip = list(HOT_FLAGS) + (list(SWAP_FLAGS) if qwen_native else []) + (["--spec"] if spec_hot else [])
+    reload_needed = (_strip_flags(old_args, strip) != _strip_flags(new_args, strip)
+                     or new.get("gpu") != cfg.get("gpu")
+                     or any(new.get(k) != cfg.get(k) for k in ("vision", "vision_off", "env")))
+    hot = (_flag_map(old_args, HOT_FLAGS) != _flag_map(new_args, HOT_FLAGS)
+           or (spec_old != spec_new and spec_hot))
+    swap = bool(qwen_native) and _flag_map(old_args, SWAP_FLAGS) != _flag_map(new_args, SWAP_FLAGS)
+    return reload_needed, hot, swap
+
+
 def _commit(path: Path, cfg: dict, new: dict) -> dict:
     """`new` written over the config at `path` (`cfg` as it was): its settings before kept beside it (<config>.prev), and
-    the first time the page changes it, what the setup wrote (installer.as_set_up).  "changed": the engine's command or
-    environment is not what it was - a restart is due (a Turbo marker alone is not one)."""
-    engine = ("args", "env", "gpu", "vision", "vision_off")
-    changed = any(new.get(k) != cfg.get(k) for k in engine)
+    the first time the page changes it, what the setup wrote (installer.as_set_up).  "changed": a RELOAD-class change
+    (context, slots, KV, vision, ...) - a restart is due.  "hot": per-request scalars only, live from the next
+    request.  "swap": the drafter kind/file changed on a native Qwen config - the running engine hot-swaps it
+    between requests when it can (serve/server.py), else it applies from its next start like a reload change."""
+    changed, hot, swap = _classify(cfg, new)
     if new == cfg:
-        return {"changed": False}
+        return {"changed": False, "hot": False, "swap": False}
     inst = new.setdefault("installer", {})
     if "as_set_up" not in inst:
         inst["as_set_up"] = settings_of(cfg)
@@ -1383,7 +1463,7 @@ def _commit(path: Path, cfg: dict, new: dict) -> dict:
     st = Path(path).stat()
     write(path, new)
     os.utime(path, (st.st_atime, st.st_mtime))         # (its time says when it last ran: a start picks the latest)
-    return {"changed": changed, "prev": prev.name}
+    return {"changed": changed, "hot": hot, "swap": swap, "prev": prev.name}
 
 
 def save(path: Path, settings: dict) -> dict:

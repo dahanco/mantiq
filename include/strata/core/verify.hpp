@@ -124,6 +124,17 @@ public:
     /// and hand them to the drafter's pinned staging (`GlmDflash::stage_row`/`staged`) after every `run`.  Set before
     /// `init`; the drafter must outlive the verifier, and the window must cover the whole model (no layer split).
     void set_dflash(GlmDflash* d) { dflash_ = d; }
+    /// Forget the drafter wiring (the serve loop's draft hot-swap, between release() and the next init):
+    /// no GGUF drafter feed, no pack taps. The tap buffers themselves are release()'s arena/host frees.
+    void clear_drafting() {
+        dflash_ = nullptr;
+        tap_pack_ = false;
+        tap_block_ = false;
+        tap_req_.clear();
+        tap_layers_.clear();
+        tap_slot_.clear();
+        n_taps_ = 0;
+    }
     /// DFlash2 pack (core/dflash2.hpp, Flash2's --draft dflash2): capture, per window row, the tensors the
     /// pack reads (`layers` = its requested target ids, in pack order) into tap_dev() =
     /// [max_t][n_taps][n_embd]. `block_input`: each id names the block input of the layer after it (after
