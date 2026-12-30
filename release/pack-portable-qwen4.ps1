@@ -100,6 +100,7 @@ for folder, geom in (("build", "q4_lite"),):
 # the image encoder's own stamp: vision_encoder_ready accepts a shipped mntq-vision when its tools/vision hash and
 # its GPUs match this, so Qwen4's pictures need no compile on a download (its archs cover the engine's).
 if (root / "build" / "mntq-vision.exe").is_file():
+    (root / "build-vision").mkdir(parents=True, exist_ok=True)
     vmeta = {"src": setup.source_hash(("tools/vision",)), "archs": [75, 86, 90, 100, 120],
              "llama": str(root / "third_party" / "llama.cpp"), "backend": "cuda",
              "date": time.strftime("%Y-%m-%d %H:%M")}

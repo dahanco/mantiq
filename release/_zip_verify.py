@@ -36,10 +36,16 @@ for name in ("Mantiq-Portable-CPU", "Mantiq-Portable-CUDA"):
         p = name + "/" + key
         print(f"   {key:<34} {'yes' if p in entries else '-'}")
     # the CUDA package ships a prebuilt vision encoder so pictures need no compile on a source-less download
+    # (unified layout since 2.6.3: build/mntq-vision.exe beside the engine; build-vision/bin also accepted)
     if name.endswith("CUDA"):
-        for key in ("build-vision/bin/mntq-vision.exe", "build-vision/MNTQ-BUILD.json"):
+        for key in ("build-vision/MNTQ-BUILD.json",):
             if name + "/" + key not in entries:
                 print(f"   ERROR: CUDA package must ship {key} (pictures must not compile/fetch on a download)")
+        if (name + "/build/mntq-vision.exe" not in entries
+                and name + "/build-vision/bin/mntq-vision.exe" not in entries):
+            print("   ERROR: CUDA package must ship mntq-vision.exe (build/ unified layout or build-vision/bin/)")
+        if name + "/build/qwen4-35b-vision-stub.gguf" in entries:
+            print("   build/qwen4-35b-vision-stub.gguf yes (unified layout)")
     # embedded engine version must match the package's VERSION
     for exe in ("build-cpu/mntq-cpu.exe", "build/mntq.exe"):
         p = name + "/" + exe
