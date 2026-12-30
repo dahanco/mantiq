@@ -2658,14 +2658,32 @@ class Vision:
     memory back.  The decode keeps the whole cache between pictures (~18% faster on Mercury than with the encoder
     resident), for a second or two of start-up per request with new pictures."""
 
+    @staticmethod
+    def _cpu_threads() -> int:
+        """Physical cores for CPU encoding (mtmd's default thread count is well below the plateau on this
+        class of machine: measured 4.6s default vs 2.9s at physical cores). Logical threads fare no
+        better beyond the physical count, so they are not used."""
+        try:
+            import psutil
+            n = psutil.cpu_count(logical=False)
+        except Exception:   # noqa: BLE001 - no psutil: fall back to logical (the plateau is wide)
+            n = None
+        return max(1, n or os.cpu_count() or 4)
+
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True):
         args = [cfg["exe"], "--mmproj", cfg["mmproj"], "--model", cfg["model"]]
         if cfg.get("gpu"):
             args.append("--gpu")
-        if cfg.get("threads"):
-            args += ["--threads", str(cfg["threads"])]
-        if cfg.get("max_tokens"):
-            args += ["--max-tokens", str(cfg["max_tokens"])]
+            if cfg.get("threads"):
+                args += ["--threads", str(cfg["threads"])]
+            if cfg.get("max_tokens"):
+                args += ["--max-tokens", str(cfg["max_tokens"])]
+        else:
+            # CPU encoder: physical-core threads (the config may still name its own), and a token cap so an
+            # oversized picture does not cost seconds of redundant patches on the CPU. 512 tokens is about
+            # a 640px image: large text stays readable, small UI text is the trade. GPU mode is unchanged.
+            args += ["--threads", str(cfg.get("threads") or self._cpu_threads())]
+            args += ["--max-tokens", str(cfg.get("max_tokens") or 512)]
         if cfg.get("no_flash_attn"):   # GLM-5.3's encoder on a GPU: full-precision attention (cosine 0.9997 vs 0.999)
             args.append("--no-flash-attn")
         self.args, self.log, self.env = args, log, env
