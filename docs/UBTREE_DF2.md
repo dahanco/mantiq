@@ -87,11 +87,48 @@ so end-to-end tree verification is currently *slower* here. It should pay where 
 VRAM-resident (the round then costs GPU time only, and 3.2 tokens/forward is ~free) or once
 split-halves/tree-aware CPU scheduling lands.
 
+## Update: BFS-batched GDN + split-halves (second commit on this branch)
+
+The two costs named above were attacked directly:
+
+* **One GDN step launch per layer** (was one per node = 432/round): each head-block walks the
+  group's nodes in row order keeping the recurrent state in registers — a node whose parent was
+  the previous row continues from it, any other reloads the untouched state and replays its
+  ancestor chain (`gdn_step_tree_all`). Conv is one batched launch per layer
+  (`gdn_conv_tree_all`, node = blockIdx.y). Arithmetic per token is unchanged (the 1-node
+  bitwise check still passes with the identical first-diff point and magnitude).
+* **Split-halves tree windows**: capture per (nodes × whole|split); groups are contiguous DFS
+  ranges, and the replay-from-root design (plus per-node PLE histories and window-wide scratch
+  K/V) makes group B's mixer independent of group A's experts, so the existing
+  pre/post interleaving overlaps CPU pool work exactly as linear split windows do.
+  `tree_attn` takes a node base: parent walks and K/V indexing are global, q/attn/ml local.
+
+Interleaved A/B (same binary, greedy, REAP, 256 tok, medians of 2):
+
+| arm | tok/s | tokens/round | pool run ms/round |
+|---|---:|---:|---:|
+| DF2 linear conf 0.7 | 46.6 | 1.63 | 15.1 |
+| tree N=6 w2 split | **46.9** | 2.93 | 37.8 |
+| tree N=6 w2 whole | 44.8 | 2.93 | 29.0 |
+| tree N=8 w2 split | 38.0 | 2.77 | 45.2 |
+| tree N=8 w2 whole | 35.7 | 2.77 | 33.2 |
+| tree N=8 w2 split + mass-skip 0.08 (lossy) | 49.3 | 3.42 | 42.2 |
+| tree N=6 w2 split + mass-skip 0.08 (lossy) | 44.1–47.6 | 2.76 | ~35 |
+
+GPU wait per round collapsed (56.6 ms at 12 nodes pre-fix → 11–16 ms); the remaining wall is
+the CPU pool: 24.7 distinct experts/layer at N=6 (vs 9.0 linear) at a throughput-bound
+~52 GB/s, plus ~5 ms/round of commit gather/append launches (vs 0.84 linear). Lossless tree
+at N=6 now matches linear end-to-end at 1.8× the acceptance length; mass-skip composition is
+noise-level at τ=0.08 on this arm (6.5% of picks, 3.5% of mass) and changes the trajectory,
+so its tok/round is not directly comparable. First divergence vs linear remains token 16
+(split-softmax drift, unchanged).
+
 ## Next steps if this is promoted
 
-1. Split-halves tree windows (ancestor dependencies across groups are the hard part) or a
-   CPU-pool schedule that prioritizes the root path's experts.
-2. BFS-level batched GDN step (one launch per level, per-node state snapshots in scratch)
-   instead of per-node replay launches.
+1. CPU-pool scheduling for trees: prioritize the root path's experts (they gate the accept
+   walk's early layers), and prune low-cumulative-probability branches below a threshold so
+   their experts are never fetched.
+2. Cheaper tree commit (5.0 vs 0.84 ms/round): fuse the per-layer prefix gathers + KV appends
+   into one captured kernel sequence.
 3. Bitwise attention: mixed-chunk replication of the daily kernel's reduction order.
 4. Serve/repl loops + sampled acceptance (per-node Philox counters).

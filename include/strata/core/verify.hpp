@@ -169,6 +169,11 @@ public:
     static constexpr int kTreeMaxNodes = 16;
     bool run_tree(int n_nodes, const int32_t* tokens, const int32_t* parent, const int32_t* depth, int64_t pos0,
                   PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    /// Whether the tree graph for (n_nodes, split mode) is already captured (a timing policy ignores the
+    /// capture window's sample, as has_graph does for linear windows).
+    bool has_tree_graph(int n, bool split) const {
+        return n >= 0 && n <= kTreeMaxNodes && exec_tree_[split ? 1 : 0][n] != nullptr;
+    }
     /// Make the accepted path (node ids, root first, len of them) permanent: KV/indexer appends for the path
     /// nodes, the recurrent state and PLE history advanced along it, the gathered tap rows left in
     /// tree_tap_gather_dev() for the drafter's next round.  Advances `ss.ple_prev` by the path tokens.
@@ -242,7 +247,7 @@ private:
     void* next_user_ = nullptr;
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     bool capture_commit(std::string& err);
-    bool capture_tree(int n, std::string& err);
+    bool capture_tree(int n, int mode, std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err);
     // The interleaved q8_1 copy is produced beside xq_ and consumed by the same projections. These wrappers keep
     // the many call sites in record_window unchanged and pick the exact or interleaved kernel in one place.
@@ -348,7 +353,7 @@ private:
 
     // ---- tree verification (run_tree/commit_tree): one captured graph per node count (whole windows only),
     // topology read from mapped staging each run, scratch K/V attention merged with the prior context.
-    cudaGraphExec_t exec_tree_[kTreeMaxNodes + 1] = {};
+    cudaGraphExec_t exec_tree_[2][kTreeMaxNodes + 1] = {};   ///< [whole|split][n_nodes]
     bool tree_on_ = false;   ///< set only while capture_tree records (record_window's tree branches)
     bool last_tree_ = false; ///< the last run was run_tree: commit() must refuse (commit_tree owns the path)
     int32_t* h_tree_parent_ = nullptr; int32_t* m_tree_parent_ = nullptr;   // [kTreeMaxNodes] mapped staging

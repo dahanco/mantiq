@@ -11419,7 +11419,16 @@ int main(int argc, char** argv) {
                     drive.d.layers = 0;
                     drive.d.experts = 0;
                     drive.d.failed = false;
-                    if (!ver.run_tree(N, ttoks, tpar, tdep, p, &drive_pool_multi, &drive, tout, err)) {
+                    // whole vs split halves for the tree (timed per node count, as linear windows around it)
+                    const bool split_win = o.spec_split < 0 ? wsplit.split(N) : o.spec_split > 0;
+                    ver.set_split(split_win);
+                    const bool measured_win = ver.has_tree_graph(N, split_win);
+                    const Clock::time_point vw0 = Clock::now();
+                    const bool tree_ran = ver.run_tree(N, ttoks, tpar, tdep, p, &drive_pool_multi, &drive, tout, err);
+                    if (!drive.d.failed && measured_win)
+                        wsplit.observe(N, split_win,
+                                       std::chrono::duration<double, std::milli>(Clock::now() - vw0).count());
+                    if (!tree_ran) {
                         if (drive.d.failed && drive.d.fail) err = drive.d.fail;
                         std::fprintf(stderr, "mntq generate: tree verify failed: %s\n", err.c_str());
                         return 1;

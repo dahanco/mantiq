@@ -280,19 +280,22 @@ void Verifier::release() {
     for (auto& row : exec_)
         for (auto& e : row)
             if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& row : exec_tree_)
+        for (auto& e : row)
+            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
     if (commit_exec_) { cudaGraphExecDestroy(commit_exec_); commit_exec_ = nullptr; }
     if (cs_) { cudaStreamDestroy(cs_); cs_ = nullptr; }
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); copy_ = nullptr; }
     if (arena_) { cudaFree(arena_); arena_ = nullptr; }
     arena_bytes_ = 0;
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_flagB_, h_tap_};
+                     h_flagA_, h_plan_, h_flagB_, h_tap_, h_tree_parent_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
     void** host_ptrs[] = {(void**) &h_tok_, (void**) &h_step_, (void**) &h_pos_, (void**) &h_commit_,
                           (void**) &h_ple_, (void**) &h_out_, (void**) &h_x_, (void**) &h_ids_, (void**) &h_w_,
                           (void**) &h_seq_, (void**) &h_flag_, (void**) &h_ymiss_, (void**) &h_flagA_,
-                          (void**) &h_plan_, (void**) &h_flagB_, (void**) &h_tap_};
+                          (void**) &h_plan_, (void**) &h_flagB_, (void**) &h_tap_, (void**) &h_tree_parent_};
     for (void** p : host_ptrs) *p = nullptr;
 }
 
@@ -859,10 +862,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 quantize_q8_1_cols(xm, xq_, (int) N, n, cs);
                 proj_cols(wqkv, xm, xq_, qkv + (size_t) tb * C, (int) N, (int) C, n, cs);
                 stamp(l, 2, grp);
-                if (tree_on_)
-                    for (int t = tb; t < te; ++t)
-                        gdn_conv_tree_node(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS,
-                                           tree_parent_d_, t, cs);
+                if (tree_on_)   // one launch for the group's nodes (blockIdx.y = node)
+                    gdn_conv_tree_all(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS,
+                                      tree_parent_d_, tb, n, cs);
                 else
                     gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb);
                 stamp(l, 3, grp);
@@ -873,10 +875,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 proj_cols(wg, xm, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, cs);
                 stamp(l, 5, grp);
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
-                if (tree_on_)
-                    for (int t = tb; t < te; ++t)   // each node replays its own ancestor chain (state untouched)
-                        gdn_step_tree_node(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
-                                           y_ + (size_t) t * ZV, (int) HK, (int) HV, tree_parent_d_, t, plain, cs);
+                if (tree_on_)   // one launch for the group's nodes (state kept in registers across the walk)
+                    gdn_step_tree_all(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_,
+                                      (int) HK, (int) HV, tree_parent_d_, tb, te, plain, cs);
                 else
                     gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                         (int) HV, te, nullptr, plain, cs, tb);
@@ -993,8 +994,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                      step_ + tb * kStepCount, cap_, s,
                                                      attn_scratch_ + (size_t) tb * attn_scratch_floats_,
                                                      attn_prior_ + tb * NH * HD, n, cs, tree_ml_prior_ + (size_t) tb * NH * 2);
-                            tree_attn(qcur_ + tb * NH * HD, kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD,
-                                      tree_parent_d_, n, (int) NH, (int) NKV, (int) HD, attn_ + tb * NH * HD,
+                            tree_attn(qcur_ + tb * NH * HD, kcur_, vcur_,
+                                      tree_parent_d_, tb, n, (int) NH, (int) NKV, (int) HD, attn_ + tb * NH * HD,
                                       tree_ml_tree_ + (size_t) tb * NH * 2, cs);
                             tree_attn_merge(attn_prior_ + tb * NH * HD, tree_ml_prior_ + (size_t) tb * NH * 2,
                                             attn_ + tb * NH * HD, tree_ml_tree_ + (size_t) tb * NH * 2,
@@ -1129,8 +1130,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                              step_ + tb * kStepCount, cap_, s,
                                              attn_scratch_ + (size_t) tb * attn_scratch_floats_,
                                              attn_prior_ + tb * NH * HD, n, cs, tree_ml_prior_ + (size_t) tb * NH * 2);
-                    tree_attn(qcur_ + tb * NH * HD, kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD,
-                              tree_parent_d_, n, (int) NH, (int) NKV, (int) HD, attn_ + tb * NH * HD,
+                    tree_attn(qcur_ + tb * NH * HD, kcur_, vcur_,
+                              tree_parent_d_, tb, n, (int) NH, (int) NKV, (int) HD, attn_ + tb * NH * HD,
                               tree_ml_tree_ + (size_t) tb * NH * 2, cs);
                     tree_attn_merge(attn_prior_ + tb * NH * HD, tree_ml_prior_ + (size_t) tb * NH * 2,
                                     attn_ + tb * NH * HD, tree_ml_tree_ + (size_t) tb * NH * 2,
@@ -1548,8 +1549,8 @@ bool Verifier::capture(int T, int mode, std::string& err) {
 
 // ================================ TREE VERIFICATION (--tree-verify) ================================
 
-bool Verifier::capture_tree(int n, std::string& err) {
-    if (exec_tree_[n] != nullptr) return true;
+bool Verifier::capture_tree(int n, int mode, std::string& err) {
+    if (exec_tree_[mode][n] != nullptr) return true;
     const cudaError_t be = cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal);
     if (be != cudaSuccess) {
         err = std::string("verify tree: begin capture failed: ") + cudaGetErrorString(be);
@@ -1559,7 +1560,7 @@ bool Verifier::capture_tree(int n, std::string& err) {
     std::string rerr;
     bool ok = false;
     const bool save_split = split_;
-    split_ = false;    // tree windows are whole only (one group, all nodes)
+    split_ = mode != 0;    // split-halves tree windows: groups are contiguous node ranges (record_window's G)
     tree_on_ = true;
     try {
         ok = record_window(n, cs_, rerr);
@@ -1576,15 +1577,15 @@ bool Verifier::capture_tree(int n, std::string& err) {
         err = rerr;
         return false;
     }
-    if (ce != cudaSuccess || cudaGraphInstantiate(&exec_tree_[n], graph, 0) != cudaSuccess) {
+    if (ce != cudaSuccess || cudaGraphInstantiate(&exec_tree_[mode][n], graph, 0) != cudaSuccess) {
         if (graph) cudaGraphDestroy(graph);
         err = std::string("verify tree: capture: ") + cudaGetErrorString(ce);
         return false;
     }
     cudaGraphDestroy(graph);
-    cudaGraphUpload(exec_tree_[n], cs_);
+    cudaGraphUpload(exec_tree_[mode][n], cs_);
     cudaStreamSynchronize(cs_);
-    std::fprintf(stderr, "mntq verify: captured the %d-node tree window\n", n);
+    std::fprintf(stderr, "mntq verify: captured the %d-node tree window%s\n", n, mode ? ", split halves" : "");
     return true;
 }
 
@@ -1618,7 +1619,8 @@ bool Verifier::run_tree(int n_nodes, const int32_t* tokens, const int32_t* paren
         max_depth = std::max(max_depth, depth[t]);
     }
     if (pos0 + max_depth + 1 > ss.qsa_states[0].max_cells) { err = "verify tree: the tree runs past the context"; return false; }
-    if (!capture_tree(n_nodes, err) || !capture_commit(err)) return false;
+    const int mode = split_ ? 1 : 0;
+    if (!capture_tree(n_nodes, mode, err) || !capture_commit(err)) return false;
 
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
@@ -1657,19 +1659,23 @@ bool Verifier::run_tree(int n_nodes, const int32_t* tokens, const int32_t* paren
     *(volatile uint32_t*) h_flagB_ = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     last_t_ = n_nodes;
-    last_split_ = 0;
+    last_split_ = mode;
     last_tree_ = true;
     last_pos0_ = pos0;
     for (int t = 0; t < n_nodes; ++t) last_tokens_[t] = tokens[t];
     ms_host += ms_since(t0);
 
-    const cudaError_t le = cudaGraphLaunch(exec_tree_[n_nodes], cs_);
+    const cudaError_t le = cudaGraphLaunch(exec_tree_[mode][n_nodes], cs_);
     if (le != cudaSuccess) { err = std::string("verify tree: launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
-    for (int64_t l = lb_; l < le_; ++l) {
-        const uint32_t want = (uint32_t) (l - lb_ + 1);
+    const int G = groups_[mode][n_nodes] > 0 ? groups_[mode][n_nodes] : 1;
+    const int gtb[2] = {0, (n_nodes + 1) / 2}, gte[2] = {G == 2 ? (n_nodes + 1) / 2 : n_nodes, n_nodes};
+    for (int64_t k = 0; k < (le_ - lb_) * G; ++k) {
+        const int64_t l = lb_ + k / G;
+        const int grp = (int) (k % G);
+        const uint32_t want = (uint32_t) (k + 1);
         const Clock::time_point a = Clock::now();
         auto last_flush = a;
         uint32_t spins = 0;
@@ -1691,10 +1697,12 @@ bool Verifier::run_tree(int n_nodes, const int32_t* tokens, const int32_t* paren
         }
         const Clock::time_point b = Clock::now();
         cur_layer_ = want - 1;
-        set_plan_slot(0);
+        set_plan_slot(grp);
+        const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify tree: the CPU experts of layer", l);
         if (pool != nullptr)
-            pool(user, h_x_, h_ids_, n_nodes, ss.k, h_w_, h_ymiss_, l);
+            pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
+                 h_w_ + (size_t) tb * ss.k, h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();

@@ -278,11 +278,12 @@ __device__ __forceinline__ int tree_path(const int32_t* __restrict__ parent, int
     return len;
 }
 
-__global__ void __launch_bounds__(S) gdn_conv_tree_node_kernel(const float* __restrict__ hist,
+__global__ void __launch_bounds__(S) gdn_conv_tree_all_kernel(const float* __restrict__ hist,
                                                                const float* __restrict__ qkv,
                                                                const float* __restrict__ w, float* __restrict__ h,
                                                                int C, int qk_heads, float eps,
-                                                               const int32_t* __restrict__ parent, int node) {
+                                                               const int32_t* __restrict__ parent, int node_begin) {
+    const int node = node_begin + (int) blockIdx.y;
     __shared__ float part[S / 32];
     const int c = blockIdx.x * S + threadIdx.x;
     const int p1 = parent[node];
@@ -313,14 +314,15 @@ __global__ void __launch_bounds__(S) gdn_conv_tree_node_kernel(const float* __re
     h[(size_t) node * C + c] = y;
 }
 
-__global__ void __launch_bounds__(S * RG) gdn_step_tree_node_kernel(const float* __restrict__ state,
+__global__ void __launch_bounds__(S * RG) gdn_step_tree_all_kernel(const float* __restrict__ state,
                                                                    const float* __restrict__ hbuf, int C,
                                                                    const float* __restrict__ gate,
                                                                    const float* __restrict__ beta,
                                                                    const float* __restrict__ z,
                                                                    const float* __restrict__ gamma, float eps,
-                                                                   float* __restrict__ y_node, int h_k, int h_v,
-                                                                   const int32_t* __restrict__ parent, int node,
+                                                                   float* __restrict__ y, int h_k, int h_v,
+                                                                   const int32_t* __restrict__ parent,
+                                                                   int node_begin, int node_end,
                                                                    bool silu_gate) {
     __shared__ float sk[S], sq[S];
     __shared__ float red[RG][S];
@@ -332,16 +334,15 @@ __global__ void __launch_bounds__(S * RG) gdn_step_tree_node_kernel(const float*
     const int qh = head % h_k;
     const int qk = S * h_k;
     const int value_dim = S * h_v;
-    int path[32];
-    const int len = tree_path(parent, node, path);
     float s[RPG];
-    float* base = const_cast<float*>(state) + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
+    auto load_state = [&]() {
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
-    for (int pi = 0; pi < len; ++pi) {
-        const int t = path[pi];
-        const bool last = pi == len - 1;
+        for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    };
+    // one recurrence step for token t (multi kernel's arithmetic verbatim); write_out adds the norm + y write
+    auto step = [&](int t, bool write_out) {
         const float* ht = hbuf + (size_t) t * C;
         __syncthreads();
         if (tid < S) { sk[tid] = ht[qk + qh * S + tid]; sq[tid] = ht[qh * S + tid]; }
@@ -363,7 +364,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_tree_node_kernel(const float*
         __syncthreads();
         red[rg][col] = o;
         __syncthreads();
-        if (!last) continue;   // a replayed ancestor: its state update is needed, its output is not
+        if (!write_out) return;   // a replayed ancestor: its state update is needed, its output is not
         float oc = 0.0f, sq_part = 0.0f;
         if (rg == 0) {
             oc = (red[0][col] + red[1][col] + red[2][col] + red[3][col]) * rsqrtf((float) S);
@@ -377,8 +378,22 @@ __global__ void __launch_bounds__(S * RG) gdn_step_tree_node_kernel(const float*
             const float scale = rsqrtf(ss / (float) S + eps);
             const float zz = z[(size_t) t * value_dim + head * S + col];
             const float g2 = 1.0f / (1.0f + __expf(-zz));
-            y_node[(size_t) head * S + col] = oc * scale * gamma[col] * (silu_gate ? zz * g2 : g2);
+            y[((size_t) t * h_v + head) * S + col] = oc * scale * gamma[col] * (silu_gate ? zz * g2 : g2);
         }
+    };
+    int prev = -2;
+    for (int node = node_begin; node < node_end; ++node) {
+        const int p = parent[node];
+        if (p != prev) {   // not a continuation of the previous row: reload and replay root..parent
+            load_state();
+            if (p >= 0) {
+                int path[32];
+                const int len = tree_path(parent, p, path);
+                for (int i = 0; i < len; ++i) step(path[i], false);
+            }
+        }
+        step(node, true);
+        prev = node;
     }
 }
 
@@ -395,11 +410,12 @@ __global__ void tree_hist_set_kernel(float* __restrict__ hist_all, const float* 
 // over the ancestor chain (root first, matching a linear window's accumulation order along the path).
 __global__ void __launch_bounds__(256) tree_attn_kernel(const float* __restrict__ q, const float* __restrict__ k,
                                                        const float* __restrict__ v, const int32_t* __restrict__ parent,
-                                                       int n_head, int n_kv, int hd, float* __restrict__ attn,
-                                                       float* __restrict__ ml) {
+                                                       int node_base, int n_head, int n_kv, int hd,
+                                                       float* __restrict__ attn, float* __restrict__ ml) {
     __shared__ int anc[32];
     __shared__ float sred[256];
-    const int node = blockIdx.x / n_head;
+    const int node = node_base + (int) blockIdx.x / n_head;   // global row id (parent[] is global)
+    const int local = (int) blockIdx.x / n_head;              // row within the group (q/attn/ml buffers)
     const int head = blockIdx.x % n_head;
     const int kvh = head / (n_head / n_kv);
     const int d = threadIdx.x;
@@ -412,7 +428,7 @@ __global__ void __launch_bounds__(256) tree_attn_kernel(const float* __restrict_
     __syncthreads();
     len = slen;
     const float scale = rsqrtf((float) hd);
-    const float qv = d < hd ? q[((size_t) node * n_head + head) * hd + d] : 0.0f;
+    const float qv = d < hd ? q[((size_t) local * n_head + head) * hd + d] : 0.0f;
     float m = -FLT_MAX, l = 0.0f, acc = 0.0f;
     for (int i = 0; i < len; ++i) {
         const int a = anc[i];
@@ -436,10 +452,10 @@ __global__ void __launch_bounds__(256) tree_attn_kernel(const float* __restrict_
         m = nm;
         __syncthreads();
     }
-    if (d < hd) attn[((size_t) node * n_head + head) * hd + d] = l > 0.0f ? acc / l : 0.0f;
+    if (d < hd) attn[((size_t) local * n_head + head) * hd + d] = l > 0.0f ? acc / l : 0.0f;
     if (d == 0) {
-        ml[((size_t) node * n_head + head) * 2 + 0] = m;
-        ml[((size_t) node * n_head + head) * 2 + 1] = l;
+        ml[((size_t) local * n_head + head) * 2 + 0] = m;
+        ml[((size_t) local * n_head + head) * 2 + 1] = l;
     }
 }
 
@@ -724,27 +740,28 @@ void gdn_step_norm_split_multi(float* state, const float* h, int conv_channels, 
     check("gdn_out_norm_multi");
 }
 
-void gdn_conv_tree_node(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
-                        int qk_heads, float eps, const int32_t* parent, int node, void* stream) {
-    if (!history || !qkv || !conv_w || !h || !parent || channels % S != 0 || node < 0) {
-        std::fprintf(stderr, "gdn_conv_tree_node: invalid arguments\n");
+void gdn_conv_tree_all(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
+                       int qk_heads, float eps, const int32_t* parent, int node_begin, int n_nodes, void* stream) {
+    if (!history || !qkv || !conv_w || !h || !parent || channels % S != 0 || node_begin < 0 || n_nodes < 1) {
+        std::fprintf(stderr, "gdn_conv_tree_all: invalid arguments\n");
         std::exit(1);
     }
-    gdn_conv_tree_node_kernel<<<(unsigned) (channels / S), S, 0, (cudaStream_t) stream>>>(
-        history, qkv, conv_w, h, channels, qk_heads, eps, parent, node);
-    check("gdn_conv_tree_node");
+    gdn_conv_tree_all_kernel<<<dim3((unsigned) (channels / S), (unsigned) n_nodes), S, 0, (cudaStream_t) stream>>>(
+        history, qkv, conv_w, h, channels, qk_heads, eps, parent, node_begin);
+    check("gdn_conv_tree_all");
 }
 
-void gdn_step_tree_node(const float* state, const float* h, int conv_channels, const float* gate, const float* beta,
-                        const float* z, const float* gamma, float eps, float* y_node, int h_k, int h_v,
-                        const int32_t* parent, int node, bool silu_gate, void* stream) {
-    if (!state || !h || !gate || !beta || !z || !gamma || !y_node || !parent || h_k <= 0 || h_v % h_k || node < 0) {
-        std::fprintf(stderr, "gdn_step_tree_node: invalid arguments\n");
+void gdn_step_tree_all(const float* state, const float* h, int conv_channels, const float* gate, const float* beta,
+                       const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
+                       const int32_t* parent, int node_begin, int node_end, bool silu_gate, void* stream) {
+    if (!state || !h || !gate || !beta || !z || !gamma || !y || !parent || h_k <= 0 || h_v % h_k ||
+        node_begin < 0 || node_end <= node_begin) {
+        std::fprintf(stderr, "gdn_step_tree_all: invalid arguments\n");
         std::exit(1);
     }
-    gdn_step_tree_node_kernel<<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(
-        state, h, conv_channels, gate, beta, z, gamma, eps, y_node, h_k, h_v, parent, node, silu_gate);
-    check("gdn_step_tree_node");
+    gdn_step_tree_all_kernel<<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(
+        state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, parent, node_begin, node_end, silu_gate);
+    check("gdn_step_tree_all");
 }
 
 void tree_hist_set(float* hist_all, const float* hist_root, const int32_t* parent, int node, int64_t hs, void* stream) {
@@ -757,15 +774,15 @@ void tree_hist_set(float* hist_all, const float* hist_root, const int32_t* paren
     check("tree_hist_set");
 }
 
-void tree_attn(const float* q, const float* k, const float* v, const int32_t* parent, int n_nodes, int n_head,
-               int n_kv, int hd, float* attn, float* ml, void* stream) {
-    if (!q || !k || !v || !parent || !attn || !ml || n_nodes < 1 || n_head <= 0 || n_kv <= 0 || n_head % n_kv ||
-        hd < 1 || hd > 256) {
+void tree_attn(const float* q, const float* k, const float* v, const int32_t* parent, int node_base, int n_nodes,
+               int n_head, int n_kv, int hd, float* attn, float* ml, void* stream) {
+    if (!q || !k || !v || !parent || !attn || !ml || n_nodes < 1 || node_base < 0 || n_head <= 0 || n_kv <= 0 ||
+        n_head % n_kv || hd < 1 || hd > 256) {
         std::fprintf(stderr, "tree_attn: invalid arguments\n");
         std::exit(1);
     }
     tree_attn_kernel<<<(unsigned) (n_nodes * n_head), 256, 0, (cudaStream_t) stream>>>(
-        q, k, v, parent, n_head, n_kv, hd, attn, ml);
+        q, k, v, parent, node_base, n_head, n_kv, hd, attn, ml);
     check("tree_attn");
 }
 
