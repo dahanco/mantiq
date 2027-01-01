@@ -590,6 +590,13 @@ function qwenFields(m, d, s, ch, gpus) {
           options=${[{id: "none", label: "Off"}, ...(mtpAny ? [{id: "mtp", label: "MTP"}] : []),
             ...(dflash ? [{id: "dflash2", label: "DFlash"}] : [])]}
           onChange=${(v) => setDraft({draft: v === "mtp" ? mtpKind : v})}/><//>`,
+      html`<${Row} label="⚡ Fast Mode" flag="--tree-verify" changed=${ch("fast_mode")}
+          hint=${m.choices.fast_mode
+            ? "One switch for the fastest lossless setup: the DFlash2 pack drafter alone, the full draft block, FP16 KV and tree verification (--tree-verify --tree-nodes 6 --tree-width 2) - the target checks a whole tree of drafts in one pass. Greedy chats only (temperature locks to 0); sampled chats keep the linear path."
+            : "Fast Mode needs a DFlash2 .pack drafter for this model (the setup's packs folder)."}
+          warn=${d.fast_mode && d.parallel > 1 ? "Tree verification runs on the single-sequence path: with several answers at once the engine drafts linearly." : null}>
+          <${Switch} label="⚡ Fast Mode" on=${!!d.fast_mode} disabled=${!m.choices.fast_mode && !d.fast_mode}
+            onChange=${(v) => setDraft({fast_mode: v})}/><//>`,
       html`<${Row} label="Prompt lookup" flag="--suffix-draft" changed=${ch("prompt_lookup")}
         hint="Where the answer repeats earlier text (code edits, quotes), the words that followed it there are checked as drafts: the same answer, often much faster. Off: --suffix-draft 0.">
         <${Switch} label="Prompt lookup" on=${d.prompt_lookup} onChange=${(v) => setDraft({prompt_lookup: v})}/><//>`]},
@@ -1419,6 +1426,36 @@ async function applyDraftChip(m, patch) {
   emit();
 }
 
+// ⚡ Fast Mode: one toggle for the whole lossless speed recipe (DFlash2 pack solo + --spec 8 +
+// --tree-verify, FP16 KV).  Saved as the model's `fast_mode` setting (models.apply writes the flags);
+// on a running model it restarts like a drafting change.  Greedy-only in the engine: the chat
+// temperature locks to 0 while it is on (settings.js), sampled requests keep the linear path.
+async function applyFastChip(m) {
+  const on = !m.settings.fast_mode;
+  if (m.running && MS.data.restarts) {
+    const ok = await confirmDialog(`${on ? "Turn ⚡ Fast Mode on" : "Turn ⚡ Fast Mode off"} for ${titleOf(m)}?`,
+      on
+        ? `<p>Mantiq saves Fast Mode into <code>${esc(m.file)}</code> and loads the model again with it: DFlash2 drafting with <b>tree verification</b> (<code>--tree-verify</code>), the full draft block and FP16 KV. That takes a few minutes.</p>` +
+          `<ul><li>The same answers, faster - verification decides every token. Sampled chats keep the normal path.</li>` +
+          `<li>Chat temperature locks to 0 while Fast Mode is on (tree verification is greedy-only).</li></ul>`
+        : `<p>Mantiq saves the Fast Mode change into <code>${esc(m.file)}</code> and loads the model again without tree verification.</p>`,
+      on ? "Turn on and restart" : "Turn off and restart");
+    if (!ok) return;
+  }
+  const settings = toSend({...JSON.parse(JSON.stringify(m.settings)), fast_mode: on});
+  try {
+    const out = await api("api/models/settings", {method: "POST", body: {file: m.file, settings}});
+    if (out.restarts) { watchRestart({why: "settings", file: m.file, name: titleOf(m), fromName: titleOf(m)}); return; }
+    toast("success", "Fast Mode changed", m.running
+      ? `Saved into ${m.file}. It applies from Mantiq's next start.`
+      : `Saved into ${m.file}. ${titleOf(m)} starts with it when you switch to it.`, 8000);
+    loadModels();
+  } catch (e) {
+    toast("error", "Fast Mode not changed", e.message, 12000);
+  }
+  emit();
+}
+
 // MTP from the front dropdown: pick the external .gguf, then build it (the Draft dialog's flow, without
 // opening the dialog). Cancelling the picker changes nothing.
 async function pickMtpChip(m) {
@@ -1449,6 +1486,7 @@ function Card({m}) {
   const live = m.running && !idleUnloaded && !stopping;
   const mtps = m.mtp_source || {};
   const draftGgml = ["metal", "cpu", "vulkan"].includes(m.backend);   // (the ggml builds have no DFlash)
+  const fastAvail = m.family === "qwen" && !draftGgml && !!(m.choices && m.choices.fast_mode);   // (a DF2P pack is on this PC)
   const vs = m.vision_source || {};
   const dfs = m.dflash_source || {};
   // (a drafter change running for THIS card: the chip already names the drafter being set - the
@@ -1504,7 +1542,12 @@ function Card({m}) {
       : k === "Images" && vs.can_change
       ? html`<button type="button" class="mdl-chip mdl-chip--btn" title="Choose an image encoder (mmproj)"
           aria-haspopup="dialog" onClick=${() => openVision(m)}><span>${k}</span><b>${v}</b></button>`
-      : html`<span class="mdl-chip"><span>${k}</span><b>${v}</b></span>`)}</div>
+      : html`<span class="mdl-chip"><span>${k}</span><b>${v}</b></span>`)}
+      ${m.family === "qwen" ? html`<button type="button" class=${`mdl-chip mdl-chip--btn mdl-chip--fast${s.fast_mode ? " is-on" : ""}`}
+          disabled=${!fastAvail} aria-pressed=${String(!!s.fast_mode)}
+          title=${fastAvail ? (s.fast_mode ? "⚡ Fast Mode on: DFlash2 tree verification - click to turn off" : "⚡ Fast Mode: DFlash2 + tree verification, the fastest lossless setup (greedy, temperature 0)")
+                             : "⚡ Fast Mode needs a DFlash2 .pack drafter for this model"}
+          onClick=${() => applyFastChip(m)}><span>⚡ Fast</span><b>${s.fast_mode ? "on" : "off"}</b></button>` : null}</div>
     ${dflashJob ? html`<div class="mdl-mtp__status" role="status"><${Spin}/><span>${dflashStageText(dflashJob)}</span>
         <button type="button" class="btn btn--ghost btn--sm" onClick=${() => openMtp(m)}>Show</button></div>
       ${!(dflashJob.stage === "restarting" && dflashJob.load) ? AddBar(dflashJob, "DFlash2 drafter") : null}

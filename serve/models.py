@@ -70,7 +70,7 @@ MM3_KEYS = ("context", "images", "gpus", "env", "parallel", "draft", "tp", "kv_c
             "cpu_threads", "reserve_gb", "prefill_chunk", "cache_gb", "dspark_conf", *TIER_KEYS)
 QWEN_KEYS = ("context", "images", "vision_gpu", "gpus", "reserve_mib", "env", "draft", "mtp_drafts", "dflash_drafts",
              "dflash_kind", "draft_conf", "prompt_lookup", "expert_cache", "prefill", "kv", "ram_gb", "parallel",
-             *TIER_KEYS)
+             "fast_mode", *TIER_KEYS)
 
 
 # ------------------------------------------------------------------ the engine's arguments
@@ -613,7 +613,7 @@ def choices(cfg: dict) -> dict:
                                       or flag(cfg.get("args") or [], "--draft-model"))
         if dfl is not None:
             opts.append("dflash2")
-        return {"draft": opts,
+        return {"draft": opts, "fast_mode": dfl is not None,
                 "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
     f = dflash_file(cfg)
     # ("none" is always offered: the page's Drafting select lists it, and apply() accepts it - a choices list
@@ -731,6 +731,7 @@ def settings_of(cfg: dict) -> dict:
                    mtp_drafts=max(1, _int(flag(args, "--mtp-max-t"), 2) - 1),
                    dflash_drafts=dflash_drafts if 1 <= dflash_drafts <= 7 else 3,
                    draft_conf=_float(flag(args, "--draft-conf"), 0.7),
+                   fast_mode="--tree-verify" in args or str(mntq_names.lookup(env, "MNTQ_TREE_VERIFY", "") or "") not in ("", "0"),
                    prompt_lookup=_int(flag(args, "--suffix-draft"), 3) != 0)
         return out
     if family(cfg) == "deepseek":
@@ -885,6 +886,19 @@ def apply(cfg: dict, settings: dict) -> dict:
 
     reserve = _num(s, "reserve_mib", 0, 65536, "VRAM kept free") if fam != "minimax" else None
     if fam == "qwen":
+        fast = s.get("fast_mode")
+        if fast is not None and not isinstance(fast, bool):
+            raise ValueError("Fast Mode: on or off")
+        if fast:
+            if ggml(cfg):
+                raise ValueError("Fast Mode: the ggml engine has no DFlash2 tree verification - the CUDA/HIP engine does")
+            # Fast Mode is one switch for the whole recipe: the DF2P pack drafter alone (solo), the full
+            # 8-row block, FP16 KV (the tree path's guard), and UBTree verification itself (flags below).
+            # Lossless for greedy requests (the target decides every branch); sampled requests keep linear.
+            s["draft"] = "dflash2"
+            s["dflash_kind"] = "pack"
+            s["kv"] = "fp16"
+            s["dflash_drafts"] = 7
         if s.get("draft") not in can["draft"]:
             raise ValueError("Drafting: this model file carries no in-file MTP (NextN) block"
                              if s.get("draft") == "mtp-in" and ggml(cfg)
@@ -1047,6 +1061,17 @@ def apply(cfg: dict, settings: dict) -> dict:
         if kv not in QWEN_KV:
             raise ValueError("KV cache: " + ", ".join(f.upper() for f in QWEN_KV))
         args = set_flag(args, "--kv", kv) if kv != "fp16" or "--kv" in args else args
+        # Fast Mode's own flags (the switch above already forced the drafter, the full block and FP16 KV):
+        # --tree-verify is a bare switch; off drops the whole trio so a later save cannot resurrect it.
+        if s.get("fast_mode"):
+            if "--tree-verify" not in args:
+                args.append("--tree-verify")
+            args = set_flag(args, "--tree-nodes", 6)
+            args = set_flag(args, "--tree-width", 2)
+        else:
+            args = [a for a in args if a != "--tree-verify"]
+            args = drop_flag(args, "--tree-nodes")
+            args = drop_flag(args, "--tree-width")
         # A long context held wholly in VRAM leaves nothing for the expert pool (0 slots - and a solo
         # DFlash2 load then fails outright, ending the start): the setup's long-context configs stream
         # the KV (a resident window in VRAM, the rest in pinned RAM), so a settings context past 64K

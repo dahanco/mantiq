@@ -8733,6 +8733,15 @@ def make_handler(svc: Service):
                     if getattr(svc.template, "forced_thinking", False):
                         rec["reasoning_effort"] = QWEN_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
                 load = svc.load_info()
+                fast_mode = False   # (the run config's --tree-verify / MNTQ_TREE_VERIFY: the UI locks temperature=0 to it)
+                try:
+                    if svc.config_path:
+                        _cfg = json.load(open(svc.config_path, encoding="utf-8-sig"))
+                        _a = [str(a) for a in _cfg.get("args") or []]
+                        _e = _cfg.get("env") or {}
+                        fast_mode = "--tree-verify" in _a or str(_e.get("MNTQ_TREE_VERIFY", "")) not in ("", "0")
+                except Exception:
+                    fast_mode = False
                 self._json(200, {"status": "updating" if svc.updater.busy() else
                                            "reloading" if svc.reloading() else
                                            "loading" if load and load["state"] == "loading" else "ok",
@@ -8741,7 +8750,8 @@ def make_handler(svc: Service):
                                  "max_text_file": text_file_limit(svc.engine.max_context),
                                  "model_label": svc.model_label,   # (the model first: "GLM-5.3 · Mantiq-S24")
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key), "defaults": rec,
-                                 "version": MNTQ_VERSION, "mcp_tools": bool(svc.mcp), "unloaded": svc.unloaded})
+                                 "version": MNTQ_VERSION, "mcp_tools": bool(svc.mcp), "web_search": True,
+                                 "fast_mode": fast_mode, "unloaded": svc.unloaded})
             elif path == "/api/context":
                 # the dashboard's Context size: the range, the measured cost of the current size, a reload's state
                 if self._authorized():

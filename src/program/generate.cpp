@@ -813,6 +813,75 @@ bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) 
     return true;
 }
 
+/// --- tree verification (--tree-verify): best-first token tree over the DFlash2 head's per-depth top-16
+/// candidates (the CLI loop carries its own inline copy of this construction; the serve loops share this).
+struct Df2Tree {
+    int n = 0;
+    int32_t tok[16] = {};
+    int32_t parent[16] = {};
+    int32_t depth[16] = {};
+};
+Df2Tree build_df2_tree(int32_t x, const int32_t* cand_tok, const float* cand_val, int depths, int max_nodes,
+                       int width) {
+    // per-depth softmax over the top-16 logits (the selector's own approximation)
+    double cprob[7][16];
+    for (int d = 0; d < depths; ++d) {
+        float mx = cand_val[d * 16];
+        for (int k = 1; k < 16; ++k) mx = std::max(mx, cand_val[d * 16 + k]);
+        double z = 0;
+        for (int k = 0; k < 16; ++k) { cprob[d][k] = std::exp((double) cand_val[d * 16 + k] - mx); z += cprob[d][k]; }
+        for (int k = 0; k < 16; ++k) cprob[d][k] /= z > 0 ? z : 1.0;
+    }
+    struct TNode { int32_t tok; int parent; int depth; double cum; };
+    std::vector<TNode> nodes;
+    nodes.push_back({x, -1, 0, 1.0});
+    struct Cand { double cum; int parent; int depth; int32_t tok; };
+    auto worse = [](const Cand& a, const Cand& b) { return a.cum < b.cum; };
+    std::priority_queue<Cand, std::vector<Cand>, decltype(worse)> pq;
+    auto push_children = [&](int parent_idx, int depth) {
+        if (depth >= depths) return;
+        for (int k = 0; k < width; ++k) {
+            bool dup = false;
+            for (const TNode& nd : nodes)
+                if (nd.parent == parent_idx && nd.tok == cand_tok[depth * 16 + k]) dup = true;
+            if (!dup)
+                pq.push({nodes[(size_t) parent_idx].cum * cprob[depth][k], parent_idx, depth,
+                         cand_tok[depth * 16 + k]});
+        }
+    };
+    push_children(0, 0);
+    while ((int) nodes.size() < max_nodes && !pq.empty()) {
+        const Cand c = pq.top();
+        pq.pop();
+        const int idx = (int) nodes.size();
+        nodes.push_back({c.tok, c.parent, c.depth + 1, c.cum});
+        push_children(idx, c.depth + 1);
+    }
+    // DFS preorder (children in cumulative-probability order), parents remapped
+    std::vector<std::vector<int>> kids(nodes.size());
+    for (int i = 1; i < (int) nodes.size(); ++i) kids[(size_t) nodes[(size_t) i].parent].push_back(i);
+    for (auto& kv : kids)
+        std::sort(kv.begin(), kv.end(),
+                  [&](int a, int b) { return nodes[(size_t) a].cum > nodes[(size_t) b].cum; });
+    Df2Tree t;
+    t.n = (int) nodes.size();
+    int remap[16] = {};
+    int dst = 0;
+    std::vector<int> stack = {0};
+    while (!stack.empty()) {
+        const int u = stack.back();
+        stack.pop_back();
+        remap[u] = dst;
+        t.tok[dst] = nodes[(size_t) u].tok;
+        t.depth[dst] = nodes[(size_t) u].depth;
+        t.parent[dst] = nodes[(size_t) u].parent >= 0 ? remap[nodes[(size_t) u].parent] : -1;
+        ++dst;
+        const auto& ch = kids[(size_t) u];
+        for (int i = (int) ch.size() - 1; i >= 0; --i) stack.push_back(ch[(size_t) i]);
+    }
+    return t;
+}
+
 /// The pool's adapter plus the wall-clock it spent, so the report can say how much of the token was the CPU.
 struct Drive {
     strata::core::ExpertDispatch d;
@@ -9916,6 +9985,166 @@ int main(int argc, char** argv) {
                     T = 1 + keep;
                 }
 #endif
+#if defined(STRATA_HAVE_DFLASH2)
+                // --tree-verify (serve): verify a best-first token tree in one window instead of the linear
+                // chain (greedy only, as in the CLI loop; Verifier::run_tree refuses anything else).  The
+                // acceptance walk compares each node's own argmax - the same rule as linear, per branch.
+                if (o.tree_verify && use_df2pak && !df2pak_dead && !first_window && !force_end && think_left == 0 &&
+                    req_sp.greedy && !rtx30_ev_on() && !use_dflash && hist_n == 0 && n_stages <= 1) {
+                    const Clock::time_point tround0 = Clock::now();
+                    const int depths = std::max(1, std::min(df2pak_maxd, strata::core::Dflash2Drafter::kDrafts));
+                    int32_t cand_tok[7 * 16];
+                    float cand_val[7 * 16];
+                    std::string terr;
+                    if (df2pak.top_candidates(cand_tok, cand_val, depths, terr)) {
+                        const Df2Tree tr = build_df2_tree(x, cand_tok, cand_val, depths, o.tree_nodes, o.tree_width);
+                        int32_t tout[16];
+                        drive.d.layers = 0;
+                        drive.d.experts = 0;
+                        drive.d.failed = false;
+                        apply_pending_lagged();
+                        const bool split_win = o.spec_split < 0 ? wsplit.split(tr.n) : o.spec_split > 0;
+                        ver.set_split(split_win);
+                        const bool measured_win = ver.has_tree_graph(tr.n, split_win);
+                        const Clock::time_point tw0 = Clock::now();
+                        const bool win_ok = guarded(
+                            [&] { return ver.run_tree(tr.n, tr.tok, tr.parent, tr.depth, p, win_pool_fn, win_pool_user, tout, err); },
+                            err);
+                        if (win_ok && !drive.d.failed && measured_win)
+                            wsplit.observe(tr.n, split_win,
+                                           std::chrono::duration<double, std::milli>(Clock::now() - tw0).count());
+                        const Clock::time_point tw1 = Clock::now();
+                        if (!win_ok || drive.d.failed) {
+                            const std::string why = drive.d.failed && drive.d.fail ? drive.d.fail : err;
+                            std::printf("ERR %s\n", why.c_str());
+                            std::fflush(stdout);
+                            if (cuda_context_broken(why)) return 1;
+                            window_failed = true;
+                            cancelled = true;
+                            break;
+                        }
+                        int path[16];
+                        int path_len = 0, cur = 0;
+                        path[path_len++] = 0;
+                        for (;;) {
+                            const int32_t nxt = tout[cur];
+                            int child = -1;
+                            for (int i = 0; i < tr.n; ++i)
+                                if (tr.parent[i] == cur && tr.tok[i] == nxt) { child = i; break; }
+                            if (child < 0) break;
+                            cur = child;
+                            path[path_len++] = cur;
+                        }
+                        const int accepted = path_len - 1;
+                        std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as linear)
+                        bool adapt_ok = true;
+                        if (o.adapt_every > 0 && !drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0)
+                            adapt_thr = std::thread([&] { adapt_ok = adapt(); });
+                        const Clock::time_point tc0 = Clock::now();
+                        if (!ver.commit_tree(path, path_len, err)) {
+                            if (adapt_thr.joinable()) adapt_thr.join();
+                            std::printf("ERR %s\n", err.c_str());
+                            std::fflush(stdout);
+                            if (cuda_context_broken(err)) return 1;
+                            window_failed = true;
+                            cancelled = true;
+                            break;
+                        }
+                        const Clock::time_point tc1 = Clock::now();
+                        for (int i = 0; i < path_len; ++i) consumed.push_back(tr.tok[path[i]]);
+                        draft_offered += tr.n - 1;
+                        draft_accepted += accepted;
+                        first_window = false;
+                        bool eos = false;
+                        for (int i = 0; i < path_len && produced_n < max_new && !eos; ++i) {
+                            std::printf("T %d\n", (int) tout[path[i]]);
+                            strata::core::progress_beat();
+                            ++produced_n;
+                            if (req_lookup) sfx.append(tout[path[i]]);
+                            eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) tout[path[i]]) != o.eos_ids.end();
+                        }
+                        if (produced_n >= stat_next) {
+                            stat_next = produced_n + 8;
+                            const double el = std::chrono::duration<double>(Clock::now() - stat_t0).count();
+                            const double nt = (double) produced_n;
+                            const int64_t h = drive.d.cache_hits - decode_hits0;
+                            const int64_t look = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused - decode_look0;
+                            const int64_t staged = from_gguf ? gguf_src.staged() - staged0 : 0;
+                            std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f ram_fetch=%.3f disk=%.3f promo=0 "
+                                        "vram_used=%lld vram_slots=%lld ram_used=%lld ram_gb=%.1f vram_gb=%.1f "
+                                        "disk_gb=%.1f draft_acc=%lld draft_off=%lld\n",
+                                        nt / std::max(1e-9, el), 1000.0 * el / nt, (double) h / (double) std::max<int64_t>(1, look),
+                                        (double) std::max<int64_t>(0, look - h - staged) / nt, (double) staged / nt,
+                                        (long long) xcache.resident(), (long long) xcache.slots(),
+                                        (long long) (from_gguf ? gguf_src.resident_blobs()
+                                                               : (int64_t) g.n_layers * g.n_expert - xcache.resident()),
+                                        (double) (from_gguf ? gguf_src.resident_bytes() : strata::kernels::cpu::expert_layout().total) /
+                                            1073741824.0,
+                                        (double) xcache.bytes() / 1073741824.0,
+                                        std::max(0.0, qwen_all_gb - (double) xcache.bytes() / 1073741824.0 - qwen_ram_gb),
+                                        (long long) draft_accepted, (long long) draft_offered);
+                        }
+                        std::fflush(stdout);
+                        ++rounds;
+                        const int32_t bonus = tout[path[path_len - 1]];
+                        const int64_t p_old = p;
+                        if (!eos && produced_n < max_new) {
+                            int32_t ptoks[16];
+                            for (int i = 0; i < path_len; ++i) ptoks[i] = tr.tok[path[i]];
+                            df2pak.note_rows(ptoks, path_len, p_old);
+                            int32_t dd[strata::core::Dflash2Drafter::kDrafts];
+                            float pp[strata::core::Dflash2Drafter::kDrafts];
+                            if (!df2pak.draft(ver.tap_dev(), path_len, p_old, bonus, dd, pp, err)) {
+                                std::fprintf(stderr, "mntq serve: --tree-verify draft failed (%s); the MTP drafts from here\n",
+                                             err.c_str());
+                                df2pak_dead = true;
+                                df2pak.reset();
+                                if (!mtp_loaded && !o.mtp.empty()) {
+                                    std::string le;
+                                    if (ensure_mtp_loaded())
+                                        mtp.bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
+                                                 ver.final_R_all(), le);
+                                }
+                                use_df2pak = false;
+                            } else {
+                                df2pak_ndraft = 0;
+                                for (int i = 0; i < df2pak_maxd && i < strata::core::Dflash2Drafter::kDrafts &&
+                                                i + 1 < (int) drafts.size(); ++i) {
+                                    drafts[(size_t) i] = dd[i];
+                                    dprob[(size_t) i] = pp[i];
+                                    ++df2pak_ndraft;
+                                }
+                            }
+                        }
+                        {
+                            const Clock::time_point tw3 = Clock::now();
+                            auto msd = [](Clock::time_point a0, Clock::time_point b0) {
+                                return std::chrono::duration<double, std::milli>(b0 - a0).count();
+                            };
+                            dt_run += msd(tw0, tw1);
+                            dt_commit += msd(tc0, tc1);
+                            dt_draft += msd(tc1, tw3);
+                            ++dec_windows;
+                            dec_T += tr.n;
+                        }
+                        if (adapt_thr.joinable()) adapt_thr.join();
+                        if (!adapt_ok) {
+                            std::printf("ERR an adaptive refill failed\n");
+                            return 1;
+                        }
+                        if (!eos)
+                            policy.observe(false, tr.n, accepted, 0,
+                                           std::chrono::duration<double, std::milli>(Clock::now() - tround0).count());
+                        if (eos) { finish = "stop"; break; }
+                        if (stop_req.load()) { finish = "cancel"; break; }
+                        x = bonus;
+                        p += path_len;
+                        continue;
+                    }
+                    std::fprintf(stderr, "mntq serve: --tree-verify: candidates unavailable (%s); linear window\n",
+                                 terr.c_str());
+                }
+#endif
                 // Tier-2 (STRATA_RTX30_EV=1): the EV selector sizes this window from the drafts' confidences
                 // by calibrated expected tokens per ms, in place of the static cuts above. Lookup may still
                 // replace it below; greedy MTP stays T=1 (only the pack still speculates when greedy).
@@ -15481,6 +15710,116 @@ int main(int argc, char** argv) {
                         }
                         T = 1 + keep;
                         dfl_this = true;
+                    }
+#endif
+#if defined(STRATA_HAVE_DFLASH2)
+                    // --tree-verify (native serve): verify a best-first token tree in one window instead of
+                    // the linear chain (greedy requests only; run_tree refuses anything else).  Mirrors the
+                    // CLI/native loop's tree round with this loop's bookkeeping (T packets, turn counters).
+                    if (o.tree_verify && use_df2pak && !df2pak_dead && !fw && !force_end && think_left == 0 &&
+                        req_greedy && !rtx30_ev_on() && !use_dflash && stages.empty()) {
+                        const int depths = std::max(1, std::min(df2pak_maxd, strata::core::Dflash2Drafter::kDrafts));
+                        int32_t cand_tok[7 * 16];
+                        float cand_val[7 * 16];
+                        std::string terr;
+                        if (df2pak.top_candidates(cand_tok, cand_val, depths, terr)) {
+                            const Df2Tree tr = build_df2_tree(x, cand_tok, cand_val, depths, o.tree_nodes, o.tree_width);
+                            int32_t tout[16];
+                            drive.d.layers = 0;
+                            drive.d.experts = 0;
+                            drive.d.failed = false;
+                            apply_pending_lagged();
+                            const bool split_win = o.spec_split < 0 ? wsplit.split(tr.n) : o.spec_split > 0;
+                            ver.set_split(split_win);
+                            const bool measured_win = ver.has_tree_graph(tr.n, split_win);
+                            const Clock::time_point vw0 = Clock::now();
+                            if (!ver.run_tree(tr.n, tr.tok, tr.parent, tr.depth, p, &drive_pool_multi, &drive, tout, e) ||
+                                drive.d.failed) {
+                                if (drive.d.failed && drive.d.fail) e = drive.d.fail;
+                                turn_failed(e);
+                                return 0;   // the session's state is not trustworthy after a fault: end the process
+                            }
+                            if (measured_win)
+                                wsplit.observe(tr.n, split_win,
+                                               std::chrono::duration<double, std::milli>(Clock::now() - vw0).count());
+                            int path[16];
+                            int path_len = 0, cur = 0;
+                            path[path_len++] = 0;
+                            for (;;) {
+                                const int32_t nxt = tout[cur];
+                                int child = -1;
+                                for (int i = 0; i < tr.n; ++i)
+                                    if (tr.parent[i] == cur && tr.tok[i] == nxt) { child = i; break; }
+                                if (child < 0) break;
+                                cur = child;
+                                path[path_len++] = cur;
+                            }
+                            const int accepted = path_len - 1;
+                            ++turn_rounds;
+                            turn_drafted += tr.n - 1;
+                            turn_accepted += accepted;
+                            if (!drive.d.usage.empty() && o.adapt_every > 0 && ((rounds + 1) % o.adapt_every) == 0 &&
+                                !adapt()) {
+                                turn_failed("an adaptive refill failed");
+                                return 0;
+                            }
+                            // Emit the accepted rows and commit EXACTLY those (as the linear round below).
+                            int emit = 0;
+                            bool eos = false;
+                            while (emit < path_len && n_out < cap && !eos) {
+                                const int32_t id = tout[path[emit]];
+                                if (req_lookup) sfx.append(id);
+                                std::printf("T %lld\n", (long long) id);
+                                ++n_out;
+                                eos = o.stop_eos &&
+                                      std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) id) != o.eos_ids.end();
+                                ++emit;
+                            }
+                            if (!ver.commit_tree(path, emit, e)) {
+                                turn_failed(e);
+                                return 0;
+                            }
+                            if (native_serve) {
+                                hist.push_back((int64_t) x);
+                                for (int i = 0; i + 1 < emit; ++i) hist.push_back((int64_t) tout[path[i]]);
+                            }
+                            ++rounds;
+                            x = tout[path[emit - 1]];
+                            const int64_t p0 = p;
+                            p += emit;
+                            std::fflush(stdout);
+                            if (eos) { finish = "stop"; break; }
+                            if (n_out >= cap) break;
+                            const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                            policy.observe(false, tr.n, accepted, 0, round_ms);
+                            int32_t ptoks[16];
+                            for (int i = 0; i < emit; ++i) ptoks[i] = tr.tok[path[i]];
+                            df2pak.note_rows(ptoks, emit, p0);
+                            int32_t dd[strata::core::Dflash2Drafter::kDrafts];
+                            float pp[strata::core::Dflash2Drafter::kDrafts];
+                            if (!df2pak.draft(ver.tap_dev(), emit, p0, x, dd, pp, e)) {
+                                std::fprintf(stderr, "mntq repl: --tree-verify draft failed (%s); the MTP drafts from here\n",
+                                             e.c_str());
+                                df2pak_dead = true;
+                                df2pak.reset();
+                                if (!mtp_loaded && !o.mtp.empty()) {
+                                    std::string le;
+                                    if (ensure_mtp_loaded()) mtp.bind(wt, &native_head, ver.final_R_all(), le);
+                                }
+                                use_df2pak = false;
+                            } else {
+                                df2pak_ndraft = 0;
+                                for (int i = 0; i < df2pak_maxd && i < strata::core::Dflash2Drafter::kDrafts &&
+                                                i + 1 < (int) drafts.size(); ++i) {
+                                    drafts[(size_t) i] = dd[i];
+                                    dprob[(size_t) i] = pp[i];
+                                    ++df2pak_ndraft;
+                                }
+                            }
+                            continue;
+                        }
+                        std::fprintf(stderr, "mntq repl: --tree-verify: candidates unavailable (%s); linear window\n",
+                                     terr.c_str());
                     }
 #endif
                     // Tier-2 (STRATA_RTX30_EV=1): EV sizing of the MTP/DF2 window (see the serve loop's site).

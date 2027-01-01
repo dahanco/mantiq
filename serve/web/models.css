@@ -55,6 +55,9 @@
 button.mdl-chip { font: inherit; cursor: pointer; border: 0; }
 button.mdl-chip:hover { background: var(--st-surface-3, var(--st-surface-2)); }
 button.mdl-chip:focus-visible { outline: 2px solid var(--st-accent, currentColor); outline-offset: 1px; }
+button.mdl-chip--fast:disabled { opacity: .45; cursor: not-allowed; }
+button.mdl-chip--fast.is-on { background: var(--st-accent, var(--st-surface-3, var(--st-surface-2))); color: var(--st-accent-ink, var(--st-ink)); }
+button.mdl-chip--fast.is-on b { color: inherit; }
 .mdl-card__foot { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; padding-top: 12px;
                   border-top: 1px solid var(--st-line); font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
 .mdl-card__file { display: flex; align-items: center; gap: 8px; min-width: 0; }

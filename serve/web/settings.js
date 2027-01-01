@@ -120,13 +120,15 @@ function ThinkBudget() {
 // ------------------------------------------------------------------ Chat defaults (sampling)
 function ChatDefaults() {
   const t = +P.temperature, greedy = t === 0, preset = presetOf(P);
+  const fast = !!S.health.fast_mode;   // (⚡ Fast Mode on the running model: tree verification is greedy-only)
+  useEffect(() => { if (fast && +P.temperature !== 0) savePrefs({temperature: 0}); }, [fast, P.temperature]);
   const titles = thinkTitles();
   const set = (patch) => { savePrefs(patch); syncShared(); };
   // the running model's recommended values (its run config: the model card's) say so
   const isDefault = (k) => !greedy && Math.abs(+P[k] - (+DEFAULTS[k] || 0)) < 1e-9;
   const sliders = [
-    {k: "temperature", label: "Temperature", hint: "0 always picks the likeliest word", min: 0, max: 1.5, step: 0.05,
-     shown: greedy ? "0 · exact" : t.toFixed(2)},
+    {k: "temperature", label: "Temperature", hint: fast ? "0 always picks the likeliest word · locked at 0 by ⚡ Fast Mode (tree verification verifies greedy choices)" : "0 always picks the likeliest word", min: 0, max: 1.5, step: 0.05,
+     shown: fast ? "0 · Fast Mode" : greedy ? "0 · exact" : t.toFixed(2), lock: fast},
     {k: "top_p", label: "Top-p", hint: "keeps the likeliest words", min: 0.05, max: 1, step: 0.05, shown: (+P.top_p).toFixed(2), off: greedy},
     {k: "top_k", label: "Top-k", hint: "0 is off", min: 0, max: 64, step: 1, shown: +P.top_k > 0 ? String(P.top_k) : "off", off: greedy},
     {k: "min_p", label: "Min-p", hint: "drops far less likely words", min: 0, max: 0.5, step: 0.01,
@@ -158,7 +160,8 @@ function ChatDefaults() {
         options=${LEVELS.map((l) => ({id: l.id, label: l.name, title: titles[l.id]}))}/><//>
     ${sliders.map((r) => html`<div class="set-slider">
       <label for=${`set-${r.k}`}><span>${r.label}</span><span class="set-row__sub">${r.hint}${isDefault(r.k) ? " · the model's default" : ""}</span></label>
-      <input id=${`set-${r.k}`} type="range" class="range" min=${r.min} max=${r.max} step=${r.step} value=${P[r.k]} disabled=${r.off}
+      <input id=${`set-${r.k}`} type="range" class="range" min=${r.min} max=${r.max} step=${r.step} value=${r.lock ? 0 : P[r.k]} disabled=${r.off || r.lock}
+        title=${r.lock ? "⚡ Fast Mode is on for this model: tree verification only works at temperature 0" : null}
         onInput=${(e) => set({[r.k]: +e.target.value})}/>
       <b class="num">${r.shown}</b></div>`)}
     <div class="set-pair">
