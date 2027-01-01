@@ -2294,24 +2294,32 @@ class StrataEngine:
         # logprobs: a token is held until its LP line, which the engine writes right after its T line (an engine that
         # writes none for it: the token goes on at the next other line, without them)
         want_lp, lp_wait = logprobs_asked(sampling) is not None, None
+        # strata-relic v0.3.0 / upstream #10915 (MIT/VitalyAnkh): after a token, drain already-queued
+        # "T " burst lines with get_nowait() instead of a timed get per token (speculative bursts
+        # arrive several at a time); a non-"T " line is carried into the outer loop untouched.
+        _no_line = object()
+        carry = _no_line
         try:
             while True:
-                try:
-                    line = self.lines.get(timeout=10)
-                except queue.Empty:
-                    if lp_wait is not None:
-                        t, lp_wait = lp_wait, None
-                        yield t
-                    if cancel.is_set():
-                        return
-                    if ENGINE_STALL_S > 0:
-                        why = self._stall_check(heard, stall)
-                        if why:
-                            done = True                   # no STOP and no drain: nothing is listening
-                            self._end(why)
-                            raise EngineDied(why)
-                    yield None
-                    continue
+                if carry is not _no_line:
+                    line, carry = carry, _no_line
+                else:
+                    try:
+                        line = self.lines.get(timeout=10)
+                    except queue.Empty:
+                        if lp_wait is not None:
+                            t, lp_wait = lp_wait, None
+                            yield t
+                        if cancel.is_set():
+                            return
+                        if ENGINE_STALL_S > 0:
+                            why = self._stall_check(heard, stall)
+                            if why:
+                                done = True                   # no STOP and no drain: nothing is listening
+                                self._end(why)
+                                raise EngineDied(why)
+                        yield None
+                        continue
                 if line is None:
                     done = True
                     raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
@@ -2327,6 +2335,19 @@ class StrataEngine:
                         lp_wait = LpToken(int(line[2:]))
                     else:
                         yield int(line[2:])
+                        if isinstance(self.lines, queue.Queue):   # #10915 burst drain (logprobs keep the path above)
+                            while True:
+                                try:
+                                    nxt = self.lines.get_nowait()
+                                except queue.Empty:
+                                    break
+                                if nxt is not None and nxt.startswith("T "):
+                                    if cancel.is_set():
+                                        return
+                                    yield int(nxt[2:])
+                                    continue
+                                carry = nxt
+                                break
                 elif line.startswith("LP "):
                     if lp_wait is not None:
                         t, lp_wait = lp_attach(lp_wait, line.split()[1:]), None
@@ -2486,38 +2507,43 @@ class StrataEngine:
             # less when STRATA_REQUEST_QUIET_S is set low (so a test - or a tuned server - sees it in its own time)
             poll_s = 10.0 if REQUEST_QUIET_S <= 0 else min(10.0, max(0.2, REQUEST_QUIET_S / 2))
             want_lp, lp_wait = logprobs_asked(sampling) is not None, None   # (as generate(): a token waits for its LP)
+            _no_line = object()   # #10915 burst drain (as generate())
+            carry = _no_line
             while True:
-                try:
-                    line = q.get(timeout=poll_s)
-                except queue.Empty:
-                    if lp_wait is not None:
-                        t, lp_wait = lp_wait, None
-                        yield t
-                    if cancel.is_set():
-                        return
-                    if ENGINE_STALL_S > 0:
-                        why = self._stall_check(heard, stall)
-                        if why:
-                            done = True
-                            self._end(why)
-                            raise EngineDied(why)
-                    quiet = time.monotonic() - heard
-                    if REQUEST_QUIET_S > 0 and quiet >= REQUEST_QUIET_S:
-                        # The engine is alive (the other requests' lines reach them), so silence for this rid is this
-                        # request's loss: end it here rather than hold the FIFO place for a line that is not coming.
-                        print(f"[mntq] request {rid}: the engine has said nothing of it for {quiet:.0f} s - stopping it "
-                              f"and giving its place in the queue back (STRATA_REQUEST_QUIET_S={REQUEST_QUIET_S:.0f})",
-                              flush=True)
-                        try:
-                            self.proc.stdin.write(f"STOP {rid}\n")
-                            self.proc.stdin.flush()
-                        except OSError:
-                            pass
-                        done = True                        # nothing of its own to drain: later lines are dropped
-                        raise ValueError(f"the engine never answered this request ({quiet:.0f} s without a line of "
-                                         "its own); it was stopped")
-                    yield None
-                    continue
+                if carry is not _no_line:
+                    line, carry = carry, _no_line
+                else:
+                    try:
+                        line = q.get(timeout=poll_s)
+                    except queue.Empty:
+                        if lp_wait is not None:
+                            t, lp_wait = lp_wait, None
+                            yield t
+                        if cancel.is_set():
+                            return
+                        if ENGINE_STALL_S > 0:
+                            why = self._stall_check(heard, stall)
+                            if why:
+                                done = True
+                                self._end(why)
+                                raise EngineDied(why)
+                        quiet = time.monotonic() - heard
+                        if REQUEST_QUIET_S > 0 and quiet >= REQUEST_QUIET_S:
+                            # The engine is alive (the other requests' lines reach them), so silence for this rid is this
+                            # request's loss: end it here rather than hold the FIFO place for a line that is not coming.
+                            print(f"[mntq] request {rid}: the engine has said nothing of it for {quiet:.0f} s - stopping it "
+                                  f"and giving its place in the queue back (STRATA_REQUEST_QUIET_S={REQUEST_QUIET_S:.0f})",
+                                  flush=True)
+                            try:
+                                self.proc.stdin.write(f"STOP {rid}\n")
+                                self.proc.stdin.flush()
+                            except OSError:
+                                pass
+                            done = True                        # nothing of its own to drain: later lines are dropped
+                            raise ValueError(f"the engine never answered this request ({quiet:.0f} s without a line of "
+                                             "its own); it was stopped")
+                        yield None
+                        continue
                 if line is None:
                     done = True
                     raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
@@ -2534,6 +2560,25 @@ class StrataEngine:
                         lp_wait = LpToken(int(f[2]))
                     else:
                         yield int(f[2])
+                        if isinstance(q, queue.Queue):   # #10915 burst drain (as generate())
+                            while True:
+                                try:
+                                    nxt = q.get_nowait()
+                                except queue.Empty:
+                                    break
+                                nf = nxt.split() if nxt is not None else []
+                                tok = None
+                                if len(nf) >= 3 and nf[0] == "T":
+                                    try:
+                                        tok = int(nf[2])
+                                    except ValueError:
+                                        tok = None
+                                if tok is None:
+                                    carry = nxt
+                                    break
+                                if cancel.is_set():
+                                    return
+                                yield tok
                 elif line.startswith("LP "):
                     if lp_wait is not None:
                         t, lp_wait = lp_attach(lp_wait, f[2:]), None
@@ -8181,8 +8226,23 @@ def parse_cors_origins(value) -> list[str]:
     return [o.strip().rstrip("/") for o in value]
 
 
+def _sse_closing(c) -> bool:
+    """An OpenAI stream chunk that closes the answer: the finish chunk (a choice with finish_reason)
+    or the trailing usage-only chunk (choices: [] + usage, stream_options.include_usage). The chat
+    stream loop holds these and writes them together with `data: [DONE]` in one write (#10915)."""
+    if not isinstance(c, dict):
+        return False
+    choices = c.get("choices")
+    if "usage" in c and not choices:
+        return True
+    return any(isinstance(ch, dict) and ch.get("finish_reason") for ch in choices or [])
+
+
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
+        # strata-relic v0.3.0 / upstream #10915 (MIT/VitalyAnkh): TCP_NODELAY on every accepted
+        # connection, so small SSE token frames never wait behind Nagle for a delayed ACK.
+        disable_nagle_algorithm = True
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
         answer_started = False                              # a malformed request's 400 only replaces an answer not begun
         timeout = request_timeout()
@@ -9750,13 +9810,27 @@ def make_handler(svc: Service):
                 return
             self._sse()
             try:
+                # strata-relic v0.3.0 / upstream #10915 (MIT/VitalyAnkh): the closing finish/usage
+                # chunk(s) are held and written with `data: [DONE]` in ONE write (3 -> 1 writes with
+                # include_usage), while every content chunk still flushes immediately.
+                pending = b""
                 for c in chunks:
                     if c is None:
+                        if pending:
+                            self.wfile.write(pending)
+                            pending = b""
                         self.wfile.write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
                     else:
-                        self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                        frame = b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n"
+                        if _sse_closing(c):
+                            pending += frame
+                            continue
+                        if pending:
+                            self.wfile.write(pending)
+                            pending = b""
+                        self.wfile.write(frame)
                     self.wfile.flush()
-                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.write(pending + b"data: [DONE]\n\n")
             except OSError:
                 cancel.set()                                 # client went away: stop the engine
                 chunks.close()

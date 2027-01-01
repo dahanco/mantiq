@@ -405,6 +405,168 @@ __global__ void __launch_bounds__(THREADS, 4) gr_up75_kernel(GrMulti m) {
     }
 }
 
+// ===================== strata-relic v0.3.0: exact tiled wide HC, T=1..64 (MIT) =====================
+// fused_gr_read_multi slices tokens into groups of 8 and re-reads w_down/w_up for every group, in
+// eight sequential launch sequences. The wide form launches all token tiles in ONE grid per step
+// (blockIdx.y = tile): each tile's body is gr_down_multi_kernel/gr_up_multi_kernel verbatim (same
+// chunk order, dot8 order, warp butterfly, epilogues), so token t's lo/inject/mixed/R are bitwise
+// the sliced result. The tiles overlap on the SMs and share the weight rows through L2. The norm
+// step is gr_norm_multi_kernel's body per token.
+struct GrWide {
+    FusedGrArgs a[kFusedGrWideMaxT];   // by value, like GrMulti: the caller's array is host memory
+    float* xn;
+    int T;
+};
+
+__global__ void __launch_bounds__(THREADS) gr_norm_wide_kernel(GrWide m) {
+    __shared__ float part[WARPS][HC];
+    __shared__ float s_rs[HC];
+    const FusedGrArgs& a = m.a[blockIdx.x];
+    float* xn = m.xn + (size_t) blockIdx.x * D;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    float gw[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) gw[c] = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
+    float ss[HC] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i = t * 4; i < D; i += THREADS * 4) {
+        const int c = i / N, d = i - c * N;
+        float4 r = *reinterpret_cast<const float4*>(a.R + i);
+        if (a.apply) {
+            const float4 b = *reinterpret_cast<const float4*>(a.bo_prev + d);
+            r.x = fmaf(b.x, gw[c], r.x); r.y = fmaf(b.y, gw[c], r.y);
+            r.z = fmaf(b.z, gw[c], r.z); r.w = fmaf(b.w, gw[c], r.w);
+        }
+        const float4 g = *reinterpret_cast<const float4*>(a.w_norm + i);
+        float sq = r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) if (cc == c) ss[cc] += sq;
+        *reinterpret_cast<float4*>(xn + i) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+    }
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const float v = warp_sum(ss[c]);
+        if (lane == 0) part[warp][c] = v;
+    }
+    __syncthreads();
+    if (t < HC) {
+        float s = 0.0f;
+        for (int w = 0; w < WARPS; ++w) s += part[w][t];
+        s_rs[t] = rsqrtf(s / (float) N + a.eps);
+        a.rs[t] = s_rs[t];
+    }
+    __syncthreads();
+    for (int i = t; i < D; i += THREADS) xn[i] *= s_rs[i / N];
+}
+
+// Token-tiled bodies: gr_down_multi_kernel / gr_up_multi_kernel verbatim over one 8-token tile
+// (blockIdx.y), so every value is bitwise the sliced read's. Launching all tiles in ONE grid (rather
+// than eight sequential launches) overlaps them on the SMs and shares the weight rows through L2
+// across concurrent tiles - upstream's tiled-vs-sliced win, adapted to this file's BF16 weights.
+__global__ void __launch_bounds__(THREADS) gr_down_wide_kernel(GrWide m) {
+    extern __shared__ __align__(16) float tile[];   // [T][TILE]
+    const FusedGrArgs* a = m.a + blockIdx.y * kFusedGrMaxT;
+    const float* xn = m.xn + (size_t) blockIdx.y * kFusedGrMaxT * D;
+    const int T = m.T - (int) blockIdx.y * kFusedGrMaxT < kFusedGrMaxT ? m.T - (int) blockIdx.y * kFusedGrMaxT : kFusedGrMaxT;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const bool inject_block = blockIdx.x == DOWN_BLOCKS;
+    const int row = inject_block ? warp : blockIdx.x * WARPS + warp;
+    const bool active = !(inject_block && (a[0].w_inject == nullptr || warp >= HC));
+    const uint16_t* wrow = (inject_block ? a[0].w_inject : a[0].w_down) + (size_t) (active ? row : 0) * D;
+    const uint4* w4 = reinterpret_cast<const uint4*>(wrow);
+    float acc[kFusedGrMaxT];
+#pragma unroll
+    for (int k = 0; k < kFusedGrMaxT; ++k) acc[k] = 0.0f;
+    for (int base = 0; base < D; base += TILE) {
+        uint4 wv[TQ];
+        if (active) {
+#pragma unroll
+            for (int q = 0; q < TQ; ++q) wv[q] = __ldg(w4 + base / 8 + lane + 32 * q);
+        }
+        __syncthreads();
+        const float4* src4 = reinterpret_cast<const float4*>(xn);
+        float4* tile4 = reinterpret_cast<float4*>(tile);
+        for (int i = t; i < T * (TILE / 4); i += THREADS) {
+            const int k = i / (TILE / 4), off = i - k * (TILE / 4);
+            tile4[i] = src4[((size_t) k * D + base) / 4 + off];
+        }
+        __syncthreads();
+        if (!active) continue;
+#pragma unroll
+        for (int q = 0; q < TQ; ++q) {
+            const int j = lane + 32 * q;
+#pragma unroll
+            for (int k = 0; k < kFusedGrMaxT; ++k)
+                if (k < T) acc[k] += dot8(wv[q], tile + k * TILE + j * 8);
+        }
+    }
+    if (!active) return;
+    float s[kFusedGrMaxT];
+#pragma unroll
+    for (int k = 0; k < kFusedGrMaxT; ++k) s[k] = k < T ? warp_sum(acc[k]) : 0.0f;
+#pragma unroll
+    for (int k = 0; k < kFusedGrMaxT; ++k) {
+        if (k >= T || lane != k) continue;
+        if (inject_block) {
+            a[k].inject_out[row] = s[k];
+        } else {
+            const float x = s[k] / (float) HC;
+            a[k].lo[row] = x / (1.0f + __expf(-x));
+        }
+    }
+}
+
+__global__ void __launch_bounds__(THREADS) gr_up_wide_kernel(GrWide m) {
+    __shared__ __align__(16) float lo[kFusedGrMaxT][LR];
+    __shared__ float g[kFusedGrMaxT][HC][UPM_COLS];
+    const FusedGrArgs* a = m.a + blockIdx.y * kFusedGrMaxT;
+    const int T = m.T - (int) blockIdx.y * kFusedGrMaxT < kFusedGrMaxT ? m.T - (int) blockIdx.y * kFusedGrMaxT : kFusedGrMaxT;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int d0 = blockIdx.x * UPM_COLS;
+    for (int i = t; i < T * LR; i += THREADS) lo[i / LR][i % LR] = a[i / LR].lo[i % LR];
+    __syncthreads();
+    for (int r = warp; r < HC * UPM_COLS; r += WARPS) {
+        const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
+        const uint4* w4 = reinterpret_cast<const uint4*>(a[0].w_up + (size_t) i * LR);
+        const uint4 wa = __ldg(w4 + lane);
+        const uint4 wb = lane < LR / 8 - 32 ? __ldg(w4 + 32 + lane) : make_uint4(0, 0, 0, 0);
+        float rv = 0.0f, wn = 0.0f, rsc = 0.0f, bo = 0.0f, ip = 0.0f;
+        bool apply = false;
+        if (lane < T) {
+            const FusedGrArgs& x = a[lane];
+            rv = x.R[i];
+            wn = x.w_norm[i];
+            rsc = x.rs[c];
+            apply = x.apply;
+            if (apply) { bo = x.bo_prev[d0 + dd]; ip = x.inj_prev[c]; }
+        }
+        float mine = 0.0f;
+#pragma unroll
+        for (int k = 0; k < kFusedGrMaxT; ++k) {
+            if (k >= T) break;
+            float acc = dot8(wa, lo[k] + lane * 8);
+            if (lane < LR / 8 - 32) acc += dot8(wb, lo[k] + (32 + lane) * 8);
+            acc = warp_sum(acc);
+            if (lane == k) mine = acc;
+        }
+        if (lane < T) {
+            if (apply) {
+                rv = fmaf(bo, 2.0f * sigmoidf_(ip / (float) HC), rv);
+                a[lane].R_out[i] = rv;
+            }
+            const float x = rv * wn * rsc;
+            g[lane][c][dd] = x * sigmoidf_(mine);
+        }
+    }
+    __syncthreads();
+    for (int i = t; i < T * UPM_COLS; i += THREADS) {
+        const int k = i / UPM_COLS, col = i - k * UPM_COLS;
+        float s = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) s += g[k][c][col];
+        a[k].mixed[d0 + col] = s / (float) HC;
+    }
+}
+
 // Upstream's rule: on LR==256 the kernel needs an explicit STRATA_GR_UP75>=2; on LR==320 an unset value means
 // the per-arch default (here: sm_86, upstream's nv_defaults table sets the env there). 3+ tokens only upstream.
 inline bool up75_on() {
@@ -496,6 +658,68 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "fused_gr_read_multi: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+void fused_gr_read_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
+                        int stamp_i0) {
+    if (n_tok < 1 || n_tok > kFusedGrWideMaxT || xn_scratch == nullptr || a == nullptr) {
+        std::fprintf(stderr, "fused_gr_read_wide: invalid arguments\n");
+        std::exit(1);
+    }
+    for (int t = 0; t < n_tok; ++t) {
+        const FusedGrArgs& x = a[t];
+        if (!x.R || !x.w_norm || !x.w_down || !x.w_up || !x.lo || !x.rs || !x.mixed || (x.w_inject && !x.inject_out) ||
+            (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
+            x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm) {
+            std::fprintf(stderr, "fused_gr_read_wide: invalid arguments for token %d\n", t);
+            std::exit(1);
+        }
+    }
+    GrWide m{};
+    for (int t = 0; t < n_tok; ++t) m.a[t] = a[t];
+    m.xn = xn_scratch;
+    m.T = n_tok;
+    cudaStream_t st = (cudaStream_t) stream;
+    // The down tile stages 8 tokens of TILE floats in dynamic SMEM (the multi kernel's opt-in, set
+    // once per device). On a card whose opt-in cannot hold a full tile, fall back to sliced multi -
+    // bitwise the same values, just the old launch sequence.
+    static bool attr[64] = {};
+    static bool wide_ok[64] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const int tiles = (n_tok + kFusedGrMaxT - 1) / kFusedGrMaxT;
+    bool use_wide = true;
+    if (dev >= 0 && dev < 64) {
+        if (!attr[dev]) {
+            int optin = 0;
+            cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+            int want = (int) (kFusedGrMaxT * TILE * sizeof(float));
+            if (optin > 0 && want > optin) want = optin;
+            cudaFuncSetAttribute(gr_down_wide_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, want);
+            cudaGetLastError();
+            wide_ok[dev] = want >= (int) (kFusedGrMaxT * TILE * sizeof(float));
+            attr[dev] = true;
+        }
+        use_wide = wide_ok[dev];
+    }
+    if (!use_wide) {
+        for (int t0 = 0; t0 < n_tok; t0 += kFusedGrMaxT) {
+            const int nb = n_tok - t0 < kFusedGrMaxT ? n_tok - t0 : kFusedGrMaxT;
+            fused_gr_read_multi(a + t0, nb, xn_scratch + (size_t) t0 * D, stream, stamp_buf, stamp_i0);
+        }
+        return;
+    }
+    gr_norm_wide_kernel<<<(unsigned) n_tok, THREADS, 0, st>>>(m);
+    if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
+    gr_down_wide_kernel<<<dim3((unsigned) (DOWN_BLOCKS + 1), (unsigned) tiles), THREADS,
+                          (size_t) kFusedGrMaxT * TILE * sizeof(float), st>>>(m);
+    if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
+    gr_up_wide_kernel<<<dim3((unsigned) UPM_BLOCKS, (unsigned) tiles), THREADS, 0, st>>>(m);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "fused_gr_read_wide: %s\n", cudaGetErrorString(e));
         std::exit(1);
     }
 }

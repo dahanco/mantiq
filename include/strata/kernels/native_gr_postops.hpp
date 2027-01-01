@@ -7,7 +7,7 @@ namespace strata::kernels {
 // selects the default stream. Positive dimensions with n*hc <= INT_MAX, finite
 // values/intermediates, and four-byte alignment are required.
 // Buffers must not overlap except the explicitly in-place arguments below.
-// Implementation compiles separately with --use_fast_math.
+// Implementation compiles separately, precise FP32 (no --use_fast_math).
 
 // In-place pinned SCALE(1/hc), then SiLU, applied to the raw down projection.
 void native_gr_down_silu(float* lo, int hc_lr, int hc, void* stream);

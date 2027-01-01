@@ -809,6 +809,42 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!residual_norm_read(mixed_ + (size_t) t * N, Rt(t), w, N, cs, err)) return false;
                 return true;
             }
+            // strata-relic v0.3.0 exact tiled wide HC (MIT): a segment wider than the 8-token slice
+            // runs as ONE fused_gr_read_wide call on sm_86 (MNTQ_HC_WIDE_TILE=0 restores slicing);
+            // outputs are bitwise the sliced read's (see fused_gr.cu).
+            static const bool hc_wide = [] {
+#if !defined(__HIPCC__)
+                const char* v = std::getenv("MNTQ_HC_WIDE_TILE");
+                if (v && v[0] == '0') return false;
+                int dev = 0, maj = 0, minor = 0;
+                if (cudaGetDevice(&dev) != cudaSuccess ||
+                    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+                    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+                    cudaGetLastError();
+                    return false;
+                }
+                return maj == 8 && minor == 6;
+#else
+                return false;
+#endif
+            }();
+            const int seg = te - tb;
+            if (hc_wide && seg > strata::kernels::kFusedGrMaxT && seg <= strata::kernels::kFusedGrWideMaxT) {
+                FusedGrArgs fa[strata::kernels::kFusedGrWideMaxT];
+                for (int q = 0; q < seg; ++q) {
+                    const int t = tb + q;
+                    FusedGrArgs& a = fa[q];
+                    a.R = Rt(t); a.R_out = Rt(t); a.apply = apply;
+                    a.bo_prev = bo_ + t * N; a.inj_prev = inj_prev + t * HC;
+                    a.w_norm = (const float*) wn[half]->data; a.w_down = (const uint16_t*) wd[half]->data;
+                    a.w_up = (const uint16_t*) wu[half]->data; a.w_inject = (const uint16_t*) wi[half]->data;
+                    a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
+                    a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;
+                }
+                fused_gr_read_wide(fa, seg, xn_ + (size_t) tb * HC * N, cs, (prof_on_ && grp == 0) ? prof_ : nullptr,
+                                   (int) (l * kProfPer + (half == 0 ? 27 : 30)));
+                return true;
+            }
             for (int t0 = tb; t0 < te; t0 += strata::kernels::kFusedGrMaxT) {
                 const int nb = std::min<int>(strata::kernels::kFusedGrMaxT, te - t0);
                 FusedGrArgs fa[strata::kernels::kFusedGrMaxT];

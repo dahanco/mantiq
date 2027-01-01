@@ -9,7 +9,7 @@ namespace strata::kernels {
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d, sm_120 generic MMVQ.
 // All pointers are device pointers, at least 4-byte aligned, with no overlap.
 // All calls enqueue on the explicit non-null CUDA stream; no allocation or wait.
-// The translation unit must use --use_fast_math, as the pinned CUDA oracle does.
+// The translation unit compiles precise FP32 like the rest of the engine (no --use_fast_math; strata-relic v0.3.0).
 //
 // Shapes use GGUF order: n_in is the contiguous reduction dimension, n_out is
 // the weight row count, and ncols is the activation column/token count, 1..8

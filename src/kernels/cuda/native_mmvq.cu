@@ -27,6 +27,7 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/core/rtx30_q4.hpp"   // Tier-2 port: the sm_86 IL rows tables' gate (upstream Strata, MIT)
 #include "q8_1_il.cuh"
+#include "s26_tsum.cuh"   // strata-relic v0.3.0 (#12484): the paired head's transpose reduction
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -340,6 +341,24 @@ __device__ __forceinline__ int load_int_b2(const void* ptr, int i32) {
     value |= x[2 * i32 + 1] << 16;
     return value;
 }
+
+// strata-relic v0.3.0 kernel helpers (upstream Strata, MIT): non-caching loads the compiler may not sink
+// into a later branch, and the exact small-int-to-float conversion the paired Q6_K head (#12484) uses.
+#if !defined(__HIPCC__)
+__device__ __forceinline__ int ldg_nc_u16(const void* p) { unsigned v; asm volatile("ld.global.nc.u16 %0, [%1];" : "=r"(v) : "l"(p)); return int(v); }
+__device__ __forceinline__ int ldg_nc_s8(const void* p) { int v; asm volatile("ld.global.nc.s8 %0, [%1];" : "=r"(v) : "l"(p)); return v; }
+__device__ __forceinline__ int ldg_nc_s32(const void* p) { int v; asm volatile("ld.global.nc.s32 %0, [%1];" : "=r"(v) : "l"(p)); return v; }
+#else
+__device__ __forceinline__ int ldg_nc_u16(const void* p) { return int(*static_cast<const uint16_t*>(p)); }
+__device__ __forceinline__ int ldg_nc_s8(const void* p) { return int(*static_cast<const int8_t*>(p)); }
+__device__ __forceinline__ int ldg_nc_s32(const void* p) { return *static_cast<const int32_t*>(p); }
+#endif
+__device__ __forceinline__ int ldg_nc_b2(const void* p, int i32) {   // load_int_b2 pinned: two u16, little-endian
+    const auto* x = static_cast<const uint16_t*>(p) + 2 * i32;
+    return ldg_nc_u16(x) | (ldg_nc_u16(x + 1) << 16);
+}
+__device__ __forceinline__ float i2f_small(int p_plus_magic) { return __int_as_float(p_plus_magic) - 12582912.0f; }
+constexpr int kI2fMagic = 0x4B400000;
 
 __device__ __forceinline__ float q3_q8_dot_impl(int vl, int vh, const int* __restrict__ u,
                                               const uint8_t* __restrict__ scales,
@@ -1107,6 +1126,76 @@ struct SmallTraits {
     __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int k) { return small_q8_dot(r.w, x, k); }
 };
 
+// strata-relic v0.3.0 (#12482, MIT): the Q8_0 small traits with the weight block packed once in load()
+// (same DP4A order and scale order as small_q8_dot above, so values are bitwise the generic path's),
+// and AlignedQ8Pair, which fetches the same two ints with aligned 8-byte loads when the payload starts
+// mid-pair: each 8-byte payload can start at offset 0/2/4/6 in its aligned pair; round within the
+// enclosing matrix only, never read a tail guard past it.
+template<>
+struct SmallTraits<Q80Block, 8> {
+    using Block = Q80Block;
+    static constexpr int DIV = 32, T = 4, KBY = 1, BPI = 2 * WARPS * WARP / 8;
+    __device__ static int kqs(int tid) { return 2 * (tid % 4); }
+    struct W { int v[2]; float d0; };
+    __device__ static W load(const Block* __restrict__ w, int iqs) {
+        W r;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) r.v[i] = load_int_b2(w->qs, iqs + i);
+        r.d0 = w->d;
+        return r;
+    }
+    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+        int sumi = 0;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int u = reinterpret_cast<const int*>(x->qs)[iqs + i];
+            sumi = STRATA_DP4A(r.v[i], u, sumi);
+        }
+        const float d1 = __low2float(x->ds);
+        return r.d0 * d1 * float(sumi);
+    }
+};
+
+#if !defined(__HIPCC__)
+struct AlignedQ8Pair : SmallTraits<Q80Block, 8> {
+    __device__ static __forceinline__ W load(const Block* __restrict__ w, int iqs) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(w->qs) + 4 * iqs;
+        const unsigned off = addr & 7u;
+        const auto* base = reinterpret_cast<const uint2*>(addr & ~uintptr_t(7));
+        const uint2 lo = __ldg(base);
+        const uint2 hi = __ldg(base + (off != 0));
+        const unsigned a = (off & 4) ? lo.y : lo.x;
+        const unsigned b = (off & 4) ? hi.x : lo.y;
+        const unsigned c = (off & 4) ? hi.y : hi.x;
+        W r;
+        r.v[0] = __funnelshift_r((int) a, (int) b, (off & 2) * 8);
+        r.v[1] = __funnelshift_r((int) b, (int) c, (off & 2) * 8);
+        r.d0 = w->d;
+        return r;
+    }
+};
+#endif
+
+// strata-relic v0.3.0 (MIT): is the current device sm_86 (per-device cached)? The paired/few-rows/
+// aligned-pair dispatches below are guarded SM 86 only, as upstream runs them.
+inline bool sm86_current_device() {
+    static int per_dev[64] = {};   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (!per_dev[dev]) {
+        int maj = 0, mnr = 0;
+        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        if (!ok) cudaGetLastError();
+        per_dev[dev] = ok && maj == 8 && mnr == 6 ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+}
+inline bool env_is_1(const char* name) {
+    const char* v = std::getenv(name);
+    return v && v[0] == '1';
+}
+
 // NW warps per block and ROWS rows per block. The EXACT layout (NW = 4, ROWS = 1, or 4 for small K) is the
 // ncols = 1 layout and keeps every column bitwise equal to a single-column call. The UPSTREAM layout is
 // llama.cpp's generic multi-column table (ncols 2-4: 4 warps; 5-8: 2 warps; always 2 rows per block): faster,
@@ -1333,6 +1422,33 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     if (b6_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;
+#if !defined(__HIPCC__)
+    // strata-relic v0.3.0 (#12482, MIT): aligned 8-byte Q8_0 payload loads for 2-3 column windows on
+    // sm_86 (MNTQ_Q8_ALIGNED_PAIR=0 off). Same ints, same DP4A/scale order - only the load changes;
+    // the exact launch geometry below is kept, with AlignedQ8Pair substituted for the traits.
+    if constexpr ((NCOLS == 2 || NCOLS == 3) && std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+        static const bool pair_on = [] {
+            const char* v = std::getenv("MNTQ_Q8_ALIGNED_PAIR");
+            return !(v && v[0] == '0');
+        }();
+        if (pair_on && g_multi_exact && sm86_current_device() &&
+            (reinterpret_cast<uintptr_t>(weights) & 7u) == 0 && n_in % 128 == 0) {
+            static bool reported = false;
+            if (!reported) {
+                reported = true;
+                std::fprintf(stderr, "mntq: Q8_0 aligned-pair loads (sm_86, #12482)\n");
+            }
+            const dim3 threads(WARP, WARPS);
+            if (!g_multi_exact || n_in / F::DIV < F::BPI) {
+                const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
+                native_mmvq_multi_kernel<AlignedQ8Pair, NCOLS, WARPS, WARPS><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+            } else {
+                native_mmvq_multi_kernel<AlignedQ8Pair, NCOLS, WARPS, 1><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+            }
+            return;
+        }
+    }
+#endif
     if (!g_multi_exact) {
         constexpr int NW = NCOLS <= 4 ? 4 : 2;
         const unsigned blocks = unsigned((std::size_t(n_out) + 1) / 2);
@@ -1640,6 +1756,13 @@ inline bool il86_table_active() {
     return per_dev[dev] == 2;
 }
 
+// strata-relic v0.3.0 (MIT): upstream's il_cc key - 86 = plain sm_86, 861 = sm_86 with the RTX30
+// interleaved rows table active. The paired/few-rows dispatches accept either.
+inline int mntq_il_cc() {
+    if (!sm86_current_device()) return 0;
+    return il86_table_active() ? 861 : 86;
+}
+
 int il_rows_for(int type, int ncols, int n_out) {
     if (g_il_rows >= 1 && g_il_rows <= 4) return g_il_rows;
     static const int env = [] {
@@ -1821,6 +1944,106 @@ void native_q8_1_interleave(const void* x_q8_1, void* x_il, int n_in, int ncols,
     launch_check();
 }
 
+#if !defined(__HIPCC__)
+// strata-relic v0.3.0 (#12484, MIT): paired Q6_K head reduction. Two output rows per warp share each
+// decoded weight group across 5..8 interleaved columns; the four partial sums and the butterfly of
+// the single-column exact path are preserved, transposed at the end so adjacent lanes store one
+// output pair. Guarded to sm_86 by the dispatch in native_mmvq_il (STRATA_Q6_HEAD_PAIRS=1).
+template<int COLS>
+__launch_bounds__(128, 4) __global__ void q6k_il_two_groups(const Q6KBlock* __restrict__ w, const int* __restrict__ xq,
+                                                            const float* __restrict__ xd, float* __restrict__ y, int n_out) {
+    constexpr int ROWS = 2;
+    static_assert(COLS >= 5 && COLS <= 8 && WARP == 32);
+    static_assert(sizeof(Q6KBlock) == 210 && sizeof(int32_t) == sizeof(int));
+    static_assert(std::is_signed_v<int32_t> && std::is_same_v<decltype(STRATA_DP4A(int32_t{}, int32_t{}, int32_t{})), int>);
+    const int row = (int(blockIdx.x) * 4 + (threadIdx.x >> 5)) * ROWS;
+    const int lane = threadIdx.x & 31;
+    const int dpos = (lane >> 4) * 8 + ((lane >> 2) & 3);
+    const int hi = (lane >> 4) * 8 + (lane & 7);
+    const int shift = ((lane >> 3) & 1) * 2;
+    const int xb = (lane >> 4) * 4 + ((lane >> 3) & 1);
+    const Q6KBlock* base = w + size_t(row) * 8;
+    static_assert(Q81Il<COLS, false>::CP == 8 && QK == 256 && Q6KTraits::KBY == 8);
+    const auto x = q8_1_cols<COLS, false>(xq, xd, 64);
+    const int* qptr = x.qbase(xb, lane & 7);
+    const float* dptr = x.dbase(xb);
+    float sum[ROWS][COLS] = {};
+#pragma unroll 1
+    for (int pair = 0; pair < 4; pair += 2) {
+#pragma unroll
+        for (int odd = 0; odd < 2; ++odd) {
+            const int v = pair + odd;
+            struct Packed {
+                uint32_t ql, qh;
+                int32_t sc0, sc1;
+                int scale;
+            };
+            Packed data[2][ROWS];
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+#pragma unroll
+                for (int i = 0; i < ROWS; ++i) {
+                    auto& t = data[g][i];
+                    const auto& b = base[i * 8 + g * 4 + v];
+                    // Every second 210-byte block loses word alignment.
+                    t.ql = odd ? ldg_nc_b2(b.ql, lane) : ldg_nc_s32(b.ql + 4 * lane);
+                    t.qh = odd ? ldg_nc_b2(b.qh, hi) : ldg_nc_s32(b.qh + 4 * hi);
+                    t.sc0 = ldg_nc_s8(b.scales + dpos);
+                    t.sc1 = ldg_nc_s8(b.scales + dpos + 4);
+                    t.scale = ldg_nc_u16(&b.d);
+                }
+            }
+            float partial[ROWS][COLS] = {};
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const int b = (g * 4 + v) * 8;
+                int u0[COLS], u1[COLS];
+                float d0[COLS], d1[COLS];
+                x.qat(qptr + b * 64, u0);
+                x.qat(qptr + (b + 2) * 64, u1);
+                x.dat(dptr + b * 8, d0);
+                x.dat(dptr + (b + 2) * 8, d1);
+#pragma unroll
+                for (int i = 0; i < ROWS; ++i) {
+                    const auto& t = data[g][i];
+                    const uint32_t vh = t.qh >> shift;
+                    const uint32_t code0 = (t.ql & 0x0f0f0f0fu) | ((vh << 4) & 0x30303030u);
+                    const uint32_t code1 = ((t.ql >> 4) & 0x0f0f0f0fu) | (vh & 0x30303030u);
+                    // Every input byte lies in [0,63]. No carries cross byte boundaries.
+                    const int32_t w0 = int32_t((code0 + 0x60606060u) ^ 0x80808080u);
+                    const int32_t w1 = int32_t((code1 + 0x60606060u) ^ 0x80808080u);
+                    const float scale = __half2float(__ushort_as_half((unsigned short)t.scale));
+#pragma unroll
+                    for (int c = 0; c < COLS; ++c) {
+                        const int32_t p0 = STRATA_DP4A(w0, int32_t(u0[c]), int32_t{});
+                        const int32_t p1 = STRATA_DP4A(w1, int32_t(u1[c]), int32_t{});
+                        const float t0 = i2f_small(p0 * t.sc0 + kI2fMagic);
+                        const float t1 = i2f_small(p1 * t.sc1 + kI2fMagic);
+                        const float z = __fmaf_rn(d1[c], t1, __fmaf_rn(d0[c], t0, 0.f));
+                        partial[i][c] = __fmaf_rn(scale, z, partial[i][c]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i)
+#pragma unroll
+                for (int c = 0; c < COLS; ++c)
+                    sum[i][c] = v ? __fadd_rn(sum[i][c], partial[i][c]) : partial[i][c];
+        }
+    }
+    // Transpose the final butterfly so adjacent lanes store one output pair.
+    float outputs[16] = {};
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+        outputs[2 * c] = sum[0][c];
+        outputs[2 * c + 1] = sum[1][c];
+    }
+    const float out = s26ts::tsum<16>(outputs, lane);
+    const int slot = s26ts::tsum_token<16>(lane);
+    if (slot < 2 * COLS && lane == s26ts::tsum_lane<16>(slot)) y[size_t(slot / 2) * n_out + row + (slot & 1)] = out;
+}
+#endif
+
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) noexcept {
     if (ncols < 2 || ncols > 8 || n_out <= 0) return false;
     switch (ggml_type) {
@@ -1850,6 +2073,32 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
     validate_pointer(y);
     validate_stream(stream);
     const auto s = static_cast<cudaStream_t>(stream);
+#if !defined(__HIPCC__)
+    // strata-relic v0.3.0 (#12484, MIT): paired Q6_K head dispatch (sm_86, STRATA_Q6_HEAD_PAIRS=1).
+    {
+        static const bool pairs = env_is_1("STRATA_Q6_HEAD_PAIRS");
+        if (pairs && ggml_type == 14 && n_in == 2048 && n_out == 248320 && ncols >= 5 && ncols <= 8 &&
+            weights && x_il && y && stream && !(reinterpret_cast<uintptr_t>(x_il) & 15u) &&
+            !((reinterpret_cast<uintptr_t>(weights) | reinterpret_cast<uintptr_t>(y)) & 3u) && g_il_rows < 0 &&
+            (mntq_il_cc() == 86 || mntq_il_cc() == 861)) {
+            const auto* w = static_cast<const Q6KBlock*>(weights);
+            const Q81IlParts a = q8_1_il_parts(x_il, n_in, ncols);
+            static bool reported = false;
+            if (!reported) {
+                reported = true;
+                std::fprintf(stderr, "mntq: Q6_K paired head (sm_86, #12484): cols=%d\n", ncols);
+            }
+            switch (ncols) {
+            case 5: q6k_il_two_groups<5><<<n_out / 8, 128, 0, s>>>(w, a.bm, a.d, y, n_out); break;
+            case 6: q6k_il_two_groups<6><<<n_out / 8, 128, 0, s>>>(w, a.bm, a.d, y, n_out); break;
+            case 7: q6k_il_two_groups<7><<<n_out / 8, 128, 0, s>>>(w, a.bm, a.d, y, n_out); break;
+            case 8: q6k_il_two_groups<8><<<n_out / 8, 128, 0, s>>>(w, a.bm, a.d, y, n_out); break;
+            }
+            launch_check();
+            return;
+        }
+    }
+#endif
     switch (ggml_type) {
         case 10: validate_shape(n_in, ncols, Q2KTraits::DIV); launch_il<IlQ2K>(ggml_type, weights, x_il, y, n_in, n_out, ncols, s); break;
         case 11: validate_shape(n_in, ncols, Q3KTraits::DIV); launch_il<IlQ3K>(ggml_type, weights, x_il, y, n_in, n_out, ncols, s); break;
@@ -2176,8 +2425,101 @@ void native_q5_0_f32(const void* weights, const float* x, void* scratch_q8_1,
     small_f32<Q50Block, 4>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
+#if !defined(__HIPCC__)
+// strata-relic v0.3.0 (#12482, MIT): Q8_0 few-row projection for narrow outputs. Preserve the four
+// partial sums and warp reduction of the single-column exact path; reuse each unpacked weight group
+// across the short verification window. Guarded to sm_86 by the dispatch below
+// (on by default there; STRATA_Q8_FEW_ROWS=0 off).
+template<int K, int T>
+__global__ void __launch_bounds__(128, 6)
+q8_few_rows(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
+                     float* __restrict__ y, int n_out) {
+    constexpr int nb = K / 32;
+    static_assert(nb % 8 == 0);
+    const int row = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    if (row >= n_out) return;
+    const int lane = threadIdx.x & 31;
+    const auto* weights = w + size_t(row) * nb;
+    const auto* words = reinterpret_cast<const uint32_t*>(weights);
+    const int iq = 2 * (lane & 3);
+    const int sel = lane & 4 ? 0x7654 : 0x5432;
+    float acc[T][4] = {};
+#pragma unroll
+    for (int m = 0; m < nb / 8; ++m) {
+        const int b = 8 * m + (lane >> 2);
+        const int p = (b >> 1) * 17 + (b & 1) * 8 + iq;
+        const uint32_t u0 = __ldg(words + p);
+        const uint32_t u1 = __ldg(words + p + 1);
+        const uint32_t u2 = __ldg(words + p + 2);
+        const int v0 = __byte_perm(u0, u1, sel);
+        const int v1 = __byte_perm(u1, u2, sel);
+        // Reuse each unpacked group across the short verification window.
+        const float scale = __half2float(weights[b].d);
+#pragma unroll
+        for(int c=0;c<T;++c) {
+            const Q81Block* col = x + c * nb;
+            const int* act = reinterpret_cast<const int*>(col[b].qs) + iq;
+            const int dot = STRATA_DP4A(v1, __ldg(act + 1), STRATA_DP4A(v0, __ldg(act), 0));
+            const float d = scale * __low2float(col[b].ds);
+            acc[c][m&3] = fmaf(d, float(dot), acc[c][m&3]);
+        }
+    }
+#pragma unroll
+    for (int c=0;c<T;++c) {
+        float sum = acc[c][0];
+#pragma unroll
+        for(int j=1;j<4;++j) sum = __fadd_rn(sum, acc[c][j]);
+        sum = warp_sum(sum);
+        if(!lane) y[c*n_out+row] = sum;
+    }
+}
+
+template<int K>
+void launch_q8_few(const Q80Block* w, const Q81Block* x, float* y, int n, int t, cudaStream_t st) {
+    const int grid = n / 4;
+    switch (t) {
+    case 1: q8_few_rows<K, 1><<<grid, 128, 0, st>>>(w, x, y, n); break;
+    case 2: q8_few_rows<K, 2><<<grid, 128, 0, st>>>(w, x, y, n); break;
+    case 3: q8_few_rows<K, 3><<<grid, 128, 0, st>>>(w, x, y, n); break;
+    case 4: q8_few_rows<K, 4><<<grid, 128, 0, st>>>(w, x, y, n); break;
+    case 5: q8_few_rows<K, 5><<<grid, 128, 0, st>>>(w, x, y, n); break;
+    }
+}
+#endif
+
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
+#if !defined(__HIPCC__)
+    // strata-relic v0.3.0 (#12482, MIT): Q8_0 few-row dispatch. On sm_86 q4_lite upstream pushes
+    // STRATA_Q8_FEW_ROWS=1 by default (nv_defaults); Mantiq has no such env injection, so the kernel
+    // is on by default here and STRATA_Q8_FEW_ROWS=0 turns it off. Bit-exact (micro-tested).
+    {
+        static const bool narrow = [] {
+            const char* v = std::getenv("STRATA_Q8_FEW_ROWS");
+            return !(v && v[0] == '0');
+        }();
+        if (narrow && g_multi_exact && ncols >= 1 &&
+            ((n_in == 512 && n_out == 2048 && ncols <= 4) ||
+             (n_in == 2048 && (n_out == 512 || n_out == 1024) && ncols <= 5)) &&
+            weights && x_q8_1 && y && stream &&
+            weights != y && weights != x_q8_1 && y != x_q8_1 &&
+            !((reinterpret_cast<uintptr_t>(weights) | reinterpret_cast<uintptr_t>(x_q8_1) | reinterpret_cast<uintptr_t>(y)) & 3u) &&
+            (mntq_il_cc() == 86 || mntq_il_cc() == 861)) {
+            const auto* w = static_cast<const Q80Block*>(weights);
+            const auto* x = static_cast<const Q81Block*>(x_q8_1);
+            auto st = static_cast<cudaStream_t>(stream);
+            static bool reported = false;
+            if (!reported) {
+                reported = true;
+                std::fprintf(stderr, "mntq: Q8_0 few-rows (sm_86, #12482): n_in=%d n_out=%d cols=%d\n", n_in, n_out, ncols);
+            }
+            if (n_in == 512) launch_q8_few<512>(w, x, y, n_out, ncols, st);
+            else launch_q8_few<2048>(w, x, y, n_out, ncols, st);
+            launch_check();
+            return;
+        }
+    }
+#endif
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 

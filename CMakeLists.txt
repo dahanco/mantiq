@@ -144,6 +144,7 @@ if(STRATA_ENABLE_CUDA)
     set(CMAKE_CUDA_ARCHITECTURES "75-real;86-real;90-real;100-virtual" CACHE STRING "CUDA architectures" FORCE)
   endif()
   enable_language(CUDA)
+  add_compile_definitions(STRATA_ENABLE_CUDA=1)   # header guards (core/local_video_budget.hpp); no source branches on it yet
   # `enable_language(CUDA)` gives the .cu compile rules but NOT the imported targets, so `CUDA::cudart` has to
   # be brought in explicitly for the host-side tests that call cudaMalloc themselves.
   find_package(CUDAToolkit REQUIRED)
@@ -538,24 +539,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
   # plan v0.3 P6: llama.cpp's block layouts and codebook grids for the i-quant formats (MIT, third_party/ggml)
   target_include_directories(strata_kernels PRIVATE third_party/ggml)
-  # Match the pinned llama.cpp CUDA arithmetic contract for this adapter only.
-  if(STRATA_ENABLE_CUDA)
-    set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu
-      src/kernels/cuda/native_f16.cu
-      src/kernels/cuda/native_gr_norm.cu
-      src/kernels/cuda/native_moe.cu
-      src/kernels/cuda/native_gdn.cu
-      src/kernels/cuda/native_gr_postops.cu
-      src/kernels/cuda/native_router.cu
-      src/kernels/cuda/native_gdn_preprocess.cu
-      src/kernels/cuda/native_qsa.cu
-      src/kernels/cuda/native_rope.cu
-      src/kernels/cuda/native_ple_postops.cu
-      src/kernels/cuda/native_flash_attn.cu
-      src/kernels/cuda/native_qsa_indexer.cu
-      src/kernels/cuda/native_qsa_score.cu
-      PROPERTIES COMPILE_OPTIONS "--use_fast_math")
-  elseif(STRATA_ENABLE_HIP)
+  # No --use_fast_math (strata-relic v0.3.0 / Strata v0.2.47, MIT): the native_* adapters compile precise
+  # FP32 (exact division and rounding in the Q8 activation stores), matching the rest of the engine
+  # instead of the pinned llama.cpp fast-math contract. See docs/UPSTREAM_PORTS.md.
+  if(STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA)
     # Keep Q8_K's multiply and magic-bias rounding as separate FP32 operations on HIP; contraction to an
     # FMA changes tie results. The embedding gather also relies on separately rounded operations.
     set_source_files_properties(src/kernels/cuda/elementwise.cu src/kernels/cuda/quantize_act.cu
@@ -742,6 +729,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
 
   add_executable(mntq src/program/generate.cpp)
+  if(WIN32 AND STRATA_ENABLE_CUDA)
+    target_link_libraries(mntq PRIVATE winmm)   # the serve timer resolution (generate.cpp)
+  endif()
   target_include_directories(mntq PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(mntq PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
 
@@ -1366,7 +1356,7 @@ if(STRATA_NATIVE_EXPERTS)
     endforeach()
     target_include_directories(strata_mmq PRIVATE ${_strata_gg}/include ${_strata_gg}/src ${_strata_mmq}
                                PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_compile_options(strata_mmq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
+    target_compile_options(strata_mmq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>)   # no --use_fast_math (strata-relic v0.3.0, MIT)
     if(MSVC)
       target_compile_options(strata_mmq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
     endif()

@@ -740,3 +740,117 @@ available behind upstream's exact opt-in (`STRATA_RTX30_Q4_PF_EXP=1`, or `..._PF
 **not recommended as a default** on this machine; F16Acc is the least-lossy of the three if a dense-heavy
 workload appears. Quality beyond token-divergence (KL/perplexity) was not measured - the divergence counts
 above are the gate used here.
+
+## strata-relic v0.3.0 ports (2027-01-02, RTX 3070 / sm_86, `-DMNTQ_GEOM_Q4_LITE=1`)
+
+Audit of [KyokoTanaami/strata-relic](https://github.com/KyokoTanaami/strata-relic) `v0.3.0`
+(`a385be3`, patch vs Strata v0.2.47 `03bfd7f`, MIT - see `ATTRIBUTION.md` there and the Strata
+contributors line in this repo's `LICENSE`). Each item below was ported adapted to Mantiq's stripped
+engines (upstream's files are 3-10x larger; hunks were re-expressed, not applied) and measured on this
+machine. Kind-multi hoisting, `--mass-skip`, `--tree-verify` and Fast Mode are untouched paths.
+
+### DXGI WDDM budget guard - `include/strata/core/local_video_budget.hpp`, `generate.cpp` autosizer
+
+Per-adapter `IDXGIAdapter3::QueryVideoMemoryInfo(LOCAL)` matched by LUID (`cudaDeviceProp`'s luid +
+node mask; upstream also cross-checks the driver API - Mantiq reads the prop of the device
+`cudaGetDevice` names and validates a single-node mask, avoiding a libcuda link). Desktop-output
+detection via `EnumOutputs`/`AttachedToDesktop`. At cache sizing the free reading is clamped to
+`min(cudaFree, Budget - CurrentUsage)` and the measured late-allocation floor (640 MiB desktop /
+576 MiB headless, `MNTQ_WDDM_FLOOR_MIB` overrides) is added to the reserve; `MNTQ_WDDM_GUARD=0`
+disables. Fixed-cache runs only trace (`stage=fixed/cache`).
+
+Measured (IQ1_S pack, `--expert-cache auto`, desktop on the 3070): `budget=7602176000
+usage=2623537152 headroom=4978638848`, `desktop=1`, floor 640 MiB, cache sized 4483 slots, decode
+clean. The budget itself moved between sizing and cache stage (7.60 -> 7.34 GB in the same run) -
+the dynamic quantity the guard exists for.
+
+### Exact tiled wide hyper-connections, T=1..64 - `fused_gr_read_wide` (`src/kernels/cuda/fused_gr.cu`)
+
+Mantiq's verify sliced HC reads into 8-token groups (`fused_gr_read_multi`, re-reading w_down/w_up
+per group). The wide form launches all token tiles in one grid per step (`blockIdx.y` = tile); each
+tile's body is the multi kernel verbatim, so every value is bitwise the sliced read's. Adapted to
+Mantiq's BF16 weights (upstream's tiled kernel is its Q8 path; an SMEM-partial variant was built
+first and measured 2x slower - occupancy, not bandwidth, was the sliced path's cost). On sm_86 a
+verify segment of 9..64 tokens runs wide (`MNTQ_HC_WIDE_TILE=0` restores slicing); dynamic-SMEM
+opt-in failure falls back to sliced multi internally.
+
+Micro-test (standalone, `-DMNTQ_GEOM_Q4_LITE=1`, this machine): **bitwise identical to sliced
+multi for every T=1..64, apply on and off** (lo/inject/mixed/R all compared); T=64 full read
+**443 us vs 684 us sliced (-35%)**. Upstream's Q8-path figure is -61% on a 3060; the BF16 weight
+decode here is a bit-shift, so the remaining win is occupancy/L2 sharing.
+
+### Zero `--use_fast_math` (CMake)
+
+Removed from the `native_*` adapter files and from `strata_mmq` (upstream removed it from its
+prefill targets and the same adapter list). `build.ninja` now contains 0 `use_fast_math`/`/fp:fast`
+commands. Old-vs-new binary on the deterministic DF2 workload below: **output identical**,
+decode within noise (102.8 vs 102.0 tok/s). Stale "compile with fast math" comments updated.
+
+### SSE streaming - `serve/server.py` (upstream #10915, VitalyAnkh, MIT)
+
+Mantiq already set `TCP_NODELAY` inside `_sse()`; now `Handler.disable_nagle_algorithm = True`
+covers every accepted connection (incl. `/models/sse`). The closing finish/usage OpenAI chunks are
+held and written with `data: [DONE]` in one `wfile.write` (3 -> 1 writes with `include_usage`);
+content chunks still flush per token. `StrataEngine.generate()` and `_generate_multi()` drain
+already-queued `T ` burst lines with `get_nowait()` after each token (logprobs keep the existing
+path; a non-`T` line is carried untouched; cancel is checked per token). `tests/test_sse_nodelay_burst.py`
+pins all three (live-socket NODELAY=1, closing-chunk classification, <=1 timed get per burst).
+
+### GDN AB kburst - `gdn_ab_wide_kburst_kernel` (upstream #11831)
+
+Upstream's kernel transplanted into `verify_kernels.cu`; dispatch behind `STRATA_GDN_AB_KBURST=1`
+on sm_86 (T=4..8 at n_embd 2048/h_v 32/aligned, any T>8 with n_embd % 256 == 0), exactly upstream's
+gate. Micro-test: **hashes identical off/on at T=4,5,8,16,64**; 11.3->8.2 us (T=4), 13.3->8.1 (T=5),
+17.2->8.2 (T=8), 18.4->14.1 (T=64).
+
+### Paired Q6_K head - `q6k_il_two_groups` (upstream #12484)
+
+Transplanted with its `ldg_nc_*`/`i2f_small` helpers and additive `qbase/dbase/qat/dat` on
+`Q81Il`; dispatch in `native_mmvq_il` behind `STRATA_Q6_HEAD_PAIRS=1` (sm_86, Q6_K, n_in 2048,
+n_out 248320, cols 5..8), as upstream. Micro-test vs the plain IL kernel: **bitwise identical**;
+cols=5: 1538->1024 us (-33%), cols=8: 1799->1035 us (-42%). (This pack's target head is Q5_K, so
+the path is exercised by the micro-test, not the end-to-end runs.)
+
+### Q8 narrow-row - aligned pair + few-rows (upstream #12482)
+
+`AlignedQ8Pair` (aligned 8-byte payload loads, cols 2..3, sm_86, `MNTQ_Q8_ALIGNED_PAIR=0` off)
+with upstream's `SmallTraits<Q80Block,8>` specialization - same DP4A/scale order, so values are
+bitwise the generic path's. `q8_few_rows` for the narrow shapes (512x2048 cols<=4, 2048x512/1024
+cols<=5): default **on** on sm_86 (upstream pushes `STRATA_Q8_FEW_ROWS=1` in nv_defaults for
+sm_86+q4_lite; Mantiq has no such injection, `STRATA_Q8_FEW_ROWS=0` opts out). Micro-tests:
+**all hashes identical**; few-rows 7.0->5.1, 10.0->7.2, 7.1->6.1, 11.3->10.2 us across its shapes;
+aligned-pair timing-neutral at these launch-bound sizes.
+
+### Serve timer - `generate.cpp` (`STRATA_SERVE_TIMER=1`)
+
+Scoped `timeBeginPeriod(1)` for the process run (released at normal exit) plus the
+`PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` opt-out beside the existing EcoQoS
+EXECUTION_SPEED opt-out; winmm linked on the mntq target. Opt-in, off by default, as upstream.
+
+### End-to-end A/B (RTX 3070, Qwen4 UD-IQ1_S pack, DF2 pack drafter, seed 1, temp 0.7, 128 tokens)
+
+| Arm | Decode | Output vs baseline |
+|---|---:|---|
+| Previous release binary (dist) | 102.8 tok/s | - |
+| This build, all new envs off | 102.0 tok/s | identical |
+| This build, `STRATA_GDN_AB_KBURST=1 STRATA_Q6_HEAD_PAIRS=1 STRATA_Q8_FEW_ROWS=1` | 103.4 tok/s | identical |
+
+### Audited, not ported (incompatible with Mantiq's stripped engines)
+
+- `mapped_expert_rows.cuh` + wide host-plan verify wiring: Mantiq's verify has its own
+  session-scoped `kind_multi` plan and an opt-in device-plan path; upstream's wide-window host
+  plan does not map onto it without rewriting the plan contract.
+- `ple_reader` prefix/retire + `preload_heads` (RAM-heads auto): Mantiq's `PleTable` keeps one
+  ticket in flight and always collects before reuse (no discard path for the retire fix to
+  protect), and `--ple-io ram` warm already covers the RAM-resident case (measured 4x prefill
+  in the PLE section above).
+- `ranked_host_memory` (read-time-ranked host pages) and `exchange_storage` (expert-sized
+  exchange buffers): no counterpart allocation sites in Mantiq's arena/expert-source design.
+- Indexed IL head (`native_mmvq_il_indexed`, DF2 selector book): Mantiq's DF2 port binds its own
+  head copy; adopting the indexed read means reworking `dflash2` bind.
+- Prefill route-callback staging: Mantiq's `Prefill` has no `on_routes` consumer.
+- DF2 copy-confirmation / narrow-tree predictor series in `generate.cpp`/`dflash2.cpp`:
+  Mantiq's DF2 port is the linear selector (see the DF2 section above); the confirmation policy
+  belongs with that port's tree-mode work, already tracked there.
+- `nv_defaults` sm_86 table: Mantiq hardcodes its sm_86 gates in-kernel (`rtx30_q4`); only the
+  Q8-few-rows default above follows upstream's push.

@@ -6,7 +6,7 @@ namespace strata::kernels {
 // RMSNorm for contiguous [n_cols, n_rows] data and equally shaped F32 gamma.
 // Every row has independent norm statistics. Output is (scale * input) * gamma.
 // Uses 256 threads below n_cols=1024, otherwise 1024, with the pinned XOR tree.
-// Compile the implementation with --use_fast_math; no FP64, allocation, or wait.
+// Compile the implementation precise FP32 (no --use_fast_math); no FP64, allocation, or wait.
 // All buffers are caller-owned, nonoverlapping, and at least four-byte aligned.
 // Require positive dimensions and finite nonnegative epsilon. Inputs/gamma and
 // intermediate sums must be finite; epsilon=0 additionally requires nonzero rows.

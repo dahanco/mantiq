@@ -28,6 +28,50 @@ template <int NC, bool PM> struct Q81Il {
     const float* __restrict__ d;
     int nb;   // q8_1 blocks per column
 
+    // strata-relic v0.3.0 (#12484, MIT): pointer-strength-reduced reads - qat(qbase(b, p) + k * QB)
+    // is u(b + k, p), dat(dbase(b) + k * DB) is scales(b + k). Same bytes as u()/scales() below.
+    __device__ __forceinline__ const int* qbase(int b, int p) const { return q + std::size_t(PM ? p * nb + b : b * 8 + p) * CP; }
+    __device__ __forceinline__ const float* dbase(int b) const { return d + std::size_t(b) * CP; }
+    __device__ __forceinline__ void qat(const int* s, int (&o)[NC]) const {
+        if constexpr (CP == 2) {
+            const int2 a = __ldg(reinterpret_cast<const int2*>(s));
+            o[0] = a.x;
+            if constexpr (NC > 1) o[1] = a.y;
+        } else {
+            const int4 a = __ldg(reinterpret_cast<const int4*>(s));
+            o[0] = a.x;
+            if constexpr (NC > 1) o[1] = a.y;
+            if constexpr (NC > 2) o[2] = a.z;
+            if constexpr (NC > 3) o[3] = a.w;
+            if constexpr (NC > 4) {
+                const int4 e = __ldg(reinterpret_cast<const int4*>(s + 4));
+                o[4] = e.x;
+                if constexpr (NC > 5) o[5] = e.y;
+                if constexpr (NC > 6) o[6] = e.z;
+                if constexpr (NC > 7) o[7] = e.w;
+            }
+        }
+    }
+    __device__ __forceinline__ void dat(const float* s, float (&o)[NC]) const {
+        if constexpr (CP == 2) {
+            const float2 a = __ldg(reinterpret_cast<const float2*>(s));
+            o[0] = a.x;
+            if constexpr (NC > 1) o[1] = a.y;
+        } else {
+            const float4 a = __ldg(reinterpret_cast<const float4*>(s));
+            o[0] = a.x;
+            if constexpr (NC > 1) o[1] = a.y;
+            if constexpr (NC > 2) o[2] = a.z;
+            if constexpr (NC > 3) o[3] = a.w;
+            if constexpr (NC > 4) {
+                const float4 e = __ldg(reinterpret_cast<const float4*>(s + 4));
+                o[4] = e.x;
+                if constexpr (NC > 5) o[5] = e.y;
+                if constexpr (NC > 6) o[6] = e.z;
+                if constexpr (NC > 7) o[7] = e.w;
+            }
+        }
+    }
     __device__ __forceinline__ void u(int b, int p, int (&o)[NC]) const {
         const int* s = q + std::size_t(PM ? p * nb + b : b * 8 + p) * CP;
         if constexpr (CP == 2) {

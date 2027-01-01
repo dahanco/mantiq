@@ -123,6 +123,112 @@ __global__ void __launch_bounds__(256) gdn_ab_multi_kernel(const float* __restri
     }
 }
 
+// Wide K-burst GDN alpha/beta kernel (strata-relic v0.3.0, upstream Strata #11831, MIT): stages
+// 8*256=2048 floats of X per sync across 4 tokens (bank-conflict-free xor-4 float4 SMEM, 100%
+// coalesced global loads) and prefetches 8 BF16 uint4 weight chunks per warp in parallel before
+// __syncthreads(). Preserves the exact lane-order fmaf chain and warp butterfly of
+// gdn_ab_multi_kernel above (0-ULP bit-exact).
+__global__ void __launch_bounds__(256) gdn_ab_wide_kburst_kernel(
+    const float* __restrict__ x, const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
+    const float* __restrict__ dt, const float* __restrict__ ssm_a, float* __restrict__ gate,
+    float* __restrict__ beta, int n, int h_v, int T) {
+    constexpr int BM = 8;
+    constexpr int BN = 4;
+    constexpr int K_CHUNKS = 8;
+    __shared__ float4 sX[K_CHUNKS][BN][2][32];   // 32 KiB static SMEM
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;   // 0 .. 7 (1 output row per warp)
+    const int lane = tid & 31;
+    const int r0 = (int) blockIdx.x * BM;
+    const int t0 = (int) blockIdx.y * BN;
+    const int total_rows = 2 * h_v;
+    const int row = r0 + warp;
+    const bool valid_row = row < total_rows;
+    const bool is_beta = row >= h_v;
+    const int r = is_beta ? (row - h_v) : row;
+    const uint4* const w_ptr = valid_row
+        ? reinterpret_cast<const uint4*>((is_beta ? wb : wa) + (size_t) r * (size_t) n)
+        : nullptr;
+
+    const int n_chunks = n >> 8;
+    const int lane_b = lane ^ 4;
+    float acc[BN];
+#pragma unroll
+    for (int it = 0; it < BN; ++it) acc[it] = 0.0f;
+
+    for (int j0 = 0; j0 < n_chunks; j0 += K_CHUNKS) {
+        const int kc = min(K_CHUNKS, n_chunks - j0);
+        const int tot_f4 = kc * BN * 64;
+        for (int idx = tid; idx < tot_f4; idx += 256) {
+            const int f4 = idx & 63;
+            const int rem = idx >> 6;
+            const int bt = rem & (BN - 1);
+            const int c = rem >> 2;
+            const int tg = t0 + bt;
+            const size_t k0 = (size_t) (j0 + c) << 8;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (tg < T) {
+                v = __ldg(reinterpret_cast<const float4*>(x + (size_t) tg * (size_t) n + k0) + f4);
+            }
+            sX[c][bt][f4 & 1][(f4 >> 1) ^ ((f4 & 1) << 2)] = v;
+        }
+        uint4 wbuf[K_CHUNKS];
+#pragma unroll
+        for (int c = 0; c < K_CHUNKS; ++c) {
+            if (c < kc && w_ptr != nullptr) {
+                wbuf[c] = __ldg(w_ptr + (((size_t) (j0 + c) << 5) + (size_t) lane));
+            } else {
+                wbuf[c] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int c = 0; c < K_CHUNKS; ++c) {
+            if (c >= kc) break;
+            const uint4 wv = wbuf[c];
+            const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+            const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+            const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+            const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+#pragma unroll
+            for (int it = 0; it < BN; ++it) {
+                const float4 xa = sX[c][it][0][lane];
+                const float4 xb = sX[c][it][1][lane_b];
+                float a = acc[it];
+                a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+                a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+                a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+                a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+                acc[it] = a;
+            }
+        }
+        if (j0 + K_CHUNKS < n_chunks) __syncthreads();
+    }
+
+    if (!valid_row) return;
+    const float dt_r = is_beta ? 0.0f : dt[r];
+    const float sa_r = is_beta ? 0.0f : ssm_a[r];
+#pragma unroll
+    for (int it = 0; it < BN; ++it) {
+        const int tg = t0 + it;
+        if (tg >= T) break;
+        float a = acc[it];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        if (lane == 0) {
+            if (is_beta) {
+                beta[(size_t) tg * (size_t) h_v + r] = 1.0f / (1.0f + __expf(-a));
+            } else {
+                const float v = a + dt_r;
+                const float sp = v > 20.0f ? v : log1pf(__expf(v));
+                gate[(size_t) tg * (size_t) h_v + r] = sp * sa_r;
+            }
+        }
+    }
+}
+
 __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __restrict__ state,
                                                                      const float* __restrict__ hbuf, int C,
                                                                      const float* __restrict__ gate,
@@ -701,6 +807,44 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
     if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT) {
         std::fprintf(stderr, "gdn_ab_multi: invalid arguments\n");
         std::exit(1);
+    }
+    // strata-relic v0.3.0 (upstream #11831, MIT): STRATA_GDN_AB_KBURST=1 on sm_86 widens the K-burst
+    // kernel to T=4..8 at the q4_lite shape (n_embd 2048, h_v 32, 16-byte aligned inputs); T>8 takes
+    // it whenever n_embd % 256 == 0. Bit-exact vs gdn_ab_multi_kernel (same chains) - measured in
+    // docs/UPSTREAM_PORTS.md before any default is considered.
+    {
+        static const bool requested = [] {
+            const char* v = std::getenv("STRATA_GDN_AB_KBURST");
+            return v && v[0] == '1';
+        }();
+        if (requested && (n_embd & 255) == 0) {
+            bool sm86 = false;
+            {
+                static thread_local int seen_dev = -1;
+                static thread_local bool seen_sm86 = false;
+                int dev = 0, maj = 0, minor = 0;
+                if (cudaGetDevice(&dev) == cudaSuccess) {
+                    if (dev != seen_dev) {
+                        seen_sm86 = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                                    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                                    maj == 8 && minor == 6;
+                        seen_dev = dev;
+                    }
+                    sm86 = seen_sm86;
+                }
+            }
+            const bool aligned16 = ((reinterpret_cast<uintptr_t>(x) & 15u) == 0) &&
+                                   ((reinterpret_cast<uintptr_t>(w_alpha) & 15u) == 0) &&
+                                   ((reinterpret_cast<uintptr_t>(w_beta) & 15u) == 0);
+            const bool narrow = n_tok >= 4 && n_tok <= 8 && n_embd == 2048 && h_v == 32 && aligned16;
+            if (sm86 && (n_tok > 8 || narrow)) {
+                const dim3 grid((unsigned) ((2 * h_v + 7) / 8), (unsigned) ((n_tok + 3) / 4));
+                gdn_ab_wide_kburst_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+                    x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+                check("gdn_ab_wide_kburst");
+                return;
+            }
+        }
     }
     gdn_ab_multi_kernel<<<dim3((unsigned) ((2 * h_v + 7) / 8), (unsigned) ((n_tok + AB_TILE - 1) / AB_TILE)), 256, 0,
                           (cudaStream_t) stream>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);

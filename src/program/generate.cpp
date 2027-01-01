@@ -51,6 +51,7 @@
 #include "strata/core/qwen_rows.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/prefill/qwen35moe_prefill.hpp"
+#include "strata/core/local_video_budget.hpp"  // strata-relic v0.3.0 DXGI WDDM budget guard (MIT)
 #include "strata/core/rtx30_q4.hpp"       // Tier-1 sm_86 gate (upstream Strata, MIT): STRATA_RTX30_Q4=1 fast mode
 #include "strata/core/rtx30_q4_draft.hpp" // Tier-2 port: upstream PR10 EV spec-width selector (linear part)
 #include "strata/core/defaults_026.hpp"   // qwen_defaults_026(): the v0.2.6-defaults master switch
@@ -83,6 +84,7 @@
 #include <windows.h>
 #include <psapi.h>
 #include <io.h>
+#include <mmsystem.h>   // timeBeginPeriod (the serve timer below; winmm linked on the mntq target)
 #else
 #include <unistd.h>
 #include <cerrno>
@@ -4912,6 +4914,28 @@ int main(int argc, char** argv) {
         const SetInfoFn set_info = k32 ? reinterpret_cast<SetInfoFn>(GetProcAddress(k32, "SetProcessInformation")) : nullptr;
         if (set_info != nullptr) set_info(GetCurrentProcess(), 4, &off, (DWORD) sizeof off);
     }
+    // strata-relic v0.3.0 serve timer (MIT): STRATA_SERVE_TIMER=1 (or MNTQ_SERVE_TIMER=1) raises the
+    // process timer resolution to 1 ms for the run and releases it at normal exit, so the serve loops'
+    // sleeps/waits wake on time; the power-throttling opt-out above then ignores the resolution.
+    struct TimerResolution {
+        bool raised = false;
+        TimerResolution() {
+            const char* v = std::getenv("STRATA_SERVE_TIMER");
+            if (!v || v[0] != '1') v = std::getenv("MNTQ_SERVE_TIMER");
+            if (!v || v[0] != '1') return;
+            raised = timeBeginPeriod(1) == TIMERR_NOERROR;
+#if defined(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION)
+            if (raised) {
+                struct ThrottleState { ULONG version, control, state; } st{1u, (ULONG) PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, 0u};
+                using SetInfoFn = BOOL (WINAPI*)(HANDLE, int, LPVOID, DWORD);
+                const HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+                const SetInfoFn set_info = k32 ? reinterpret_cast<SetInfoFn>(GetProcAddress(k32, "SetProcessInformation")) : nullptr;
+                if (set_info != nullptr) set_info(GetCurrentProcess(), 4, &st, (DWORD) sizeof st);
+            }
+#endif
+        }
+        ~TimerResolution() { if (raised) timeEndPeriod(1); }
+    } timer_resolution;
 #endif
     Options o;
     bool have_tokens = false;
@@ -6488,9 +6512,10 @@ int main(int argc, char** argv) {
     // user value is respected down to the 300 MiB hard safety floor, and STRATA_SERVE_FREE_FLOOR_MIB
     // above 350 raises the cap for rigs that want the old margin)
     const int64_t reserve_cap_mib = std::max<int64_t>(serve_floor_mib, 350);
-    const int64_t reserve_eff_mib = (o.serve && native_pack)
+    int64_t reserve_eff_mib = (o.serve && native_pack)
         ? std::max<int64_t>(300, std::min<int64_t>(o.vram_reserve_mib, reserve_cap_mib))
         : o.vram_reserve_mib;
+    if (!auto_cache) strata::core::trace_local_budget("fixed");   // strata-relic v0.3.0 DXGI guard: trace only (MIT)
     bool small_card_8g = false;   // (<= 8.5 GiB total: auto prefill chunk caps at 2048 - see the fits below)
     {
         size_t fb0 = 0, tb0 = 0;
@@ -6522,6 +6547,24 @@ int main(int argc, char** argv) {
     if (o.expert_cache < 0) {
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
+        // strata-relic v0.3.0 DXGI WDDM guard (MIT): clamp the autosizer's free reading to the adapter's
+        // local budget headroom (Budget - CurrentUsage) and hold the measured late-allocation floor
+        // (graph capture + first requests) out of the cache, larger when the adapter drives the desktop.
+        // MNTQ_WDDM_GUARD=0 restores the CUDA reading; a failed DXGI read (VM/RDP/non-Windows) does too.
+        {
+            strata::core::LocalVideoBudget local{};
+            if (strata::core::read_local_budget(local, "sizing", free_b)) {
+                const size_t clamped = (size_t) local.available(free_b);
+                const int64_t late_mib = strata::core::local_late_floor_mib_env(local.drives_desktop);
+                if (clamped != free_b)
+                    std::fprintf(stderr, "mntq DXGI: WDDM headroom clamps free VRAM %.2f -> %.2f GiB at sizing\n",
+                                 (double) free_b / 1073741824.0, (double) clamped / 1073741824.0);
+                free_b = clamped;
+                reserve_eff_mib += late_mib;
+                std::fprintf(stderr, "mntq DXGI: late floor %lld MiB (desktop=%d) added to the reserve\n",
+                             (long long) late_mib, int(local.drives_desktop));
+            }
+        }
         if (qm_prompt && o.prefill_chunk > 0) {
             const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
             // expert-cache floor left after reserving the prompt arena. `MNTQ_QM_PREFILL_MIN_SLOTS` can lower
@@ -6996,6 +7039,7 @@ int main(int argc, char** argv) {
         }
     }
     if (o.expert_cache > 0) {
+        strata::core::trace_local_budget("cache");   // strata-relic v0.3.0 DXGI guard trace (MIT)
         std::fprintf(stderr, "mntq generate: expert cache %lld slots, %.2f GiB of VRAM; policy is\n",
                      (long long) xcache.slots(), xcache.gib());
         mem_mark("opening the expert cache");

@@ -49,4 +49,13 @@ constexpr int kFusedGrMaxT = 8;
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                          unsigned long long* stamp_buf = nullptr, int stamp_i0 = 0);
 
+/// strata-relic v0.3.0 exact tiled wide HC (MIT, upstream #3948-lineage): the same read for up to 64
+/// tokens in ONE call, weights decoded once per row instead of once per 8-token slice. Every lane's
+/// FMA chain (chunk order, dot8 order, warp butterfly, epilogue order) is fused_gr_read_multi's, so
+/// token t's outputs are bitwise fused_gr_read_multi over that 8-token slice. Adapted to this file's
+/// BF16 weights (upstream's tiled kernel is its Q8 path); see src/kernels/cuda/fused_gr.cu.
+constexpr int kFusedGrWideMaxT = 64;
+void fused_gr_read_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
+                        unsigned long long* stamp_buf = nullptr, int stamp_i0 = 0);
+
 }  // namespace strata::kernels
