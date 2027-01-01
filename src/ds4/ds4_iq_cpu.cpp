@@ -14,6 +14,10 @@
 #include "ggml.h"
 #endif
 
+#ifndef GGML_TYPE_IQ1_S_T
+#define GGML_TYPE_IQ1_S_T (-1)   // the streaming type left ggml (current llama.cpp): no file type matches it
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>

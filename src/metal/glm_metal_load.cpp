@@ -1042,6 +1042,8 @@ bool GlmMetal::Impl::init_experts(std::string& err) {
                 // (expert_pool.cpp); a GPU pool keeps the file's types (ggml-cuda reads them).
                 // MNTQ_IQ_REPACK=0 keeps them all; MNTQ_IQ1S_T=0 keeps IQ1_S.
                 const char* off = std::getenv("MNTQ_IQ_REPACK");
+#if 0   // the IQ*_T streaming types left ggml (current llama.cpp): repack stays off, file types are kept
+        // (== MNTQ_IQ_REPACK=0).  Re-enable when ggml carries the streaming types again.
                 if (!off || off[0] != '0') {
                     switch (t->type) {
                         case GGML_TYPE_IQ1_S: {
@@ -1055,6 +1057,7 @@ bool GlmMetal::Impl::init_experts(std::string& err) {
                         default: break;
                     }
                 }
+#endif
             }
             layers[(size_t) l].push_back(m);
             total += (size_t) ggml_row_size((ggml_type) m.type, m.ne0) * (size_t) m.ne1 * (size_t) g.n_expert;   // the pool's bytes (a converted type may be larger)

@@ -378,6 +378,8 @@ ReadJob ExpertPool::job(Group& g, const ExpertMatrix& m, int e, int w, int s) co
         j.conv_scale = m.scales ? m.scales[e] : 1.0f;
         j.conv_values = m.ne0 * m.ne1;
     }
+#if 0   // IQ*_T streaming types left ggml (current llama.cpp) and the load no longer retags experts, so
+        // m.type == m.src_type always: the conversion (and its converter symbols) stay compiled out.
     if (m.type != m.src_type) {   // a grid IQ type in the file, its streaming type in the pool: convert on the way in
         void (*fn)(const void*, void*, int64_t) = nullptr;
         switch (m.src_type) {
@@ -393,6 +395,7 @@ ReadJob ExpertPool::job(Group& g, const ExpertMatrix& m, int e, int w, int s) co
             j.conv_fn = fn;
         }
     }
+#endif
     if (host_ptr_) {
         j.dst = (char*) g.t[w]->data + (size_t) s * g.ebytes[w];
     } else {
