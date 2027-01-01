@@ -1,7 +1,7 @@
 """Collapse adjacent GDN blocks 1 and 2 of the source qwen35 GGUF into one block.
 
-Source:  C:\\gguf\\Qwen3.8-27B-UD-IQ1_S.gguf
-Output:  C:\\tmp3\\_collapse\\pair1_2_f16.gguf
+Source:  $COLLAPSE_SRC (default Qwen3.8-27B-UD-IQ1_S.gguf)
+Output:  $COLLAPSE_DST (default pair1_2_f16.gguf)
 
 Mapping (old -> new block index):
     old 0        -> new 0   (GDN, raw copy)
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import re
 import sys
 import time
@@ -26,16 +27,16 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, r"C:\tmp3\llama-src\gguf-py")
-sys.path.insert(0, r"C:\tmp3\project-mantiq\tools")
+sys.path.insert(0, r"C:\tmp4\llama-src\gguf-py")
+sys.path.insert(0, r"C:\tmp4\mantiq\tools")
 
 import gguf  # noqa: E402
 from gguf import GGUFReader, GGUFValueType, GGMLQuantizationType, GGUFWriter  # noqa: E402
 from gguf.quants import dequantize  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
 
-SRC = Path(r"C:\gguf\Qwen3.8-27B-UD-IQ1_S.gguf")
-DST = Path(r"C:\tmp3\_collapse\pair1_2_f16.gguf")
+SRC = Path(os.environ.get("COLLAPSE_SRC", "Qwen3.8-27B-UD-IQ1_S.gguf"))
+DST = Path(os.environ.get("COLLAPSE_DST", "pair1_2_f16.gguf"))
 OLD_BLOCKS = 64
 NEW_BLOCKS = 63
 MERGE_OLD = (1, 2)

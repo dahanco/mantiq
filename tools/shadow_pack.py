@@ -7,9 +7,9 @@ layout `native_experts.txt` describes, so the engine needs no new kernel: ggml t
 already dispatched by the native expert, CPU-pool, verify and prefill paths.
 
     python tools/shadow_pack.py \
-        --gguf C:\\gguf\\Qwopus\\...\\Qwopus3.6-35B-A3B-Coder-MTP-Q4_K_M.gguf \
-        --pack "C:\\tmp3\\project-mantiq\\models_cfg\\packs\\Qwopus3.6 35B A3B Coder MTP Q4_K_M" \
-        --out  C:\\tmp3\\shadow-qwopus-q2k
+        --gguf <model.gguf> \
+        --pack <models_cfg/packs/<model-pack>> \
+        --out  <shadow-sidecar-dir>
 
 Then run Mantiq with `MNTQ_SHADOW=<out>`. Without that variable nothing changes.
 
@@ -36,7 +36,7 @@ import gguf  # noqa: E402
 
 # ggml's ggml_quantize_chunk works in ik_bin\ggml.dll; its dequantize_row_* exports are stubs, so all
 # dequantization here goes through gguf.quants.dequantize (verified against the ggml formula).
-DEFAULT_DLL = r"C:\tmp3\ik_bin\ggml.dll"
+DEFAULT_DLL = r"C:\tmp4\ik_bin\ggml.dll"
 BLOCK_BYTES = {gguf.GGMLQuantizationType.Q2_K: 84, gguf.GGMLQuantizationType.Q3_K: 110,
                gguf.GGMLQuantizationType.Q4_K: 144, gguf.GGMLQuantizationType.Q5_K: 176,
                gguf.GGMLQuantizationType.Q6_K: 210, gguf.GGMLQuantizationType.NVFP4: 36}

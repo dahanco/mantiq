@@ -1,9 +1,9 @@
 $ErrorActionPreference = 'Stop'
-$src = 'C:\tmp3\project-mantiq'
+$src = 'C:\tmp4\mantiq'
 # The single CUDA download: one engine (the q4_lite build in build/, serving Qwen4 and qwen35moe).
-$dst = 'C:\tmp3\dist\Mantiq-Portable-CUDA'
+$dst = 'C:\tmp4\dist\Mantiq-Portable-CUDA'
 $py  = 'C:\Users\doko\AppData\Local\Programs\Python\Python314'
-$cpuPy = 'C:\tmp3\portable-runtime\python'   # the portable Python both packages ship (interpreter + packages)
+$cpuPy = 'C:\tmp4\portable-runtime\python'   # the portable Python both packages ship (interpreter + packages)
 $cudaBin = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\bin\x64'
 
 if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
@@ -38,6 +38,26 @@ foreach ($dll in @('cublas64_13.dll','cublasLt64_13.dll')) {
     Copy-Item (Join-Path $cudaBin $dll) (Join-Path $folder $dll)
 }
 
+# ---- the bundled DF2P drafter (Fast Mode's pack): models_cfg/packs/dflash2-q4_0-sel4.pack, resolved by
+# serve/models.py (bundled_dflash_pack) relative to this install root, so Fast Mode works out of the box
+# without any external download.  Verified by checksum in the repo copy; a missing file only warns here.
+$df2pack = Join-Path $src 'models_cfg\packs\dflash2-q4_0-sel4.pack'
+if (Test-Path $df2pack) {
+    New-Item -ItemType Directory -Force (Join-Path $dst 'models_cfg\packs') | Out-Null
+    Copy-Item $df2pack (Join-Path $dst 'models_cfg\packs\dflash2-q4_0-sel4.pack')
+    Write-Output "bundled DF2P drafter (dflash2-q4_0-sel4.pack) <- $df2pack"
+} else {
+    Write-Warning "bundled DF2P pack not found at $df2pack - Fast Mode falls back to an external pack scan"
+}
+# ---- the engineering notes for the speed flags the app exposes
+foreach ($doc in @('MASS_SKIP.md', 'UBTREE_DF2.md')) {
+    $d = Join-Path $src "docs\$doc"
+    if (Test-Path $d) {
+        New-Item -ItemType Directory -Force (Join-Path $dst 'docs') | Out-Null
+        Copy-Item $d (Join-Path $dst "docs\$doc")
+    }
+}
+
 # ---- the image encoder beside the engine (build\mntq-vision.exe, the unified layout): Qwen4 reads pictures
 # through it with an mmproj file.  A portable download must neither compile nor fetch it - mntq.py's
 # --build-vision needs llama.cpp's source, which this package deliberately does not carry (only its gguf-py) -
@@ -64,7 +84,7 @@ if ($stub) {
 # ---- the bundled llama-server (b13171, trimmed) beside the engine: mntq.py's llama lane resolves build/llama-server.exe
 # first among its fallbacks, sharing the cuBLAS copies above. Without it the MoE-lane gains (moe-cache + draft-mtp)
 # need a separately installed llama.cpp. Skipped with a warning when the source tree is not on this machine.
-$llamaSrc = 'C:\tmp3\llama-b13171-bin-win-cuda-13.5-x64'
+$llamaSrc = 'C:\tmp4\llama-b13171-bin-win-cuda-13.5-x64'
 if (Test-Path (Join-Path $llamaSrc 'llama-server.exe')) {
     foreach ($f in @('llama-server.exe','llama-server-impl.dll','llama-common.dll','llama.dll','mtmd.dll',
                      'ggml.dll','ggml-base.dll','ggml-cuda.dll','ggml-rpc.dll','libomp.dll','cudart64_13.dll')) {

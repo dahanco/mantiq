@@ -274,14 +274,29 @@ def qwen_dflash_file(cfg: dict) -> Path | None:
     return found[0] if found else None
 
 
+def bundled_dflash_pack() -> Path | None:
+    """The DF2P pack bundled with the app (models_cfg/packs/dflash2-q4_0-sel4.pack beside this file's root:
+    the repo checkout, or the portable install root wherever it was extracted).  It ships in the portable
+    package, so Fast Mode works out of the box with no external download.  None: not bundled here."""
+    cand = Path(__file__).resolve().parent.parent / "models_cfg" / "packs" / "dflash2-q4_0-sel4.pack"
+    return cand if cand.is_file() else None
+
+
 def qwen_dflash_pack_file(cfg: dict) -> Path | None:
     """The qwen path's DF2P pack drafter (--draft dflash2 --draft-model, Flash2's pack format): the one the
-    config drafts with, else the known pack in the models folder the config's files were downloaded to
-    ("Dflash/dflash2-q4_0-sel4.pack", else any "*dflash2*.pack" there). None: none on this PC."""
+    config drafts with, else the pack bundled with the app (models_cfg/packs/, first - it is always the
+    verified sel4 pack and resolves relative to the install root), else the known pack in the models folder
+    the config's files were downloaded to ("Dflash/dflash2-q4_0-sel4.pack", else any "*dflash2*.pack" there).
+    None: none on this PC."""
     p = flag(cfg.get("args") or [], "--draft-model")
     if p:
         cand = Path(p)
-        return cand if cand.is_file() else None
+        if cand.is_file():
+            return cand
+        # (a stale --draft-model from another PC/install: fall through to the bundled pack, then external)
+    bundled = bundled_dflash_pack()
+    if bundled is not None:
+        return bundled
     models = (cfg.get("installer") or {}).get("models_dir")
     if not models:
         return None
