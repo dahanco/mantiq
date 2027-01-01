@@ -775,7 +775,8 @@ const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) con
 
 void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd,
                           int64_t k, float* out) {
-    (void) weights;   // clause 2: `moe_combine` applies it on the device.  Not an oversight.
+    // clause 2: `moe_combine` applies the weight on the device - still true.  The weight is read here only to
+    // judge `--mass-skip` (drop a low-mass CPU pick); it is never rescaled or re-applied.
     ExpertDispatch& d = *(ExpertDispatch*) user;
     if (d.failed) return;   // a previous layer already failed; do not make it worse
 
@@ -881,6 +882,19 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
                 continue;
             }
         }
+        // --mass-skip TAU: same zero-row contract, judged by the pick's own router weight instead of its rank.
+        // Rank 0/1 always run (a flat router keeps every pick).  This path never feeds the adaptive tier's
+        // usage counts (tail-skip does not undo any here either), so there is nothing to undo.
+        if (d.mass_skip > 0 && weights != nullptr) {
+            ++d.mass_picks;
+            d.mass_seen_weight += weights[i];
+            if (i >= 2 && weights[i] < d.mass_skip) {
+                std::memset(out + (size_t) i * (size_t) n_embd, 0, (size_t) n_embd * sizeof(float));
+                ++d.mass_dropped;
+                d.mass_dropped_weight += weights[i];
+                continue;
+            }
+        }
 
         // `njobs` indexes the JOB ARRAY and `i` indexes the OUTPUT - they are the same only when nothing is a
         // hit, and using one for the other is how a hit's row would get two experts summed into it.
@@ -907,7 +921,7 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 }
 
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
-                                float* out) {
+                                float* out, const float* weights) {
     using namespace strata::kernels::cpu;
     if (d.failed) return;
     if (n_tok < 1 || n_tok > MAXT) {
@@ -1082,6 +1096,20 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (b == 0 || rp1 < b) b = rp1;
         }
     }
+    // ---- --mass-skip TAU, aggregated per EXPERT (see ExpertDispatch::mass_drop): an expert's job is skipped
+    // only when every CPU entry routed to it in this window is droppable (rank >= 2 and weight < TAU).  One
+    // kept entry keeps the job - and its one weight read - for all of the expert's rows.
+    if (d.mass_skip > 0 && weights != nullptr) {
+        if ((int64_t) d.mass_drop.size() != d.n_expert) d.mass_drop.assign((size_t) d.n_expert, 0);
+        for (int64_t i = 0; i < n; ++i) {
+            const int32_t e = ids[i];
+            if (kind[i] >= 0 || e < 0 || e >= d.n_expert) continue;
+            uint8_t& s = d.mass_drop[(size_t) e];
+            const bool droppable = i % k >= 2 && weights[i] < d.mass_skip;
+            if (s == 0) s = droppable ? 1 : 2;
+            else if (!droppable) s = 2;
+        }
+    }
     const auto c1 = std::chrono::steady_clock::now();
     if (native && lay.fmt[(size_t) d.layers].gu_type == 42 && q2_own_kernels())   // a native Q2_0 pack: the Q2_0 kernels' activations
         for (int64_t t = 0; t < n_tok; ++t) act_quant_any(x_f + (size_t) t * n_embd, (int) n_embd, d.act_multi[(size_t) t]);
@@ -1119,6 +1147,23 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     ++d.tail_dropped;
                     // A dropped pick must not make the adaptive tier promote the expert into VRAM, where GPU
                     // picks always run and the skip would stop paying: undo the count added above.
+                    if (d.record_usage && !d.usage.empty())
+                        d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] -= 1.0f;
+                    continue;
+                }
+            }
+            // --mass-skip TAU: the row is zeroed exactly as tail-skip's, for every entry of an expert the
+            // aggregation above marked fully droppable (every entry rank >= 2 with weight < TAU).  Entries of
+            // a kept expert still run through its one grouped job.  `weights` is the doorbell's mapped copy
+            // (n_tok, k), the same buffer the ids arrived in - no extra device->host traffic, and null (any
+            // caller without one) simply never drops.
+            if (d.mass_skip > 0 && weights != nullptr) {
+                ++d.mass_picks;
+                d.mass_seen_weight += weights[i];
+                if (d.mass_drop[(size_t) e] == 1) {
+                    std::memset(row, 0, (size_t) n_embd * sizeof(float));
+                    ++d.mass_dropped;
+                    d.mass_dropped_weight += weights[i];
                     if (d.record_usage && !d.usage.empty())
                         d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] -= 1.0f;
                     continue;
@@ -1187,6 +1232,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (e >= 0 && e < d.n_expert) {
             d.job_of[(size_t) e] = -1;
             if (!d.tail_best.empty()) d.tail_best[(size_t) e] = 0;
+            if (!d.mass_drop.empty()) d.mass_drop[(size_t) e] = 0;
         }
     }
     d.multi_misses += njobs;

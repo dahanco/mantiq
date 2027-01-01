@@ -282,6 +282,21 @@ struct ExpertDispatch {
     int tail_skip = 0;
     int64_t tail_picks = 0;        ///< routed entries that reached the CPU branch
     int64_t tail_dropped = 0;      ///< of those, the picks this dropped
+    /// `--mass-skip TAU`, 0 = off: like tail-skip but by ROUTER MASS, not rank.  A CPU-miss entry of rank >= 2
+    /// whose router weight is below TAU is neither read nor computed (its row is zeroed; the other weights are
+    /// not rescaled).  Rank 0/1 always run, so a flat router (all weights ~1/k) is untouched.  Resident
+    /// (VRAM/PCIe) experts always run, exactly as tail-skip.  Requires the router weights at the dispatch
+    /// (the verify doorbell already copies them to mapped host memory; see `expert_pool_dispatch_multi`).
+    float mass_skip = 0.0f;
+    int64_t mass_picks = 0;        ///< CPU-branch entries seen while mass_skip is on
+    int64_t mass_dropped = 0;      ///< of those, the entries this dropped
+    double mass_dropped_weight = 0.0;  ///< sum of the dropped entries' router weights (the mixture mass given up)
+    double mass_seen_weight = 0.0;     ///< sum of ALL CPU-branch entries' router weights (the denominator)
+    /// Per-expert aggregation for the multi-token dispatch (a job reads an expert's weights once for every
+    /// token routed to it, so an entry-level drop only saves the read when EVERY entry of that expert in the
+    /// window is droppable - the same reason tail-skip aggregates by best rank).  0 = unseen this layer,
+    /// 1 = every entry so far is droppable, 2 = has a kept entry.  Reused, reset after every layer.
+    std::vector<uint8_t> mass_drop;
     /// Best (lowest) CPU rank per expert + 1; 0 = no CPU entry this layer.  Reused, reset after every layer.
     std::vector<int32_t> tail_best;
     double ms_plan = 0, ms_actq = 0, ms_jobs = 0, ms_run = 0;   ///< verify-window dispatch sections
@@ -316,7 +331,7 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 /// `out` (n_tok * k, n_embd).  Each distinct missed expert is computed once for all the tokens routed to it;
 /// resident experts' rows are zeroed (the GPU adds them).  Requires `host_res` (the token-graph residency).
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
-                                float* out);
+                                float* out, const float* weights = nullptr);
 
 /// **THE HITS, LAUNCHED AFTER THE MISSES ARE STAGED AND BEFORE `post[l]`.**  Same shape as `PoolFn` and for the
 /// same reason: `session_loop` owns the ORDER and this owns the work, so the loop needs to know nothing about

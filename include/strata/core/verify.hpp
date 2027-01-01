@@ -40,8 +40,10 @@ class NativeHead;
 class GlmDflash;
 
 /// The CPU pool for a window: x_f (n_tok, n_embd), ids (n_tok, k) -> out (n_tok * k, n_embd), hit rows zeroed.
-using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
-                             int64_t layer);
+/// `weights` (n_tok, k) is the router weights the doorbell already published to mapped host memory alongside
+/// the ids (h_w_); the multi dispatch uses it only to judge `--mass-skip`, never to rescale anything.
+using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
+                             const float* weights, float* out, int64_t layer);
 
 struct VerifyHits {
     const int32_t* d_res = nullptr;      ///< device [n_layers * n_expert] slot or -1

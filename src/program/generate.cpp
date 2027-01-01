@@ -355,6 +355,10 @@ struct Options {
     /// lower is not read or computed, and its router weight is dropped (the others are not rescaled).  Resident
     /// experts always run.  PolyStrata's route tail skip, as in RustingStrata (`--tail-skip`).
     int tail_skip = 0;
+    /// `--mass-skip TAU` (0 = off): decode only.  A CPU-miss entry of rank >= 2 whose router weight is below
+    /// TAU is not read or computed; the rest are not rescaled.  Mass, not rank: a peaked router sheds its
+    /// tail, a flat one sheds nothing.  Resident experts always run.  See ExpertDispatch::mass_skip.
+    double mass_skip = 0.0;
     /// Keep a pinned RAM mirror of the VRAM-resident experts too.  Without it an adaptive swap has no victim:
     /// the RAM tier only holds the experts VRAM does not, so evicting a resident expert would send its next
     /// route back to the model file.  Off by default: it costs about the VRAM tier's size in extra RAM.
@@ -675,6 +679,11 @@ void usage() {
                  "                       lower is neither read nor computed, and its weight is dropped (the rest\n"
                  "                       are not rescaled).  Resident experts always run.  0 = off (default);\n"
                  "                       R=7 drops at most the last of 8 picks, R=6 the last two.\n"
+                 "  --mass-skip TAU      decode only: a CPU expert pick of rank >= 2 whose router weight is\n"
+                 "                       below TAU is neither read nor computed (the rest are not rescaled);\n"
+                 "                       the top two picks always run.  Mass rather than rank: TAU=0.03 sheds\n"
+                 "                       only picks the router itself rates under 3%.  0 = off (default).\n"
+                 "                       Env: MNTQ_MASS_SKIP.\n"
                   "  --no-host-worker     R2.2: the A/B arm.  By default the HOST THREAD joins the drain, so the\n"
                  "                       pool is six threads on six cores instead of five plus an idle core;\n"
                  "                       this flag restores the five-worker form for comparison on `pool phases`.\n"
@@ -832,8 +841,8 @@ void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* w
 }
 
 /// Plan v0.3 P6: the pool for a verify window.
-void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
-                      int64_t layer) {
+void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
+                      const float* weights, float* out, int64_t layer) {
     Drive* t = (Drive*) user;
     t->d.layers = layer;
     const Clock::time_point a = Clock::now();
@@ -842,21 +851,20 @@ void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t 
         // and one dispatch scratch, so its dispatch is serialized.  The rows' GPU work still overlaps.
         static std::mutex pool_mu;
         std::lock_guard<std::mutex> lk(pool_mu);
-        strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out);
+        strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out, weights);
     }
     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
     ++t->calls;
     // the routing trace for the serve path: the same record format drive_pool writes (layer, k, ids, weights),
-    // one record per token.  The multi dispatch fuses the router weights into the kernel and does not surface
-    // them, so records carry unit weights: tools/make_profile.py ranks pairs by routed frequency, which is the
-    // signal that matters; a one-shot --dump-routing run records true weights if a weighted ranking is wanted.
+    // one record per token.  The doorbell's weights ride in with the ids now, so records carry the true router
+    // weights (the zero-filled fallback below keeps the old unit-weight records for a caller without them).
     if (t->routing != nullptr && layer >= 0 && layer < 48) {
         for (int64_t tok = 0; tok < n_tok; ++tok) {
             const int32_t rec[2] = {(int32_t) layer, (int32_t) k};
             std::fwrite(rec, sizeof rec, 1, t->routing);
             std::fwrite(ids + tok * k, sizeof(int32_t), (size_t) k, t->routing);
             static const float one[64] = {};   // k <= 64 in a verify window; zeros read as unit weights
-            std::fwrite(one, sizeof(float), (size_t) k, t->routing);
+            std::fwrite(weights != nullptr ? weights + tok * k : one, sizeof(float), (size_t) k, t->routing);
         }
     }
 }
@@ -873,8 +881,8 @@ struct SplitDrive {
     const uint64_t* cache_slot_off[kMax] = {};
     int pcie_num[kMax] = {};
 };
-void drive_pool_split(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
-                      int64_t layer) {
+void drive_pool_split(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
+                      const float* weights, float* out, int64_t layer) {
     SplitDrive* s = (SplitDrive*) user;
     int st = 0;
     while (st + 1 < s->n && layer >= s->end[st]) ++st;
@@ -883,7 +891,7 @@ void drive_pool_split(void* user, const float* x_f, const int32_t* ids, int64_t 
     d.d.cache_base = s->cache_base[st];
     d.d.cache_slot_off = s->cache_slot_off[st];
     d.d.pcie_num = s->pcie_num[st];
-    drive_pool_multi(s->base, x_f, ids, n_tok, k, out, layer);
+    drive_pool_multi(s->base, x_f, ids, n_tok, k, weights, out, layer);
 }
 
 /// Layer split across GPUs: a later stage on its own device, with its own copy of the dense weights, a session, an
@@ -4972,6 +4980,7 @@ int main(int argc, char** argv) {
         else if (a == "--adapt-every") o.adapt_every = std::atoi(next("--adapt-every"));
         else if (a == "--adapt-gain") o.adapt_gain = (float) std::atof(next("--adapt-gain"));
         else if (a == "--tail-skip") o.tail_skip = std::max(0, std::atoi(next("--tail-skip")));
+        else if (a == "--mass-skip") o.mass_skip = std::max(0.0, std::atof(next("--mass-skip")));
         else if (a == "--spec-min-p" || a == "--spec-draft-p-min") {
             // (--spec-draft-p-min is llama.cpp's --draft-p-min name for the same gate: the minimum selector
             //  confidence a DFlash2 draft needs to be kept, and the MTP's per-draft probability floor)
@@ -5112,6 +5121,10 @@ int main(int argc, char** argv) {
     // --tail-skip: the flag, or STRATA_TAIL_SKIP so an A/B can switch it without editing the config.
     if (o.tail_skip <= 0) {
         if (const char* ts = std::getenv("STRATA_TAIL_SKIP")) o.tail_skip = std::max(0, std::atoi(ts));
+    }
+    // --mass-skip: the flag, or MNTQ_MASS_SKIP so an A/B can switch it without editing the config.
+    if (o.mass_skip <= 0) {
+        if (const char* ms = std::getenv("MNTQ_MASS_SKIP")) o.mass_skip = std::max(0.0, std::atof(ms));
     }
     // ---- the ARCHITECTURE, read before anything qwen4exp-shaped.    //
     // Two checks below this point assume the model is qwen4exp BEFORE either looks at it: `--native` is
@@ -8429,6 +8442,7 @@ int main(int argc, char** argv) {
         drive.d.plan = ver.plan_sink();
         drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
         drive.d.tail_skip = o.tail_skip;
+        drive.d.mass_skip = (float) o.mass_skip;
         if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         cudaStream_t adapt_stream = nullptr;
         if (cudaStreamCreateWithFlags(&adapt_stream, cudaStreamNonBlocking) != cudaSuccess) {
@@ -10851,6 +10865,7 @@ int main(int argc, char** argv) {
         if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;
         if (drive.d.pcie_num > 256) drive.d.pcie_num = 256;
         drive.d.tail_skip = o.tail_skip;
+        drive.d.mass_skip = (float) o.mass_skip;
         const int64_t pcie0 = drive.d.pcie_experts;
         if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         int64_t swaps_total = 0;
@@ -11525,6 +11540,12 @@ int main(int argc, char** argv) {
                         (long long) drive.d.tail_dropped, (long long) drive.d.tail_picks,
                         drive.d.tail_picks ? 100.0 * (double) drive.d.tail_dropped / (double) drive.d.tail_picks : 0.0,
                         drive.d.tail_skip);
+        if (rounds > 0 && drive.d.mass_picks > 0)
+            std::printf("%-24s %lld of %lld CPU expert picks dropped (%.1f%%, weight < %.3g, %.2f%% of router mass)\n",
+                        "mass skip", (long long) drive.d.mass_dropped, (long long) drive.d.mass_picks,
+                        drive.d.mass_picks ? 100.0 * (double) drive.d.mass_dropped / (double) drive.d.mass_picks : 0.0,
+                        (double) drive.d.mass_skip,
+                        drive.d.mass_seen_weight > 0 ? 100.0 * drive.d.mass_dropped_weight / drive.d.mass_seen_weight : 0.0);
         if (rounds > 0 && drive.d.pcie_num > 0)
             std::printf("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",
                         "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),
