@@ -99,7 +99,7 @@ ladder above is the wider-window comparison.
   stays on the default path.
 * The k/lane order and `warp_sum` tree are unchanged from `native_gu_kernel`, so each column's sum is bitwise
   identical. A/B runs compare the `output :` line hash; all arms matched.
-* Status: compiles and links; verified with B-A-B runs via `C:\tmp3\ab_flags.ps1`.
+* Status: compiles and links; verified with B-A-B runs via `C:\tmp4\ab_flags.ps1`.
 
 ### Measured A/B (RTX 3070, Qwopus 35B A3B, `_p1024.txt`, 64 generated tokens)
 
@@ -116,7 +116,7 @@ Conclusion: the port is output-identical but **performance-neutral within noise*
 short repetitive `tokens_2048.txt` prompt hits EOS after three tokens and produces misleadingly large swings,
 so it is not used for the conclusion. Keep `MNTQ_EXPDEC` opt-in.
 
-Raw logs: `C:\tmp3\_mntq_bench\expdec_ab_p1024_*.txt`, `expdec_ab_final_confirm.txt`.
+Raw logs: `C:\tmp4\_mntq_bench\expdec_ab_p1024_*.txt`, `expdec_ab_final_confirm.txt`.
 
 ## Guarded suffix-lookup window — promoted (`--lookup-max-t`, `MNTQ_LOOKUP_MAX_T`)
 
@@ -147,13 +147,13 @@ The code-edit output hash was `4496D96897A63679` in every arm. The control has t
 baseline arms (`A4A431D54B4238DD`, `3CC1D0E806B35BE9`), so a single mismatch there is not attributable to lookup.
 The control took only 5 lookup windows with narrow `7/8` drafts; its decode rate is neutral within noise.
 
-Baseline: `C:\tmp3\baseline-v175-expdec-mntq.exe`, SHA-256 `EBDE9940A3315B74F1073AAD6DE450088AF80BEEB88F8FC9BC4C27476C2B60AD`.
+Baseline: `C:\tmp4\baseline-v175-expdec-mntq.exe`, SHA-256 `EBDE9940A3315B74F1073AAD6DE450088AF80BEEB88F8FC9BC4C27476C2B60AD`.
 Tested guarded variant: SHA-256 `7403DF95930CA329A74EDF96CF476A103C1F4F7823B5A0C35BFE47F0B9035ABF`
 (historical A/B artifact; not retained in the tree).
-Promoted binary: `C:\tmp3\project-mantiq\build-cuda\Release\mntq.exe`, SHA-256
+Promoted binary: `C:\tmp4\mantiq\build-cuda\Release\mntq.exe`, SHA-256
 `BE196E6FA34DA79C039990D3FFD8869E81DBB8D78B8C5B033C7327634D48B705`.
 
-Raw logs: `C:\tmp3\_mntq_bench\lookup_ab_code3.log`, `lookup_ab_control2.log`; harness `C:\tmp3\lookup_ab.ps1`.
+Raw logs: `C:\tmp4\_mntq_bench\lookup_ab_code3.log`, `lookup_ab_control2.log`; harness `C:\tmp4\lookup_ab.ps1`.
 
 ## Fused 256/8 route + resident plan — `MNTQ_FUSED_ROUTE_PLAN` (inside `STRATA_VERIFY_DEVICE_PLAN`)
 
@@ -258,8 +258,8 @@ exhaustion on this 8 GB / 32 GB box, not the IL path: they happen in both arms, 
 same failures. The harness reduces the expert cache/prompt chunk to fit repeated runs; that changes absolute tok/s
 but is identical in every arm.
 
-Raw logs and harness: `C:\tmp3\mmvq_il_ab.ps1`, `C:\tmp3\_il_ab_final.log`, `C:\tmp3\_il_ab_confirm2.log`,
-`C:\tmp3\_mntq_bench\mmvqil_*.out`.
+Raw logs and harness: `C:\tmp4\mmvq_il_ab.ps1`, `C:\tmp4\_il_ab_final.log`, `C:\tmp4\_il_ab_confirm2.log`,
+`C:\tmp4\_mntq_bench\mmvqil_*.out`.
 
 ## Fast Mode — opt-in Q2_K expert shadow — `MNTQ_SHADOW`
 
@@ -297,7 +297,7 @@ The greedy output was token-for-token identical on this prompt in both runs; the
 fail with `cublasCreate failed` after back-to-back loads on this 32 GB box; the shadow arm loads ~1.9 GiB less
 pinned data and was the only arm to complete in two of the four harness runs.
 
-Harness: `C:\tmp3\shadow_ab.ps1`; logs `C:\tmp3\_shadow_ab_v1.log` .. `_v4.log`, `C:\tmp3\_mntq_bench\shadow_*.out`.
+Harness: `C:\tmp4\shadow_ab.ps1`; logs `C:\tmp4\_shadow_ab_v1.log` .. `_v4.log`, `C:\tmp4\_mntq_bench\shadow_*.out`.
 
 ## B6 MMVQ rows — `MNTQ_B6_MMVQ_ROWS` (opt-in, default off)
 
@@ -314,7 +314,7 @@ Default **off**. A/B on this model (RTX 3070, Qwopus 35B A3B, 128 new tokens, IL
 
 Within noise / slightly worse: Xolotl's +8% was on a dense 27B with 8-token DFlash2 windows, while this engine's
 verify windows are 2–4 tokens and expert traffic dominates. Kept as an opt-in knob for other models.
-Harness: `C:\tmp3\b6_ab.ps1`; log `C:\tmp3\_b6_ab.log`.
+Harness: `C:\tmp4\b6_ab.ps1`; log `C:\tmp4\_b6_ab.log`.
 
 ## Route tail skip - `--tail-skip R`, `STRATA_TAIL_SKIP` (opt-in, default off)
 
@@ -622,9 +622,9 @@ it was blocked by 252 MiB of headroom and a 256-slot floor, not by math.
 ## Tier-1 sm_86 port from upstream Strata (2026-12-21, RTX 3070 A/Bs)
 
 Ports of upstream's sm_86 work (the `rtx30` PR series of 2026-12-15 and the `nv_defaults` sm_86 bitwise
-table), adapted to Mantiq's stripped engines. Bench harness: `C:\tmp3\tier1_bench.py` (deterministic arms:
+table), adapted to Mantiq's stripped engines. Bench harness: `C:\tmp4\tier1_bench.py` (deterministic arms:
 `--adapt-every 0 --expert-cache 4500`, pack-orig UD-IQ1_S, output-token hash compared per arm; logs
-`C:\tmp3\tier1_*.log`). Headline stacked result (all switches on vs all off, 8K prompt, 256 greedy):
+`C:\tmp4\tier1_*.log`). Headline stacked result (all switches on vs all off, 8K prompt, 256 greedy):
 **output 256/256 identical, prefill +6.1% (1622 -> 1717 tok/s), decode +1.7% avg (64.1 -> 65.2 tok/s)**.
 Upstream's larger stacked figure (+10% on a 3060) includes members whose gains Mantiq already had
 (nowait polling, below) or measured neutral here (B6 rows) - the delta above is what is actually new.
@@ -679,8 +679,8 @@ The `plan_lend` serve-site retry is compiled but was not A/B'd through `--serve`
 ## Tier-2 sm_86 ports (2026-12-21, RTX 3070 A/Bs)
 
 Three further upstream sm_86 items, each ported behind its upstream gate and measured before any default
-decision. Harnesses: `C:\tmp3\tier1_bench.py` (modes `il86`, `ev`), `C:\tmp3\tier2_df2_bench.py`; logs
-`C:\tmp3\tier1_*.log` / `tier2_*.log`.
+decision. Harnesses: `C:\tmp4\tier1_bench.py` (modes `il86`, `ev`), `C:\tmp4\tier2_df2_bench.py`; logs
+`C:\tmp4\tier1_*.log` / `tier2_*.log`.
 
 ### 1. IL rows tables for sm_86 - `STRATA_RTX30_Q4=1` (opt-in, upstream gate kept)
 

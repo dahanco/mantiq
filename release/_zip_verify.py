@@ -3,8 +3,8 @@ import os
 import zipfile
 
 for name in ("Mantiq-Portable-CPU", "Mantiq-Portable-CUDA"):
-    root = rf"C:\tmp3\dist\{name}"
-    zpath = rf"C:\tmp3\dist\{name}.zip"
+    root = rf"C:\tmp4\dist\{name}"
+    zpath = rf"C:\tmp4\dist\{name}.zip"
     z = zipfile.ZipFile(zpath)
     entries = z.namelist()
     dirs = [e for e in entries if e.endswith("/")]

@@ -1,10 +1,10 @@
 # SUPERSEDED: the single CUDA download is pack-portable-qwen4.ps1's tree, which carries the canonical engine
 # (build) AND the q4_lite engine (build-q4lite) and therefore serves every CUDA model.  Kept for reference.
 $ErrorActionPreference = 'Stop'
-$src = 'C:\tmp3\project-mantiq'
-$dst = 'C:\tmp3\dist\Mantiq-Portable-CUDA'
+$src = 'C:\tmp4\mantiq'
+$dst = 'C:\tmp4\dist\Mantiq-Portable-CUDA'
 $py  = 'C:\Users\doko\AppData\Local\Programs\Python\Python314'
-$cpuPy = 'C:\tmp3\portable-runtime\python'   # the portable Python both packages ship (interpreter + packages)
+$cpuPy = 'C:\tmp4\portable-runtime\python'   # the portable Python both packages ship (interpreter + packages)
 $cudaBin = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4\bin\x64'
 $archs = @('75','80','86','89')
 $nvcc = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4\bin\nvcc.exe'

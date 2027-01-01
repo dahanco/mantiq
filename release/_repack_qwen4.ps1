@@ -29,4 +29,4 @@ function New-PkgZip($root, $out) {
   [IO.File]::WriteAllText("$out.sha256", "$h  $($zi.Name)`n")
 }
 
-New-PkgZip 'C:\tmp3\dist\Mantiq-Portable-CUDA' 'C:\tmp3\dist\Mantiq-Portable-CUDA.zip'
+New-PkgZip 'C:\tmp4\dist\Mantiq-Portable-CUDA' 'C:\tmp4\dist\Mantiq-Portable-CUDA.zip'

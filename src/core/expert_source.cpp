@@ -957,7 +957,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     const int64_t n = n_tok * k;
     // per entry: -1 CPU, 0 VRAM, 1 PCIe.  Sized by the request: a verify window can route
     // n_tok (<= MAXT) * k entries, far more than the 128 the plan path handles below.
-    std::vector<int32_t> kind((size_t) n, -1);
+    // Plan v0.3 P6 / P2.T10: session-scoped (resized to the request, never past MAXT*k), so the per-layer
+    // dispatch allocates nothing.
+    if (d.kind_multi.size() < (size_t) n) d.kind_multi.resize((size_t) (MAXT * k));
+    int32_t* kind = d.kind_multi.data();
+    for (int64_t i = 0; i < n; ++i) kind[i] = -1;
     if (d.plan != nullptr && n <= 128 && n <= d.plan->cap) {
         int64_t distinct[128], first_of[128];
         int nd = 0, nmiss = 0;
@@ -1075,7 +1079,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (d.remote_count > 0) {
         static thread_local std::string remote_error;
         for (int r = 0; r < d.remote_count; ++r) {
-            if (!d.remote[r]->begin(d.layers, x_f, ids, n_tok, k, kind.data(), d.host_res, remote_error)) {
+            if (!d.remote[r]->begin(d.layers, x_f, ids, n_tok, k, kind, d.host_res, remote_error)) {
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
             for (int64_t i = 0; i < n; ++i) if (d.remote[r]->owns(i)) kind[i] = 2;

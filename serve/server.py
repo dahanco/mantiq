@@ -55,7 +55,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve import ds4_vision, gpu_map, loop_guard, memory_tiers, mm3_vision, model_add, model_api, model_pull, models, savings, sessioncache, tier_alloc  # noqa: E402
+from serve import ds4_vision, gpu_map, loop_guard, memory_tiers, mm3_vision, model_add, model_api, model_pull, models, savings, sessioncache, tier_alloc, web_search  # noqa: E402
 
 ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision)   # the engines that run their vision tower themselves
 from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, ChatTemplate, Event, OutputParser,  # noqa: E402
@@ -3645,6 +3645,7 @@ class Service:
         self.started_at = time.time()
         self.status_lock = threading.Lock()
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
+        self.web_search_keys = {}                        # the run config's web_search provider keys (serve/web_search.py); env keys still apply
         self._task_seq = itertools.count(1)              # llama.cpp's `task N` for the slot log lines
         self.log_style = (os.environ.get("MNTQ_LOG_STYLE") or "mntq").strip().lower()
         self.config_path = None                          # the run config (a context change is saved into it)
@@ -4247,6 +4248,44 @@ class Service:
             saved = True
         print(f"[mntq] thinking budget: {n or 'no limit'}" + (" (saved)" if saved else ""), flush=True)
         return {"budget": n, "supported": True, "saved": saved}
+
+    def web_search_info(self) -> dict:
+        """Settings › Tools › Web Search: the effective provider settings (serve/web_search.py), and whether
+        they can be saved into the run config (this server runs one)."""
+        eff = web_search.provider_settings(getattr(self, "web_search_keys", None))
+        return {"searxng_url": eff["searxng_url"], "provider": eff["provider"],
+                "fetch_pages": eff["fetch_pages"], "saved": bool(self.config_path)}
+
+    def set_web_search(self, patch) -> dict:
+        """The dashboard's Web Search settings (SearXNG URL, provider, read-top-pages): validated by
+        web_search.settings_from_config, applied at once (the next request reads them) and saved into the run
+        config's "web_search" block when there is one.  API keys are not accepted here - they stay in the
+        environment or the config file itself."""
+        if not isinstance(patch, dict):
+            raise ValueError("web search settings must be an object")
+        keep = ("searxng_url", "provider", "fetch_pages")
+        cleaned = {k: v for k, v in web_search.settings_from_config({"web_search": patch}).items() if k in keep}
+        if "searxng_url" in patch and "searxng_url" not in cleaned:
+            raise ValueError(f"SearXNG URL {patch.get('searxng_url')!r} is not an http(s) URL")
+        if "provider" in patch and "provider" not in cleaned:
+            raise ValueError(f"unknown web search provider {patch.get('provider')!r}")
+        if not cleaned:
+            raise ValueError("nothing to save: give a searxng_url, a provider, or fetch_pages")
+        merged = {**(getattr(self, "web_search_keys", None) or {}), **cleaned}
+        self.web_search_keys = merged
+        saved = False
+        if self.config_path:
+            p = Path(self.config_path)
+            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
+            cfg.setdefault("web_search", {}).update(cleaned)
+            tmp = p.with_name(p.name + ".tmp")
+            tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+            os.replace(tmp, p)
+            saved = True
+        info = self.web_search_info()
+        print(f"[mntq] web search: provider={info['provider']}, SearXNG at {info['searxng_url']}, "
+              f"reading top pages {'on' if info['fetch_pages'] else 'off'}" + (" (saved)" if saved else ""), flush=True)
+        return {**info, "saved": saved}
 
     def port_info(self) -> dict:
         """The dashboard's Port: where the server listens, and whether a new port can apply at once (mntq.py started
@@ -7470,7 +7509,7 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
 
 # ------------------------------------------------------------------------------------------------ MCP tool loop
 def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
-                 mcp_names):
+                 mcp_names, search=False, search_keys=None):
     """Service.run with the MCP tools executed here: the model writes a call to an MCP tool, the server runs it, adds
     the call and its result to the conversation and lets the model continue - up to `max_rounds` times.  Yields what
     Service.run yields (text, thinking, the request's own tool calls) plus ("mcp", {...}) for the tool activity, and
@@ -7478,9 +7517,12 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
 
     `mcp_names`: the MCP tools this request offered; any other call is one of the request's own tools and ends the
     turn as always (the client answers it).  MCP calls written in the same answer are then not run (their results
-    could not reach the model before the client's)."""
-    max_rounds = int(hub.settings["max_rounds"])
-    total, rounds, done = 0, 0, None
+    could not reach the model before the client's).
+
+    `search`: this request also offered serve/web_search.py's `web_search` tool (the web app's toggle), executed
+    here the same way - `hub` may be None then.  Its rounds are capped at web_search.MAX_TOOL_ROUNDS."""
+    max_rounds = int(hub.settings["max_rounds"]) if hub is not None else web_search.MAX_TOOL_ROUNDS
+    total, rounds, search_rounds, done = 0, 0, 0, None
     messages = list(messages)
     while True:
         text, reasoning, calls, own_calls = [], [], [], 0
@@ -7508,6 +7550,12 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         if run_them and rounds >= max_rounds:
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
             run_them = False
+        if run_them and search and any(c.name == web_search.TOOL_NAME for c in calls):
+            if search_rounds >= web_search.MAX_TOOL_ROUNDS:   # its own tighter cap: each round adds prompt text
+                yield "mcp", {"event": "limit", "max_rounds": web_search.MAX_TOOL_ROUNDS}
+                run_them = False
+            else:
+                search_rounds += 1
         if not run_them:
             for c in calls:                              # announced, never run: close them in the client's view
                 yield "mcp", {"event": "result", "id": c.id, "ok": False, "skipped": True, "text": "not run",
@@ -7516,16 +7564,24 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         rounds += 1
         results = []
         for c in calls:
-            s, tool = hub.routes().get(c.name, (None, c.name))
-            yield "mcp", {"event": "call", "id": c.id, "name": c.name, "server": s.name if s else None,
+            mine = search and c.name == web_search.TOOL_NAME
+            if mine:
+                server_name, tool = "web", web_search.TOOL_NAME
+            elif hub is not None:
+                s, tool = hub.routes().get(c.name, (None, c.name))
+                server_name = s.name if s else None
+            else:
+                server_name, tool = None, c.name
+            yield "mcp", {"event": "call", "id": c.id, "name": c.name, "server": server_name,
                           "tool": tool, "arguments": c.arguments, "round": rounds}
             # The call runs on a thread while this generator keeps yielding heartbeats: they reach the client as
             # keep-alives, which is how a client that went away (the web app's Stop) is noticed during a slow tool.
             box = {}
 
-            def work(c=c, box=box):
+            def work(c=c, box=box, mine=mine):
                 try:
-                    box["r"] = hub.call(c.name, c.arguments, cancel)
+                    box["r"] = web_search.call_tool(c.arguments, cancel, keys=search_keys) if mine \
+                        else hub.call(c.name, c.arguments, cancel)
                 except McpCancelled:
                     box["cancelled"] = True
             worker = threading.Thread(target=work, daemon=True)
@@ -7566,6 +7622,70 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         sampling["_think_req"] = kw.get("_think_req")
         sampling["_act_suffix"] = kw.get("_act_suffix")
     yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids)}
+
+
+def run_with_web_search(svc: Service, req: dict, messages, tools, kw, max_new, max_req, cancel, hub, mcp_names,
+                        search_keys=None, expose_tool=True):
+    """The web app's Web Search toggle (`"web_search": true`), as a run generator for openai_chunks: announces
+    the search ("Searching the web…" in the page, as a running web_search tool block), searches on a worker
+    thread while heartbeats flow, injects the capped snippets into the latest user message, prepares that
+    prompt and hands over to run_with_mcp - which also executes any web_search call the model then writes
+    itself.  So a model with native tool calling gets the tool, and every model gets the prefetch below as the
+    universal fallback.  A failed search injects nothing and the answer runs as it would have without it."""
+    query = web_search.query_from_messages(messages)
+    sid = "web_search_" + uuid.uuid4().hex[:12]
+    yield "mcp", {"event": "searching", "id": sid, "name": web_search.TOOL_NAME, "server": "web",
+                  "tool": web_search.TOOL_NAME, "arguments": {"query": query} if query else {}}
+    started, results, truncated = time.monotonic(), [], False
+    if query and not cancel.is_set():
+        box = {}
+
+        def work():
+            try:
+                box["results"] = web_search.search(query, keys=search_keys)
+            except Exception:                                # noqa: BLE001 - search() never raises by contract; belt and braces
+                box["results"] = []
+
+        worker = threading.Thread(target=work, daemon=True)
+        worker.start()
+        try:
+            while worker.is_alive():
+                worker.join(1.0)
+                if cancel.is_set():
+                    break                                    # (abandoned: the daemon search finishes unseen)
+                if worker.is_alive():
+                    yield "ping", None
+        except GeneratorExit:
+            cancel.set()                                     # the client is gone: stop before preparing anything
+            raise
+        results = box.get("results") or []
+    ms = int((time.monotonic() - started) * 1000)
+    if cancel.is_set():
+        yield "mcp", {"event": "result", "id": sid, "ok": False, "text": "error: stopped", "chars": 0,
+                      "truncated": False, "ms": ms}
+        yield "done", {"finish": "cancel", "completion_tokens": 0, "prompt_tokens": 0}
+        return
+    if results:
+        text, truncated = web_search.format_results(results, query)
+        ok = True
+    elif query:
+        text, ok = "error: web search found nothing (offline, or every provider failed)", False
+    else:
+        text, ok = "error: there is no text in the latest message to search for", False
+    print(f"[mntq] web search for {query[:80]!r}: {'ok' if ok else 'no results'}, {len(results)} result(s) in "
+          f"{ms / 1000:.1f} s", flush=True)
+    yield "mcp", {"event": "result", "id": sid, "ok": ok, "text": text, "chars": len(text),
+                  "truncated": truncated, "ms": ms}
+    injected = web_search.inject(messages, results, query)
+    ids, thinking, max_new = svc.prepare(injected, tools, kw, max_new, guard=svc._loop_guard_on(req),
+                                         api=req.get("_api"))
+    if kw.get("_prefill"):                                 # a required call starts the answer (as _openai does)
+        req["_prefill"] = kw["_prefill"]
+    req["_blocked"], req["_think_resume"] = kw.get("_blocked"), kw.get("_think_resume")
+    req["_open"], req["_think_req"], req["_act_suffix"] = kw.get("_open"), kw.get("_think_req"), kw.get("_act_suffix")
+    _debug_req("openai", req, injected, tools, max_new, thinking, len(ids))
+    yield from run_with_mcp(svc, hub, injected, tools, kw, ids, thinking, max_new, max_req, req, cancel,
+                            mcp_names, search=expose_tool, search_keys=search_keys)
 
 
 # ------------------------------------------------------------------------------------------------ OpenAI
@@ -8759,6 +8879,10 @@ def make_handler(svc: Service):
             elif path == "/api/thinking-budget":
                 if self._authorized():
                     self._json(200, svc.think_budget_info())
+            elif path == "/api/web-search":
+                # Settings > Tools > Web Search: the search provider settings (saved into the run config)
+                if self._authorized():
+                    self._json(200, svc.web_search_info())
             elif path == "/api/port":
                 # the dashboard's Port: where the server listens, and whether a new one applies at once
                 if self._authorized():
@@ -8931,6 +9055,18 @@ def make_handler(svc: Service):
                     try:
                         req = json.loads(body or b"{}")
                         out = svc.set_think_budget(req.get("budget") if isinstance(req, dict) else None)
+                    except (TypeError, ValueError, OSError) as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                        return
+                    self._json(200, out)
+                    return
+                if path == "/api/web-search":
+                    body = self._body()
+                    if not self._own_page("the web search settings can be changed"):
+                        return
+                    try:
+                        req = json.loads(body or b"{}")
+                        out = svc.set_web_search(req if isinstance(req, dict) else None)
                     except (TypeError, ValueError, OSError) as e:
                         self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                         return
@@ -9553,6 +9689,7 @@ def make_handler(svc: Service):
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
+            extra = []
             if use_mcp:
                 if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
                     return
@@ -9560,25 +9697,45 @@ def make_handler(svc: Service):
                 extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
                 use_mcp = bool(extra)
                 tools = (tools or []) + extra or None
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req),
-                                                 api=req.get("_api"))
-            if kw.get("_prefill"):                             # a required tool call starts the answer
-                req = {**req, "_prefill": kw["_prefill"]}
-            req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
-            req = {**req, "_think_resume": kw.get("_think_resume")}
-            req = {**req, "_open": kw.get("_open")}             # the partial-reuse seam (Service.generation_open)
-            req = {**req, "_think_req": kw.get("_think_req"),   # a client's numeric thinking budget
-                   "_act_suffix": kw.get("_act_suffix")}        # the harness "act now" note (Service.prepare)
-            _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
+            # the web app's Web Search toggle (serve/web_search.py): a client's own web_search tool wins its name
+            # (the client runs that one itself, so no prefetch either); otherwise the toggle offers the native
+            # tool to the model and run_with_web_search prefetches results into the latest user message.  Off -
+            # the default - is exactly the path below: no search, no extra tool, nothing in the prompt.
+            use_search = req.get("web_search") is True and web_search.TOOL_NAME not in own
+            expose_tool = use_search and req.get("tool_choice") != "none"   # "none" offers no tools, this one included
+            if use_search:
+                if not self._own_page("web search can be used"):   # the server reaches out with the user's prompt
+                    return
+                if expose_tool:
+                    tools = (tools or []) + [web_search.tool_template()]
             cancel = threading.Event()
             escape_thinking = threading.Event() if req.get("strata_resume") is True else None
             if escape_thinking is not None:   # (the web app's "Skip thinking": its job holds this same Event)
                 req["_escape_thinking"] = escape_thinking
             if not (req.get("stream") and req.get("strata_resume") is True):   # (the web app's runs on, by design)
                 watch_client(self, cancel)
-            run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
-                               {t["name"] for t in extra}) if use_mcp else None
-            chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run)
+            if use_search:
+                # prepare() waits until the search lands (run_with_web_search): the page sees "Searching the
+                # web…" before a token is generated, and the prompt it prepares already holds the snippets.
+                loop_names = {t["name"] for t in extra} | ({web_search.TOOL_NAME} if expose_tool else set())
+                run = run_with_web_search(svc, req, messages, tools, kw, max_new, max_req, cancel, svc.mcp,
+                                          loop_names, search_keys=getattr(svc, "web_search_keys", None),
+                                          expose_tool=expose_tool)
+                chunks = openai_chunks(svc, req, [], False, tools, max_new, cancel, run=run)
+            else:
+                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req),
+                                                     api=req.get("_api"))
+                if kw.get("_prefill"):                             # a required tool call starts the answer
+                    req = {**req, "_prefill": kw["_prefill"]}
+                req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
+                req = {**req, "_think_resume": kw.get("_think_resume")}
+                req = {**req, "_open": kw.get("_open")}             # the partial-reuse seam (Service.generation_open)
+                req = {**req, "_think_req": kw.get("_think_req"),   # a client's numeric thinking budget
+                       "_act_suffix": kw.get("_act_suffix")}        # the harness "act now" note (Service.prepare)
+                _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
+                run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
+                                   {t["name"] for t in extra}) if use_mcp else None
+                chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run)
             if not req.get("stream"):
                 return self._json(200, openai_collect(chunks, logprobs=logprobs_asked(req) is not None))
             if req.get("strata_resume") is True:
@@ -10728,6 +10885,13 @@ def main() -> int:
                       ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)
         except (OSError, ValueError):
             svc.shared = {}
+    svc.web_search_keys = web_search.settings_from_config(cfg)   # provider settings by name only (keys never printed)
+    _ws_names = (["SearXNG"] if svc.web_search_keys.get("searxng_url") or os.environ.get("SEARXNG_URL") else []) + \
+        [k.split("_")[0].title() for k in web_search.api_keys(svc.web_search_keys)]
+    if _ws_names:
+        print(f"[mntq] web search providers configured: {', '.join(_ws_names)} "
+              f"(provider={web_search.provider_settings(svc.web_search_keys)['provider']}; "
+              "the Web Search toggle still decides per request)", flush=True)
     if hub is not None:
         import atexit
         svc.mcp = hub

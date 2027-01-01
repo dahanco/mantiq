@@ -122,8 +122,7 @@ function ChatList() {
 }
 
 // ------------------------------------------------------------------ the money the model's own API would have charged
-// (serve/savings.py counts every request's tokens per model; /metrics carries the total, GET /api/savings the rest; the
-// breakdown lives in Settings > Savings)
+// (serve/savings.py counts every request's tokens per model; /metrics carries the total, GET /api/savings the rest)
 export const usd = (v) => (v == null ? "–" : v >= 1000 ? `$${fmt(v)}` : v === 0 || v >= 0.01 ? `$${v.toFixed(2)}` : "< $0.01");
 
 function StatusCard() {

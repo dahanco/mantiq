@@ -32,6 +32,7 @@ export const S = {
   // the chats (chats.js)
   chats: [], current: null, folders: store.get("folders", []), folderOpen: store.get("folders-open", {}),
   busy: null, editIndex: null, attachments: [], draft: "", hint: "",
+  webSearch: store.get("web-search", false) === true,   // the composer's Web Search toggle: off unless turned on here, kept in this browser
   ctx: {tokens: null, approx: false, why: ""},
 };
 
@@ -53,6 +54,12 @@ export function useStore() {
   return S;
 }
 export const set = (patch) => { Object.assign(S, patch); emit(); };
+// the Web Search toggle (chat-view.js): persisted in this browser, off by default; chats.js sends it per request
+export function setWebSearch(on) {
+  S.webSearch = !!on;
+  store.set("web-search", S.webSearch);
+  emit();
+}
 
 // ------------------------------------------------------------------ toasts
 let toastId = 0;

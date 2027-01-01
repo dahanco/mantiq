@@ -1,8 +1,8 @@
 $ErrorActionPreference = 'Stop'
-$src = 'C:\tmp3\project-mantiq'
-$dst = 'C:\tmp3\dist\Mantiq-Portable-CPU'
+$src = 'C:\tmp4\mantiq'
+$dst = 'C:\tmp4\dist\Mantiq-Portable-CPU'
 $py  = 'C:\Users\doko\AppData\Local\Programs\Python\Python314'
-$runtime = 'C:\tmp3\portable-runtime\python'   # the portable Python both packages ship (interpreter + packages)
+$runtime = 'C:\tmp4\portable-runtime\python'   # the portable Python both packages ship (interpreter + packages)
 
 if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
 New-Item -ItemType Directory -Path $dst | Out-Null

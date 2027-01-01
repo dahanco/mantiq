@@ -1,0 +1,7 @@
+# Local SearXNG runtime: the virtual environment, the sparse source clone (its
+# utils/templates/etc/*socket files cannot even be checked out on Windows/NTFS),
+# and settings.yml, which carries this machine's random secret_key.
+.venv/
+src/
+settings.yml
+__pycache__/

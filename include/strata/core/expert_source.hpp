@@ -270,6 +270,9 @@ struct ExpertDispatch {
     std::vector<uint8_t> nact_multi;
     std::vector<strata::kernels::cpu::ExpertJobMulti> jobs_multi;
     std::vector<int16_t> job_of;
+    /// Plan v0.3 P6: per routed entry (-1 CPU, 0 VRAM, 1 PCIe, 2 remote).  A session member like the rest of
+    /// this struct so the per-layer dispatch allocates nothing (P2.T10).
+    std::vector<int32_t> kind_multi;
     /// Plan v0.3 P6: the verify window's GPU plan (VRAM hits + the PCIe share of the misses); `pcie_num`/256 of
     /// each layer's distinct missed experts (the last ones in routing order) are read by the GPU over PCIe.
     GpuPlanSink* plan = nullptr;

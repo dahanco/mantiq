@@ -1,8 +1,8 @@
 # Mantiq release checklist
 
 The scripts in this directory are the exact ones used to build the 1.8.2 portable packages. They are kept in git so
-the release is reviewable. They currently assume the checkout is `C:\tmp3\project-mantiq`, the portable Python runtime
-is `C:\tmp3\portable-runtime\python`, and the output tree is `C:\tmp3\dist`; change those three paths at the top of the
+the release is reviewable. They currently assume the checkout is `C:\tmp4\mantiq`, the portable Python runtime
+is `C:\tmp4\portable-runtime\python`, and the output tree is `C:\tmp4\dist`; change those three paths at the top of the
 scripts if the checkout moves.
 
 ## Steps
@@ -17,7 +17,7 @@ scripts if the checkout moves.
    compile or fetch the encoder.  Without `STRATA_PORTABLE` the encoder links the VC++ runtime and OpenMP, which a
    target PC may not have.
 3. `powershell -File release\pack-portable-cpu.ps1` and `...\pack-portable-qwen4.ps1` - copy sources, engines, and
-   the portable Python into `C:\tmp3\dist\Mantiq-Portable-CPU` and `...\Mantiq-Portable-CUDA` and write the
+   the portable Python into `C:\tmp4\dist\Mantiq-Portable-CPU` and `...\Mantiq-Portable-CUDA` and write the
    `MNTQ-BUILD.json` stamps.  `pack-portable-qwen4.ps1` builds the one CUDA tree: `build\mntq.exe` (q4_lite), plus
    the prebuilt vision encoder `build-vision\bin\mntq-vision.exe` and its stamp (step 2b).
 4. `powershell -File release\_repack.ps1` (CPU) and `...\_repack_qwen4.ps1` (CUDA) - zip both trees and write

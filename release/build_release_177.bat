@@ -5,7 +5,7 @@ setlocal
 call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul
 if errorlevel 1 ( echo vcvars64 failed & exit /b 1 )
 set "CMAKE=C:\Program Files\CMake\bin\cmake.exe"
-set "SRC=C:\tmp3\project-mantiq"
+set "SRC=C:\tmp4\mantiq"
 set "LLAMA=%SRC%\third_party\llama.cpp"
 
 for %%D in (build-cuda build-cpu-portable) do (

@@ -7,7 +7,7 @@ rem The main sm_86 build (build-mntq.bat) is rebuilt LAST, after packing, since 
 setlocal
 call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul
 if errorlevel 1 ( echo vcvars64 failed & exit /b 1 )
-set "SRC=C:\tmp3\project-mantiq"
+set "SRC=C:\tmp4\mantiq"
 
 echo === [1/2] CUDA q4lite portable (build-q4lite-portable.bat: configure + build into build\) ===
 call "%SRC%\build-q4lite-portable.bat"

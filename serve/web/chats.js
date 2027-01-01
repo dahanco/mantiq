@@ -325,7 +325,12 @@ function onTool(m, x) {
   if (!t) { t = {id: x.id, name: x.name, at: m.text.length, rat: m.reasoning.length, state: "writing"}; m.tools.push(t); }
   if (x.event === "call") {
     Object.assign(t, {name: x.name, server: x.server, tool: x.tool, arguments: x.arguments, round: x.round, state: "running"});
+  } else if (x.event === "searching") {   // the Web Search toggle's prefetch, before any token: say so under the box too
+    Object.assign(t, {name: x.name, server: x.server, tool: x.tool, arguments: x.arguments, state: "running"});
+    m.searching = true;
+    setHint("Searching the web…");
   } else if (x.event === "result") {
+    if (m.searching) { m.searching = false; setHint(""); }
     Object.assign(t, {result: x.text, ok: x.ok, chars: x.chars, truncated: x.truncated, ms: x.ms,
                       state: x.skipped ? "skipped" : x.ok ? "done" : "error"});
   }
@@ -362,7 +367,7 @@ export async function answer(resumeJob = null) {
   if (resumeJob) {
     m = messages[messages.length - 1];
     Object.assign(m, {text: "", reasoning: "", tools: [], error: undefined, meta: undefined, stopped: undefined,
-                      escapingThinking: undefined});
+                      escapingThinking: undefined, searching: undefined});
   } else {
     m = {id: uid(), role: "assistant", text: "", reasoning: "", time: Date.now()};
     messages.push(m);
@@ -388,6 +393,7 @@ export async function answer(resumeJob = null) {
     if (P.seed) body.seed = +P.seed;
     if (P.max) body.max_tokens = +P.max;
     if (mcpOn()) body.strata_mcp = true;           // this server may run MCP tools for it
+    body.web_search = !!S.webSearch;               // the composer's Web Search toggle (off by default: no search, no tool in the prompt)
     // the server keeps the answer running if this connection drops (a phone's screen sleeping mid-answer, or a reload):
     // the page reconnects to it by id and carries on from the last chunk it read (strata_resume)
     body.strata_resume = true;
@@ -520,6 +526,7 @@ export async function answer(resumeJob = null) {
   for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
   m.meta = answerMeta(m, n, firstAt ? (performance.now() - firstAt) / 1000 : 0);
   delete m.escapingThinking;                       // (a transient of this stream, never the saved chat's)
+  delete m.searching;                              // (the Web Search prefetch's status, the same)
   if (keep) m.lost = true;                         // (pending and its id stay: resumePending(true) takes it up later)
   else { delete m.pending; delete m.job; delete m.lost; }
   if (m._md) m._md = null;

@@ -27,7 +27,9 @@ ARM = platform.machine().lower() in ("aarch64", "arm64")
 LLAMA_CPP_COMMIT = "3cf03257f219afbe7334045ff7c6a06ac68c627d"
 LLAMA_CPP_ZIP = f"https://github.com/ggml-org/llama.cpp/archive/{LLAMA_CPP_COMMIT}.zip"
 
-PY_PACKAGES = ["numpy", "jinja2", "regex", "pyyaml", "tqdm", "requests", "cmake", "ninja", "pillow", "psutil", "jsonschema>=4.18,<5"]
+# ddgs (serve/web_search.py's optional search provider) is installed here when available, but deliberately not
+# in PACKAGE_MODULES: a portable build without it still searches via the standard library, so no start waits on it.
+PY_PACKAGES = ["numpy", "jinja2", "regex", "pyyaml", "tqdm", "requests", "cmake", "ninja", "pillow", "psutil", "jsonschema>=4.18,<5", "ddgs"]
 
 
 # ------------------------------------------------------------------------------------------------ output

@@ -3,7 +3,7 @@
 // greeting: the model that answers it and ideas to start from.
 import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
 import {SPRITE, api, coarse, ctxfmt, esc, fmt, headers, isPhone, modelName, modelShort, timeStr, tokfmt} from "./lib.js";
-import {LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles, toast} from "./state.js";
+import {LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, setWebSearch, thinkPill, thinkTitles, toast} from "./state.js";
 import {mcpOn, speculationView} from "./server.js";
 import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, escapeThinking, focusInput, newChat, painters,
         regenerate, removeAttachment, scrollDown, send, setThinking, stopAnswer, thinkingOf,
@@ -549,6 +549,12 @@ function Composer({center}) {
             aria-label=${`Thinking: ${lv.name}. Change it`} title="How long the model thinks" onClick=${() => setThink(!think)}>
             <${Gauge} level=${level}/><span>${lv.name}</span></button>
         </span>
+        <button type="button" class=${`icon-btn icon-btn--round web-search-btn${S.webSearch ? " is-on" : ""}`}
+          aria-label=${S.webSearch ? "Web search on: answers may use the web. Turn it off" : "Web search off. Turn it on to search the web for each answer"}
+          aria-pressed=${String(!!S.webSearch)}
+          title=${S.webSearch ? "Web search is on: the latest message is searched first (top results, with sources)"
+                               : "Web search: search the web for each answer (off by default)"}
+          onClick=${() => setWebSearch(!S.webSearch)}><${Icon} name="globe"/></button>
         <span class="anchor mic-anchor" ref=${popWrap}>
           <button type="button" class=${`icon-btn icon-btn--round mic-btn${mic === "recording" ? " is-recording" : ""}`}
             aria-label=${mic === "recording" ? "Stop recording" : "Voice input"} aria-haspopup=${mic === "downloading" ? "dialog" : null}
@@ -585,6 +591,8 @@ function Composer({center}) {
 function note() {
   if (S.hint) return S.hint;
   if (S.busy && S.busy.chat !== S.current) return "An answer is being written in another chat.";
+  if (S.webSearch) return "Web search is on: your latest message is sent to a search provider for each answer. " +
+                          (S.health.mcp_tools && mcpOn() ? "MCP tools you turned on may also reach the web." : "Nothing else leaves this machine.");
   return S.health.mcp_tools && mcpOn() ? "Runs on this machine. Nothing leaves it, unless an MCP tool you turned on reaches the web."
                                        : "Runs on this machine. Nothing leaves it.";
 }

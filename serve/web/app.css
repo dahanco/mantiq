@@ -245,6 +245,10 @@
 .send:disabled { background: var(--st-surface-3); color: var(--st-ink-muted); }
 .send svg { width: 20px; height: 20px; }
 .mic-btn.is-recording { color: var(--st-danger); animation: pulse 1s ease-in-out infinite; }
+/* the Web Search toggle (chat-view.js): dim while off, lit with the accent tint while on - it stays put either way */
+.web-search-btn.is-on { color: var(--st-accent-text); background: var(--st-accent-tint); }
+.web-search-btn.is-on:hover { color: var(--st-accent-text); background: color-mix(in srgb, var(--st-accent-tint) 80%, var(--st-surface-3)); }
+.web-search-btn:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 2px; }
 /* the voice-model popover: anchored above the mic button, caret pointing at its centre */
 .mic-pop { position: absolute; bottom: calc(100% + 10px); right: -10px; z-index: 70; width: 240px; max-width: calc(100vw - 24px);
            display: flex; flex-direction: column; gap: 1px; padding: 6px; border-radius: 14px; background: var(--st-surface);

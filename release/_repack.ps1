@@ -30,6 +30,6 @@ function New-PkgZip($root, $out) {
   [IO.File]::WriteAllText("$out.sha256", "$h  $($zi.Name)`n")
 }
 
-New-PkgZip 'C:\tmp3\dist\Mantiq-Portable-CPU'    'C:\tmp3\dist\Mantiq-Portable-CPU.zip'
+New-PkgZip 'C:\tmp4\dist\Mantiq-Portable-CPU'    'C:\tmp4\dist\Mantiq-Portable-CPU.zip'
 # (the one CUDA download carries the single q4_lite engine in build/, serving Qwen4 and qwen35moe.
 #  `_repack_qwen4.ps1` packs it as Mantiq-Portable-CUDA.zip; no separate CUDA zip is built.)
