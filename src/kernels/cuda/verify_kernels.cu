@@ -6,6 +6,9 @@
 
 #include <cuda_runtime.h>
 
+#include "strata/kernels/f16_bits.hpp"
+
+#include <cfloat>
 #include <cstdio>
 #include <cstdlib>
 
@@ -265,6 +268,198 @@ __global__ void __launch_bounds__(S) gdn_out_norm_multi_kernel(const float* __re
     const float zz = z[(size_t) t * h_v * S + head * S + col];
     const float g = 1.0f / (1.0f + __expf(-zz));
     y[at] = oc * rsqrtf(ss / (float) S + eps) * gamma[col] * (silu_gate ? zz * g : g);
+}
+
+// ---- tree verification: one node's conv / recurrence step along its own ancestor chain (see the header).
+__device__ __forceinline__ int tree_path(const int32_t* __restrict__ parent, int node, int* path) {
+    int len = 0;
+    for (int n = node; n >= 0 && len < 32; n = parent[n]) path[len++] = n;
+    for (int i = 0, j = len - 1; i < j; ++i, --j) { const int t = path[i]; path[i] = path[j]; path[j] = t; }
+    return len;
+}
+
+__global__ void __launch_bounds__(S) gdn_conv_tree_node_kernel(const float* __restrict__ hist,
+                                                               const float* __restrict__ qkv,
+                                                               const float* __restrict__ w, float* __restrict__ h,
+                                                               int C, int qk_heads, float eps,
+                                                               const int32_t* __restrict__ parent, int node) {
+    __shared__ float part[S / 32];
+    const int c = blockIdx.x * S + threadIdx.x;
+    const int p1 = parent[node];
+    const int p2 = p1 >= 0 ? parent[p1] : -1;
+    const int p3 = p2 >= 0 ? parent[p2] : -1;
+    // the window [x_{t-3}, x_{t-2}, x_{t-1}]: ancestors where the path has them, the committed history before it
+    float v0, v1, v2;
+    if (p3 >= 0) v0 = qkv[(size_t) p3 * C + c];
+    else if (p2 >= 0) v0 = hist[c * 3 + 2];
+    else if (p1 >= 0) v0 = hist[c * 3 + 1];
+    else v0 = hist[c * 3 + 0];
+    if (p2 >= 0) v1 = qkv[(size_t) p2 * C + c];
+    else if (p1 >= 0) v1 = hist[c * 3 + 2];
+    else v1 = hist[c * 3 + 1];
+    if (p1 >= 0) v2 = qkv[(size_t) p1 * C + c];
+    else v2 = hist[c * 3 + 2];
+    const float x = qkv[(size_t) node * C + c];
+    float sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
+    float y = sum / (1.0f + __expf(-sum));
+    if ((int) blockIdx.x < qk_heads) {
+        float sq = y * y;
+        for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+        if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
+        __syncthreads();
+        const float ss = part[0] + part[1] + part[2] + part[3];
+        y *= rsqrtf(ss + eps);
+    }
+    h[(size_t) node * C + c] = y;
+}
+
+__global__ void __launch_bounds__(S * RG) gdn_step_tree_node_kernel(const float* __restrict__ state,
+                                                                   const float* __restrict__ hbuf, int C,
+                                                                   const float* __restrict__ gate,
+                                                                   const float* __restrict__ beta,
+                                                                   const float* __restrict__ z,
+                                                                   const float* __restrict__ gamma, float eps,
+                                                                   float* __restrict__ y_node, int h_k, int h_v,
+                                                                   const int32_t* __restrict__ parent, int node,
+                                                                   bool silu_gate) {
+    __shared__ float sk[S], sq[S];
+    __shared__ float red[RG][S];
+    __shared__ float wsum[S * RG / 32];
+    const int head = blockIdx.x;
+    const int col = threadIdx.x;
+    const int rg = threadIdx.y;
+    const int tid = rg * S + col;
+    const int qh = head % h_k;
+    const int qk = S * h_k;
+    const int value_dim = S * h_v;
+    int path[32];
+    const int len = tree_path(parent, node, path);
+    float s[RPG];
+    float* base = const_cast<float*>(state) + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    for (int pi = 0; pi < len; ++pi) {
+        const int t = path[pi];
+        const bool last = pi == len - 1;
+        const float* ht = hbuf + (size_t) t * C;
+        __syncthreads();
+        if (tid < S) { sk[tid] = ht[qk + qh * S + tid]; sq[tid] = ht[qh * S + tid]; }
+        __syncthreads();
+        const float g = __expf(gate[(size_t) t * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+        red[rg][col] = kv;
+        __syncthreads();
+        const float kv_col = red[0][col] + red[1][col] + red[2][col] + red[3][col];
+        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[rg * RPG + r], o);
+        }
+        __syncthreads();
+        red[rg][col] = o;
+        __syncthreads();
+        if (!last) continue;   // a replayed ancestor: its state update is needed, its output is not
+        float oc = 0.0f, sq_part = 0.0f;
+        if (rg == 0) {
+            oc = (red[0][col] + red[1][col] + red[2][col] + red[3][col]) * rsqrtf((float) S);
+            sq_part = oc * oc;
+        }
+        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+        if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
+        __syncthreads();
+        if (rg == 0) {
+            const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+            const float scale = rsqrtf(ss / (float) S + eps);
+            const float zz = z[(size_t) t * value_dim + head * S + col];
+            const float g2 = 1.0f / (1.0f + __expf(-zz));
+            y_node[(size_t) head * S + col] = oc * scale * gamma[col] * (silu_gate ? zz * g2 : g2);
+        }
+    }
+}
+
+__global__ void tree_hist_set_kernel(float* __restrict__ hist_all, const float* __restrict__ hist_root,
+                                     const int32_t* __restrict__ parent, int node, int64_t hs) {
+    const int p = parent[node];
+    const float* src = p >= 0 ? hist_all + (size_t) p * hs : hist_root;
+    float* dst = hist_all + (size_t) node * hs;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < hs; i += (int64_t) gridDim.x * blockDim.x)
+        dst[i] = src[i];
+}
+
+// One block per (node, query head): thread d owns dimension d (hd <= blockDim.x here: 256).  Online softmax
+// over the ancestor chain (root first, matching a linear window's accumulation order along the path).
+__global__ void __launch_bounds__(256) tree_attn_kernel(const float* __restrict__ q, const float* __restrict__ k,
+                                                       const float* __restrict__ v, const int32_t* __restrict__ parent,
+                                                       int n_head, int n_kv, int hd, float* __restrict__ attn,
+                                                       float* __restrict__ ml) {
+    __shared__ int anc[32];
+    __shared__ float sred[256];
+    const int node = blockIdx.x / n_head;
+    const int head = blockIdx.x % n_head;
+    const int kvh = head / (n_head / n_kv);
+    const int d = threadIdx.x;
+    int len = 0;
+    if (d == 0) len = tree_path(parent, node, anc);
+    __syncthreads();
+    // tree_path ran on thread 0 only; every thread needs len
+    __shared__ int slen;
+    if (d == 0) slen = len;
+    __syncthreads();
+    len = slen;
+    const float scale = rsqrtf((float) hd);
+    const float qv = d < hd ? q[((size_t) node * n_head + head) * hd + d] : 0.0f;
+    float m = -FLT_MAX, l = 0.0f, acc = 0.0f;
+    for (int i = 0; i < len; ++i) {
+        const int a = anc[i];
+        // through the pool's FP16 rounding: linear attention reads these rows back from the fp16 pool,
+        // so the intra-tree scores must see the same values (bare fp32 here cost ~1e-3 at the first QSA)
+        const float kv = d < hd ? f32_from_f16(f16_from_f32(k[((size_t) a * n_kv + kvh) * hd + d])) : 0.0f;
+        sred[d] = qv * kv;
+        __syncthreads();
+#pragma unroll
+        for (int off = 128; off > 0; off >>= 1) {
+            if (d < (unsigned) off) sred[d] += sred[d + off];
+            __syncthreads();
+        }
+        const float sc = sred[0] * scale;
+        const float nm = fmaxf(m, sc);
+        const float w_old = m == -FLT_MAX ? 0.0f : __expf(m - nm);
+        const float w_new = __expf(sc - nm);
+        const float vv = d < hd ? f32_from_f16(f16_from_f32(v[((size_t) a * n_kv + kvh) * hd + d])) : 0.0f;
+        l = l * w_old + w_new;
+        acc = acc * w_old + w_new * vv;
+        m = nm;
+        __syncthreads();
+    }
+    if (d < hd) attn[((size_t) node * n_head + head) * hd + d] = l > 0.0f ? acc / l : 0.0f;
+    if (d == 0) {
+        ml[((size_t) node * n_head + head) * 2 + 0] = m;
+        ml[((size_t) node * n_head + head) * 2 + 1] = l;
+    }
+}
+
+__global__ void __launch_bounds__(256) tree_attn_merge_kernel(const float* __restrict__ attn_prior,
+                                                             const float* __restrict__ ml_prior,
+                                                             const float* __restrict__ attn_tree,
+                                                             const float* __restrict__ ml_tree, int hd,
+                                                             float* __restrict__ out) {
+    const int i = blockIdx.x;   // (query, head)
+    const int d = threadIdx.x;
+    if (d >= hd) return;
+    const float mp = ml_prior[(size_t) i * 2 + 0], lp = ml_prior[(size_t) i * 2 + 1];
+    const float mt = ml_tree[(size_t) i * 2 + 0], lt = ml_tree[(size_t) i * 2 + 1];
+    const float M = fmaxf(mp, mt);
+    if (M == -FLT_MAX) { out[(size_t) i * hd + d] = 0.0f; return; }
+    const float wp = lp > 0.0f ? __expf(mp - M) : 0.0f;
+    const float wt = lt > 0.0f ? __expf(mt - M) : 0.0f;
+    const float L = lp * wp + lt * wt;
+    const float num = lp * wp * attn_prior[(size_t) i * hd + d] + lt * wt * attn_tree[(size_t) i * hd + d];
+    out[(size_t) i * hd + d] = L > 0.0f ? num / L : 0.0f;
 }
 
 __global__ void embedding_gather_dev_kernel(const uint8_t* __restrict__ codes, const float* __restrict__ scales,
@@ -527,6 +722,62 @@ void gdn_step_norm_split_multi(float* state, const float* h, int conv_channels, 
         gdn_out_norm_multi_kernel<<<dim3((unsigned) n_out, (unsigned) h_v), S, 0, st>>>(
             z, gamma, eps, y, h_v, silu_gate, t_out_begin);
     check("gdn_out_norm_multi");
+}
+
+void gdn_conv_tree_node(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
+                        int qk_heads, float eps, const int32_t* parent, int node, void* stream) {
+    if (!history || !qkv || !conv_w || !h || !parent || channels % S != 0 || node < 0) {
+        std::fprintf(stderr, "gdn_conv_tree_node: invalid arguments\n");
+        std::exit(1);
+    }
+    gdn_conv_tree_node_kernel<<<(unsigned) (channels / S), S, 0, (cudaStream_t) stream>>>(
+        history, qkv, conv_w, h, channels, qk_heads, eps, parent, node);
+    check("gdn_conv_tree_node");
+}
+
+void gdn_step_tree_node(const float* state, const float* h, int conv_channels, const float* gate, const float* beta,
+                        const float* z, const float* gamma, float eps, float* y_node, int h_k, int h_v,
+                        const int32_t* parent, int node, bool silu_gate, void* stream) {
+    if (!state || !h || !gate || !beta || !z || !gamma || !y_node || !parent || h_k <= 0 || h_v % h_k || node < 0) {
+        std::fprintf(stderr, "gdn_step_tree_node: invalid arguments\n");
+        std::exit(1);
+    }
+    gdn_step_tree_node_kernel<<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(
+        state, h, conv_channels, gate, beta, z, gamma, eps, y_node, h_k, h_v, parent, node, silu_gate);
+    check("gdn_step_tree_node");
+}
+
+void tree_hist_set(float* hist_all, const float* hist_root, const int32_t* parent, int node, int64_t hs, void* stream) {
+    if (!hist_all || !hist_root || !parent || node < 0 || hs <= 0) {
+        std::fprintf(stderr, "tree_hist_set: invalid arguments\n");
+        std::exit(1);
+    }
+    tree_hist_set_kernel<<<(unsigned) std::min<int64_t>((hs + 255) / 256, 1024), 256, 0, (cudaStream_t) stream>>>(
+        hist_all, hist_root, parent, node, hs);
+    check("tree_hist_set");
+}
+
+void tree_attn(const float* q, const float* k, const float* v, const int32_t* parent, int n_nodes, int n_head,
+               int n_kv, int hd, float* attn, float* ml, void* stream) {
+    if (!q || !k || !v || !parent || !attn || !ml || n_nodes < 1 || n_head <= 0 || n_kv <= 0 || n_head % n_kv ||
+        hd < 1 || hd > 256) {
+        std::fprintf(stderr, "tree_attn: invalid arguments\n");
+        std::exit(1);
+    }
+    tree_attn_kernel<<<(unsigned) (n_nodes * n_head), 256, 0, (cudaStream_t) stream>>>(
+        q, k, v, parent, n_head, n_kv, hd, attn, ml);
+    check("tree_attn");
+}
+
+void tree_attn_merge(const float* attn_prior, const float* ml_prior, const float* attn_tree, const float* ml_tree,
+                     int n_qheads, int hd, float* out, void* stream) {
+    if (!attn_prior || !ml_prior || !attn_tree || !ml_tree || !out || n_qheads < 1 || hd < 1 || hd > 256) {
+        std::fprintf(stderr, "tree_attn_merge: invalid arguments\n");
+        std::exit(1);
+    }
+    tree_attn_merge_kernel<<<(unsigned) n_qheads, 256, 0, (cudaStream_t) stream>>>(
+        attn_prior, ml_prior, attn_tree, ml_tree, hd, out);
+    check("tree_attn_merge");
 }
 
 namespace {

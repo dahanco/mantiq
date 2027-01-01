@@ -143,6 +143,10 @@ public:
     /// own stream) can launch first and finish after, so their graphs run at the same time.
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
+    /// Tree verification: the head's top-16 candidates (token id, logit) per draft row of the last
+    /// draft()/draft_finish(), [rows][16] with rows <= ndraft_.  The selector's walk already chose the
+    /// linear chain from these; the tree builder branches on the runners-up instead.
+    bool top_candidates(int32_t* toks, float* vals, int rows, std::string& err);
 
     /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
     bool prepare(const float* taps_dev, std::string& err);

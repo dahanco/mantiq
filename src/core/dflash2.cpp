@@ -1784,6 +1784,25 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     return true;
 }
 
+bool Dflash2Drafter::top_candidates(int32_t* toks, float* vals, int rows, std::string& err) {
+    if (rows < 1 || rows > kDrafts || rows > ndraft_ || toks == nullptr || vals == nullptr) {
+        err = "dflash2: top_candidates rows out of range";
+        return false;
+    }
+    const OnDevice on_device(device_);
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = std::string("dflash2 top_candidates: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    constexpr int kTop = 16;   // kernels::kDf2TopK
+    if (cudaMemcpy(toks, toptok_, (size_t) rows * kTop * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(vals, topval_, (size_t) rows * kTop * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        err = std::string("dflash2 top_candidates: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
+}
+
 bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& err) {
     if (!launched_) { err = "dflash2: draft_finish without draft_launch"; return false; }
     launched_ = false;

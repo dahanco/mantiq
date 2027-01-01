@@ -100,6 +100,7 @@
 #include <unordered_map>
 #include <deque>
 #include <functional>
+#include <queue>
 #include <map>
 #include <mutex>
 #include <charconv>
@@ -359,6 +360,13 @@ struct Options {
     /// TAU is not read or computed; the rest are not rescaled.  Mass, not rank: a peaked router sheds its
     /// tail, a flat one sheds nothing.  Resident experts always run.  See ExpertDispatch::mass_skip.
     double mass_skip = 0.0;
+    /// `--tree-verify` (off): DFlash2 rounds verify a best-first TOKEN TREE (branching on the draft head's
+    /// per-depth runners-up) in one window instead of the linear chain - lossless for greedy (the target's
+    /// per-node argmax decides every branch).  CLI loop only; greedy only; FP16 KV only.  See
+    /// Verifier::run_tree and docs/UBTREE_DF2.md.
+    bool tree_verify = false;
+    int tree_nodes = 16;   ///< --tree-nodes N: total window rows incl. the root (1..16)
+    int tree_width = 3;    ///< --tree-width W: candidates considered per depth (1..16)
     /// Keep a pinned RAM mirror of the VRAM-resident experts too.  Without it an adaptive swap has no victim:
     /// the RAM tier only holds the experts VRAM does not, so evicting a resident expert would send its next
     /// route back to the model file.  Off by default: it costs about the VRAM tier's size in extra RAM.
@@ -684,6 +692,12 @@ void usage() {
                  "                       the top two picks always run.  Mass rather than rank: TAU=0.03 sheds\n"
                  "                       only picks the router itself rates under 3%.  0 = off (default).\n"
                  "                       Env: MNTQ_MASS_SKIP.\n"
+                 "  --tree-verify        DFlash2 tree verification: each round's window is a best-first token\n"
+                 "                       tree over the draft head's per-depth top candidates (--tree-nodes N\n"
+                 "                       total rows incl. the root, default 16; --tree-width W candidates per\n"
+                 "                       depth, default 3) instead of the linear chain.  Lossless for greedy;\n"
+                 "                       CLI loop, greedy requests and FP16 KV only (else linear falls through).\n"
+                 "                       Env: MNTQ_TREE_VERIFY=1.\n"
                   "  --no-host-worker     R2.2: the A/B arm.  By default the HOST THREAD joins the drain, so the\n"
                  "                       pool is six threads on six cores instead of five plus an idle core;\n"
                  "                       this flag restores the five-worker form for comparison on `pool phases`.\n"
@@ -4981,6 +4995,9 @@ int main(int argc, char** argv) {
         else if (a == "--adapt-gain") o.adapt_gain = (float) std::atof(next("--adapt-gain"));
         else if (a == "--tail-skip") o.tail_skip = std::max(0, std::atoi(next("--tail-skip")));
         else if (a == "--mass-skip") o.mass_skip = std::max(0.0, std::atof(next("--mass-skip")));
+        else if (a == "--tree-verify") o.tree_verify = true;
+        else if (a == "--tree-nodes") o.tree_nodes = std::clamp(std::atoi(next("--tree-nodes")), 1, 16);
+        else if (a == "--tree-width") o.tree_width = std::clamp(std::atoi(next("--tree-width")), 1, 16);
         else if (a == "--spec-min-p" || a == "--spec-draft-p-min") {
             // (--spec-draft-p-min is llama.cpp's --draft-p-min name for the same gate: the minimum selector
             //  confidence a DFlash2 draft needs to be kept, and the MTP's per-draft probability floor)
@@ -5125,6 +5142,9 @@ int main(int argc, char** argv) {
     // --mass-skip: the flag, or MNTQ_MASS_SKIP so an A/B can switch it without editing the config.
     if (o.mass_skip <= 0) {
         if (const char* ms = std::getenv("MNTQ_MASS_SKIP")) o.mass_skip = std::max(0.0, std::atof(ms));
+    }
+    if (!o.tree_verify) {
+        if (const char* tv = std::getenv("MNTQ_TREE_VERIFY")) o.tree_verify = std::atoi(tv) != 0;
     }
     // ---- the ARCHITECTURE, read before anything qwen4exp-shaped.    //
     // Two checks below this point assume the model is qwen4exp BEFORE either looks at it: `--native` is
@@ -5423,7 +5443,7 @@ int main(int argc, char** argv) {
     if (o.prompt_window > 0) o.prompt_window = std::min(o.prompt_window, (int) strata::kernels::kVerifyMaxT);
     // Serve: use a wider prompt window by default to reduce prompt-read rounds (faster first token on long prompts).
     if (o.serve && o.prompt_window <= 0) o.prompt_window = std::min(64, (int) strata::kernels::kVerifyMaxT);
-    const int ver_max_t = std::max((int) o.spec, o.prompt_window);
+    const int ver_max_t = std::max({(int) o.spec, o.prompt_window, o.tree_verify ? 16 : 0});
     strata::core::layer_set_shared_early(!o.shared_late);
     if (!o.native_preset.empty()) {
         if (!model_is_qwen35moe && (o.no_ple || o.ple_gguf.empty())) {
@@ -11323,6 +11343,162 @@ int main(int argc, char** argv) {
                 }
                 T = 1 + keep;
                 dfl_this = true;
+            }
+#endif
+#if defined(STRATA_HAVE_DFLASH2)
+            // --tree-verify: verify a best-first token tree over the draft head's per-depth candidates in ONE
+            // window (greedy only; Verifier::run_tree refuses anything else).  Acceptance walks the tree by
+            // each node's own argmax - the same rule as the linear chain, per branch - so the emitted tokens
+            // are the target's greedy tokens along the accepted path (lossless).  Falls through to linear
+            // whenever the candidates, the request or the state cannot support a tree.
+            if (o.tree_verify && use_df2pak && !df2pak_dead && !first_window && sp.greedy && !rtx30_ev_on() &&
+                !use_dflash && stages.empty()) {
+                const int depths = std::max(1, std::min(df2pak_maxd, strata::core::Dflash2Drafter::kDrafts));
+                int32_t cand_tok[7][16];
+                float cand_val[7][16];
+                std::string terr;
+                if (df2pak.top_candidates(&cand_tok[0][0], &cand_val[0][0], depths, terr)) {
+                    double cprob[7][16];
+                    for (int d = 0; d < depths; ++d) {
+                        float mx = cand_val[d][0];
+                        for (int k = 1; k < 16; ++k) mx = std::max(mx, cand_val[d][k]);
+                        double z = 0;
+                        for (int k = 0; k < 16; ++k) { cprob[d][k] = std::exp((double) cand_val[d][k] - mx); z += cprob[d][k]; }
+                        for (int k = 0; k < 16; ++k) cprob[d][k] /= z > 0 ? z : 1.0;
+                    }
+                    struct TNode { int32_t tok; int parent; int depth; double cum; };
+                    std::vector<TNode> nodes;
+                    nodes.push_back({x, -1, 0, 1.0});
+                    struct Cand { double cum; int parent; int depth; int32_t tok; };
+                    auto worse = [](const Cand& a, const Cand& b) { return a.cum < b.cum; };
+                    std::priority_queue<Cand, std::vector<Cand>, decltype(worse)> pq;
+                    auto push_children = [&](int parent_idx, int depth) {
+                        if (depth >= depths) return;
+                        for (int k = 0; k < o.tree_width; ++k) {
+                            bool dup = false;
+                            for (const TNode& nd : nodes)
+                                if (nd.parent == parent_idx && nd.tok == cand_tok[depth][k]) dup = true;
+                            if (!dup)
+                                pq.push({nodes[(size_t) parent_idx].cum * cprob[depth][k], parent_idx, depth,
+                                         cand_tok[depth][k]});
+                        }
+                    };
+                    push_children(0, 0);
+                    while ((int) nodes.size() < o.tree_nodes && !pq.empty()) {
+                        const Cand c = pq.top();
+                        pq.pop();
+                        const int idx = (int) nodes.size();
+                        nodes.push_back({c.tok, c.parent, c.depth + 1, c.cum});
+                        push_children(idx, c.depth + 1);
+                    }
+                    // DFS preorder (children in cumulative-probability order), parents remapped
+                    std::vector<std::vector<int>> kids(nodes.size());
+                    for (int i = 1; i < (int) nodes.size(); ++i) kids[(size_t) nodes[(size_t) i].parent].push_back(i);
+                    for (auto& kv : kids)
+                        std::sort(kv.begin(), kv.end(),
+                                  [&](int a, int b) { return nodes[(size_t) a].cum > nodes[(size_t) b].cum; });
+                    const int N = (int) nodes.size();
+                    int32_t ttoks[16], tpar[16], tdep[16];
+                    {
+                        int remap[16] = {};
+                        int dst = 0;
+                        std::vector<int> stack = {0};
+                        while (!stack.empty()) {
+                            const int u = stack.back();
+                            stack.pop_back();
+                            remap[u] = dst;
+                            ttoks[dst] = nodes[(size_t) u].tok;
+                            tdep[dst] = nodes[(size_t) u].depth;
+                            tpar[dst] = nodes[(size_t) u].parent >= 0 ? remap[nodes[(size_t) u].parent] : -1;
+                            ++dst;
+                            const auto& ch = kids[(size_t) u];
+                            for (int i = (int) ch.size() - 1; i >= 0; --i) stack.push_back(ch[(size_t) i]);
+                        }
+                    }
+                    int32_t tout[16];
+                    drive.d.layers = 0;
+                    drive.d.experts = 0;
+                    drive.d.failed = false;
+                    if (!ver.run_tree(N, ttoks, tpar, tdep, p, &drive_pool_multi, &drive, tout, err)) {
+                        if (drive.d.failed && drive.d.fail) err = drive.d.fail;
+                        std::fprintf(stderr, "mntq generate: tree verify failed: %s\n", err.c_str());
+                        return 1;
+                    }
+                    int path[16];
+                    int path_len = 0, cur = 0;
+                    path[path_len++] = 0;
+                    for (;;) {
+                        const int32_t nxt = tout[cur];
+                        int child = -1;
+                        for (int i = 0; i < N; ++i)
+                            if (tpar[i] == cur && ttoks[i] == nxt) { child = i; break; }
+                        if (child < 0) break;
+                        cur = child;
+                        path[path_len++] = cur;
+                    }
+                    const int accepted = path_len - 1;
+                    const size_t produced0 = produced.size();
+                    bool eos = false;
+                    int emit = 0;
+                    while (emit < path_len && (int64_t) produced.size() < o.max_new && !eos) {
+                        produced.push_back(tout[path[emit]]);
+                        if (o.suffix_draft > 0) sfx.append(tout[path[emit]]);
+                        eos = o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(),
+                                                      (int64_t) tout[path[emit]]) != o.eos_ids.end();
+                        ++emit;
+                    }
+                    const int emitted = (int) (produced.size() - produced0);
+                    if (o.adapt_every > 0 && !drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0) {
+                        if (!adapt()) {
+                            std::fprintf(stderr, "mntq generate: an adaptive refill failed\n");
+                            return 1;
+                        }
+                    }
+                    if (!ver.commit_tree(path, emitted, err)) {
+                        std::fprintf(stderr, "mntq generate: tree commit failed: %s\n", err.c_str());
+                        return 1;
+                    }
+                    ++rounds;
+                    drafts_total += N - 1;
+                    drafts_ok += accepted;
+                    if (accepted < (int) accepted_hist.size()) ++accepted_hist[(size_t) accepted];
+                    if (N < (int) window_hist.size()) ++window_hist[(size_t) N];
+                    if (!dump_window(p, emitted)) {
+                        std::fprintf(stderr, "mntq generate: %s\n", err.c_str());
+                        return 1;
+                    }
+                    const int32_t bonus = tout[path[emitted - 1]];
+                    const int64_t p_old = p;
+                    x = bonus;
+                    p += emitted;
+                    const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                    total_ms += round_ms;
+                    policy.observe(false, N, accepted, 0, round_ms);
+                    if (eos || (int64_t) produced.size() >= o.max_new) break;
+                    int32_t ptoks[16];
+                    for (int i = 0; i < emitted; ++i) ptoks[i] = ttoks[path[i]];
+                    df2pak.note_rows(ptoks, emitted, p_old);
+                    int32_t dd[strata::core::Dflash2Drafter::kDrafts];
+                    float pp[strata::core::Dflash2Drafter::kDrafts];
+                    if (!df2pak.draft(ver.tap_dev(), emitted, p_old, bonus, dd, pp, err)) {   // commit_tree left the path's taps in tap_dev_'s prefix
+                        std::fprintf(stderr, "mntq generate: --tree-verify draft failed (%s); linear drafting from here\n",
+                                     err.c_str());
+                        df2pak_dead = true;
+                        df2pak.reset();
+                        use_df2pak = false;
+                        continue;
+                    }
+                    df2pak_ndraft = 0;
+                    for (int i = 0; i < df2pak_maxd && i < strata::core::Dflash2Drafter::kDrafts &&
+                                    i + 1 < (int) drafts.size(); ++i) {
+                        drafts[(size_t) i] = dd[i];
+                        dprob[(size_t) i] = pp[i];
+                        ++df2pak_ndraft;
+                    }
+                    continue;
+                }
+                std::fprintf(stderr, "mntq generate: --tree-verify: candidates unavailable (%s); linear window\n",
+                             terr.c_str());
             }
 #endif
             // Tier-2 (STRATA_RTX30_EV=1): EV sizing of the MTP/DF2 window (see the serve loop's site).

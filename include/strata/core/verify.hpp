@@ -110,7 +110,7 @@ public:
     /// the K/V, the recurrence and the PLE state are the CALLER's to zero (`session_zero`), because they live in
     /// the session, not here.  Between two conversations (`RESET`) this makes the next `run` the first of a
     /// sequence, exactly as at startup.
-    void reset() { next_pos_ = -1; last_t_ = 0; last_pos0_ = 0; }
+    void reset() { next_pos_ = -1; last_t_ = 0; last_pos0_ = 0; last_tree_ = false; }
 
     /// LAYER SPLIT (multi-GPU): this verifier runs layers [layer_begin, layer_end) of every window.  A stage that
     /// does not start at layer 0 takes its residual from `handoff_in` instead of embedding the tokens; a stage that
@@ -158,6 +158,22 @@ public:
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
     bool commit(int n_keep, std::string& err);
+
+    // ---- tree verification (--tree-verify): one window whose rows are TREE NODES (DFS order, root = row 0 =
+    // the pending token at pos0, parent[i] < i, depth = distance from the root).  Each node's logits are the
+    // target's conditional along ITS path: GDN replays the ancestor chain, QSA attends prior context plus
+    // ancestors only (scratch intra-tree attention merged by partials), and nothing is appended to the KV
+    // pools / indexer / recurrent state - commit_tree(path) makes exactly the accepted path permanent.
+    // Greedy only (the per-node argmax is the recorded pick); a sampled or penalized request, a layer split,
+    // or a non-FP16 KV state refuses with an error the caller falls back from.
+    static constexpr int kTreeMaxNodes = 16;
+    bool run_tree(int n_nodes, const int32_t* tokens, const int32_t* parent, const int32_t* depth, int64_t pos0,
+                  PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    /// Make the accepted path (node ids, root first, len of them) permanent: KV/indexer appends for the path
+    /// nodes, the recurrent state and PLE history advanced along it, the gathered tap rows left in
+    /// tree_tap_gather_dev() for the drafter's next round.  Advances `ss.ple_prev` by the path tokens.
+    bool commit_tree(const int32_t* path_nodes, int len, std::string& err);
+    const float* tree_tap_gather_dev() const { return tree_tap_gather_; }
 
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
@@ -226,6 +242,7 @@ private:
     void* next_user_ = nullptr;
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     bool capture_commit(std::string& err);
+    bool capture_tree(int n, std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err);
     // The interleaved q8_1 copy is produced beside xq_ and consumed by the same projections. These wrappers keep
     // the many call sites in record_window unchanged and pick the exact or interleaved kernel in one place.
@@ -328,6 +345,22 @@ private:
     std::vector<int> tap_req_;                                // the pack's requested target ids, in pack order
     std::vector<int> tap_layers_;                             // the layers actually tapped (slot order = pack order)
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
+
+    // ---- tree verification (run_tree/commit_tree): one captured graph per node count (whole windows only),
+    // topology read from mapped staging each run, scratch K/V attention merged with the prior context.
+    cudaGraphExec_t exec_tree_[kTreeMaxNodes + 1] = {};
+    bool tree_on_ = false;   ///< set only while capture_tree records (record_window's tree branches)
+    bool last_tree_ = false; ///< the last run was run_tree: commit() must refuse (commit_tree owns the path)
+    int32_t* h_tree_parent_ = nullptr; int32_t* m_tree_parent_ = nullptr;   // [kTreeMaxNodes] mapped staging
+    int32_t* tree_parent_d_ = nullptr;                                      // device copy (in-graph)
+    int32_t* tree_path_d_ = nullptr;                                        // device: commit path node ids
+    int32_t h_tree_path_[kTreeMaxNodes] = {};
+    int32_t tree_toks_[kTreeMaxNodes] = {};                                 // last run_tree's node tokens
+    float *attn_prior_ = nullptr, *tree_ml_prior_ = nullptr, *tree_ml_tree_ = nullptr;
+    float* hist_tree_ = nullptr;                                            // per-node PLE history [T][HS]
+    float *tree_kcur_ = nullptr, *tree_vcur_ = nullptr;   // [n_qsa][T][NKV*HD]: per-layer K/V snapshots for commit_tree's appends (kcur_ itself is reused every layer)
+    float* tree_gather_ = nullptr;                                          // commit prefix gather scratch
+    float* tree_tap_gather_ = nullptr;                                      // [kTreeMaxNodes][n_taps][n_embd]
 };
 
 }  // namespace strata::core

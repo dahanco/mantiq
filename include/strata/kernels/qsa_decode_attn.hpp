@@ -43,4 +43,12 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
 
+/// Tree verification (--tree-verify): `qsa_decode_attn_batch` plus the per-(query, head) softmax partials
+/// (m = chunk max, l = sum exp(score - m)) written to `ml` ([n_q * n_head * 2]: m at 2i, l at 2i+1), so the
+/// caller can merge this prior-context attention with the intra-tree attention (tree_attn_merge in
+/// verify_kernels.hpp) into one softmax.  Arithmetic identical to the batch call; `ml` may be null.
+void qsa_decode_attn_batch_ml(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                              int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
+                              float* ml);
+
 }  // namespace strata::kernels

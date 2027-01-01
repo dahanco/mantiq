@@ -109,6 +109,29 @@ void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int6
 void map_ids(int32_t* ids, const int32_t* table, int n, void* stream);
 /// probs[t] = softmax(logits[t])[ids[t]] for n_rows rows of n_vocab (the probability of each row's argmax).
 void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream);
+/// ---- tree verification (--tree-verify, UBTree over DFlash2): the verify window's rows are TREE NODES in DFS
+/// order (`parent[node]`, -1 for the root row 0; topology lives in DEVICE memory so one captured graph serves
+/// every round's tree).  The GDN helpers below replay the node's ancestor chain from the untouched recurrent
+/// state - per-token arithmetic identical to the multi kernels above - so a node's K/V/hidden depend only on
+/// its own path, never on sibling rows of the same window.
+void gdn_conv_tree_node(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
+                        int qk_heads, float eps, const int32_t* parent, int node, void* stream);
+void gdn_step_tree_node(const float* state, const float* h, int conv_channels, const float* gate, const float* beta,
+                        const float* z, const float* gamma, float eps, float* y_node, int h_k, int h_v,
+                        const int32_t* parent, int node, bool silu_gate, void* stream);
+/// hist_all[node] <- parent >= 0 ? hist_all[parent] : hist_root (HS floats).  The PLE history a tree node
+/// reads is its parent's, advanced by the parent's own token - siblings never see each other's advance.
+void tree_hist_set(float* hist_all, const float* hist_root, const int32_t* parent, int node, int64_t hs, void* stream);
+/// Intra-tree attention over the window's scratch K/V (kcur/vcur rows, fp32, BEFORE any pool quantization):
+/// node attends to itself and its ancestors only.  attn[node] holds the tree-only softmax output; ml
+/// ([n_nodes*n_head*2], m at 2i, l at 2i+1) its partials, for tree_attn_merge with the prior-context partials.
+void tree_attn(const float* q, const float* k, const float* v, const int32_t* parent, int n_nodes, int n_head,
+               int n_kv, int hd, float* attn, float* ml, void* stream);
+/// out = softmax-merge(attn_prior, ml_prior, attn_tree, ml_tree) per (query, head): the exact union softmax
+/// (up to fp32 summation order - the one place tree logits can differ from a linear window in the last ulp).
+void tree_attn_merge(const float* attn_prior, const float* ml_prior, const float* attn_tree, const float* ml_tree,
+                     int n_qheads, int hd, float* out, void* stream);
+
 /// Dense-attention step records for `n` cells: [cell, cell+1, (cell+1)/4, cell+1] from cells[i] (device memory).
 void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream);
 /// A sliding attention window: for `n` step records (kStepCount ints each, n_kv at [1]) the selection becomes the

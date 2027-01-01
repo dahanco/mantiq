@@ -183,7 +183,9 @@ template <int G>
 __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* __restrict__ part_acc,
                                                         const float* __restrict__ part_m,
                                                         const float* __restrict__ part_l, int n_chunks,
-                                                        float* __restrict__ attn, long long scratch_stride = 0) {
+                                                        float* __restrict__ attn, long long scratch_stride = 0,
+                                                        float* __restrict__ out_m = nullptr,
+                                                        float* __restrict__ out_l = nullptr) {
     part_acc += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_m += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_l += (size_t) blockIdx.y * (size_t) scratch_stride;
@@ -203,6 +205,11 @@ __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* __restrict_
         acc = fmaf(part_acc[((size_t) slot * G + hl) * HD + d], w, acc);
     }
     attn[(size_t) h * HD + d] = L > 0.0f ? acc / L : 0.0f;
+    if (out_m != nullptr && d == 0) {
+        const size_t o = ((size_t) blockIdx.y * gridDim.x + h) * 2;
+        out_m[o] = M;
+        out_l[o] = L;
+    }
 }
 
 // ---- Tier-1 port: STRATA_ATTN_DAILY (upstream Strata, MIT; PR #540 / the Daily's decode attention) ----
@@ -455,7 +462,9 @@ template <int G, int U = 16>
 __global__ void __launch_bounds__(HD) attn_merge_v2_daily_kernel(const float* part_acc_, const float* part_m_,
                                                                  const float* part_l_, int n_chunks,
                                                                  const int32_t* steps_, float* attn_,
-                                                                 long long scratch_stride = 0) {
+                                                                 long long scratch_stride = 0,
+                                                                 float* __restrict__ out_m = nullptr,
+                                                                 float* __restrict__ out_l = nullptr) {
     const float* part_acc = part_acc_;
     const float* part_m = part_m_;
     const float* part_l = part_l_;
@@ -482,6 +491,11 @@ __global__ void __launch_bounds__(HD) attn_merge_v2_daily_kernel(const float* pa
     for (int c0 = 0; c0 < n_full; c0 += U) merge_sum_block_daily<G, U, false>(pm, pl, pa, c0, n_act, M, L, acc);
     if (n_full < n_act) merge_sum_block_daily<G, U, true>(pm, pl, pa, n_full, n_act, M, L, acc);
     attn[(size_t) h * HD + d] = L > 0.0f ? acc / L : 0.0f;
+    if (out_m != nullptr && d == 0) {
+        const size_t o = ((size_t) blockIdx.y * gridDim.x + h) * 2;
+        out_m[o] = M;
+        out_l[o] = L;
+    }
 }
 
 // STRATA_ATTN_DAILY=1 runs the Daily pair on every CUDA card; =0 (anything but "1") keeps the kernels above.
@@ -514,7 +528,8 @@ inline bool daily_attn_on() {
 template <int KV_MODE>
 void launch_attn_gqa(int gqa, const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* step,
                      const QsaShapes& s, int64_t cap, int n_q, long long stride, float* part_acc, float* part_m,
-                     float* part_l, int n_chunks, float* attn, cudaStream_t st) {
+                     float* part_l, int n_chunks, float* attn, cudaStream_t st, float* out_m = nullptr,
+                     float* out_l = nullptr) {
     const int n_kv_heads = (int) s.n_head_kv, page_size = (int) s.page_size, n_head = (int) s.n_head;
     const dim3 grid((unsigned) n_chunks, (unsigned) n_kv_heads, (unsigned) n_q);
     const float scale = 1.0f / sqrtf((float) HD);
@@ -527,12 +542,12 @@ void launch_attn_gqa(int gqa, const float* q, const QsaAttnPools& pools, const i
                 q, pools, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks,         \
                 (int) cap, stride);                                                                            \
             attn_merge_v2_daily_kernel<GQA><<<merge, HD, 0, st>>>(part_acc, part_m, part_l, n_chunks, step,    \
-                                                                    attn, stride);                             \
+                                                                    attn, stride, out_m, out_l);               \
         } else {                                                                                               \
             attn_chunk_kernel<KV_MODE, GQA><<<grid, THREADS, 0, st>>>(q, pools, ids, step, n_kv_heads,         \
                                                                       page_size, scale, part_acc, part_m,      \
                                                                       part_l, n_chunks, (int) cap, stride);    \
-            attn_merge_kernel<GQA><<<merge, HD, 0, st>>>(part_acc, part_m, part_l, n_chunks, attn, stride);     \
+            attn_merge_kernel<GQA><<<merge, HD, 0, st>>>(part_acc, part_m, part_l, n_chunks, attn, stride, out_m, out_l); \
         }                                                                                                      \
     } while (0)
     if (gqa == 8) STRATA_ATTN_G(8);
@@ -542,8 +557,9 @@ void launch_attn_gqa(int gqa, const float* q, const QsaAttnPools& pools, const i
 
 }  // namespace
 
-void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
-                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
+void qsa_decode_attn_batch_ml(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                              int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
+                              float* ml) {
     if (n_q <= 0) return;
     const int gqa = (int) (s.n_head / s.n_head_kv);
     if (s.head_dim != HD || s.n_head != (int64_t) gqa * s.n_head_kv || (gqa != 8 && gqa != 12) || cap <= 0 ||
@@ -560,15 +576,23 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
     float* part_l = part_m + (size_t) n_chunks * s.n_head;
     cudaStream_t st = (cudaStream_t) stream;
-    if (kv_mode == 3) launch_attn_gqa<3>(gqa, q, pools, ids, steps, s, cap, (int) n_q, stride, part_acc, part_m, part_l, n_chunks, attn, st);
-    else if (kv_mode == 2) launch_attn_gqa<2>(gqa, q, pools, ids, steps, s, cap, (int) n_q, stride, part_acc, part_m, part_l, n_chunks, attn, st);
-    else if (kv_mode == 1) launch_attn_gqa<1>(gqa, q, pools, ids, steps, s, cap, (int) n_q, stride, part_acc, part_m, part_l, n_chunks, attn, st);
-    else launch_attn_gqa<0>(gqa, q, pools, ids, steps, s, cap, (int) n_q, stride, part_acc, part_m, part_l, n_chunks, attn, st);
+    float* out_m = ml != nullptr ? ml : nullptr;
+    float* out_l = ml != nullptr ? ml + 1 : nullptr;   // interleaved [m, l] pairs: out_l points at l of pair 0,
+                                                       // the merge kernels stride by 2 from there
+    if (kv_mode == 3) launch_attn_gqa<3>(gqa, q, pools, ids, steps, s, cap, (int) n_q, stride, part_acc, part_m, part_l, n_chunks, attn, st, out_m, out_l);
+    else if (kv_mode == 2) launch_attn_gqa<2>(gqa, q, pools, ids, steps, s, cap, (int) n_q, stride, part_acc, part_m, part_l, n_chunks, attn, st, out_m, out_l);
+    else if (kv_mode == 1) launch_attn_gqa<1>(gqa, q, pools, ids, steps, s, cap, (int) n_q, stride, part_acc, part_m, part_l, n_chunks, attn, st, out_m, out_l);
+    else launch_attn_gqa<0>(gqa, q, pools, ids, steps, s, cap, (int) n_q, stride, part_acc, part_m, part_l, n_chunks, attn, st, out_m, out_l);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "qsa_decode_attn_batch: %s\n", cudaGetErrorString(e));
         std::exit(1);
     }
+}
+
+void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
+    qsa_decode_attn_batch_ml(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream, nullptr);
 }
 
 uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s) {
