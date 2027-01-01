@@ -6,6 +6,10 @@ rem compiler or CUDA toolkit is reported with where to get it.
 setlocal
 title Mantiq
 cd /d "%~dp0"
+rem strata-relic v0.3.0 high-speed kernels + serve timer on by default (override by setting them before launch)
+if not defined STRATA_GDN_AB_KBURST set STRATA_GDN_AB_KBURST=1
+if not defined STRATA_Q6_HEAD_PAIRS set STRATA_Q6_HEAD_PAIRS=1
+if not defined STRATA_SERVE_TIMER set STRATA_SERVE_TIMER=1
 rem stop a previous run first: its server still holds the port (this run would then exit with code 2) and its engine
 rem holds the memory
 call :freeport 7711
