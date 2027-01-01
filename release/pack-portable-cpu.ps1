@@ -52,6 +52,7 @@ if (Test-Path $vexe) {
 $stub = @((Join-Path $src 'build\qwen4-35b-vision-stub.gguf'), 'C:\gguf\vision\qwen4-35b-vision-stub.gguf') |
     Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($stub) {
+    New-Item -ItemType Directory -Path (Join-Path $dst 'build-vision\bin') -Force | Out-Null
     Copy-Item $stub (Join-Path $dst 'build-vision\bin\qwen4-35b-vision-stub.gguf')
     Write-Output "vision stub (qwen4-35b-vision-stub.gguf) <- $stub"
 } else {
