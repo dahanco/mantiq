@@ -20,6 +20,24 @@
 <script defer src="web/katex.min.js"></script>
 <link rel="modulepreload" href="web/preact.js">
 <script>
+  // the address this start opened carries ?fresh= (a cache-busting navigation no earlier window/tab/cache
+  // entry is keyed to): drop it from the address bar now that the fresh load has happened, keeping any
+  // other query and the hash route - a later reload (a switch's, say) must go to the plain address, which
+  // every server on this port (this dashboard included) serves, never to a one-time ?fresh= URL.
+  try {
+    const u = new URL(location.href);
+    if (u.searchParams.has("fresh")) {
+      u.searchParams.delete("fresh");
+      history.replaceState(history.state, "", u.pathname + (u.search ? u.search : "") + u.hash);
+    }
+  } catch (e) {}
+  // (a service worker from another UI once served on this origin - llama-server's PWA - must never
+  // keep controlling Mantiq's page: the profile cleaner removes it before launch; this drops any
+  // registration that survived, so the next load is Mantiq's own)
+  try {
+    if (navigator.serviceWorker) navigator.serviceWorker.getRegistrations()
+      .then((rs) => rs.forEach((r) => r.unregister())).catch(() => {});
+  } catch (e) {}
   // the theme before the first paint: the saved choice ("mntq.theme": dark, light or system), else dark (Mantiq's default).
   // (The dashboard before the redesign kept its own in "mntq.ui-theme": not carried over, so every browser starts dark.)
   try {

@@ -1335,12 +1335,51 @@ def folder_size(pack: Path | None, model_dir: Path | None = None) -> int | None:
     return total or None
 
 
+_LLAMA_QUANT = re.compile(
+    r"(?:^|[-_.])((?:UD-)?(?:IQ\d(?:_[A-Z0-9]+)*|Q\d(?:_[A-Z0-9]+)*|BF16|F16|F32|FP16))$", re.I)
+
+
+def llama_parts(cfg: dict, path: Path | None = None) -> tuple[str, str | None]:
+    """(model name, quant) of a llama-server lane config from its model_name or GGUF file stem.  Dense lanes
+    written by add_dense_model have no installer record: "Qwopus3.5-9B-Coder-MTP-Q4_K_M" is shown as
+    "Qwopus3.5-9B-Coder-MTP · Q4_K_M" instead of None / a duplicated stem."""
+    name = str(cfg.get("model_name") or "").strip()
+    if not name:
+        lm = llama_model_of(cfg)
+        name = lm.stem if lm else (path.stem.removeprefix("mntq-") if path else "")
+    if not name:
+        return "", None
+    name = re.sub(r"-\d{5}-of-\d{5}$", "", name)          # (shard suffix of a split GGUF)
+    m = _LLAMA_QUANT.search(name)
+    if m and m.start() > 0:
+        model = name[:m.start()].rstrip("-_.")
+        quant = name[m.start():].lstrip("-_.")
+        return model or name, quant or None
+    return name, None
+
+
+def llama_label(cfg: dict, path: Path | None = None) -> str | None:
+    """Display label for a llama-server lane config without a setup installer record."""
+    if str(cfg.get("engine") or "") != "llama":
+        return None
+    model, quant = llama_parts(cfg, path)
+    if not model:
+        return None
+    return f"{model} · {quant}" if quant else model
+
+
 def quant_label(cfg: dict, path: Path) -> str:
     """The files a config runs, as shown after the model's name ("Mantiq-XS", "UD-Q8_K_XL", "EXL3 3.5 bpw" - the setup's
     names, mntq_quants); else its installer key, or the config's own name for one the setup did not write."""
     fam, key = family(cfg), mntq_quants.config_key(cfg)
     what = mntq_quants.tier(fam, key) or mntq_quants.OTHERS.get((fam, key)) or OTHER_QUANTS.get((fam, str(key).lower()))
-    return str(what or key or path.stem.removeprefix("mntq-").removesuffix("-hip"))
+    if what or key:
+        return str(what or key)
+    if str(cfg.get("engine") or "") == "llama":
+        _, quant = llama_parts(cfg, path)
+        if quant:
+            return quant
+    return path.stem.removeprefix("mntq-").removesuffix("-hip")
 
 
 def missing(cfg: dict) -> str | None:
@@ -1380,8 +1419,10 @@ def describe(path: Path, running: str | None) -> dict:
     cur = shown_settings(cfg)
     setup = dict(inst.get("as_set_up") or cur)
     setup["env"] = shown_env(setup.get("env"))
-    return {"file": path.name, "path": str(path), "model": cfg.get("model_name") or "", "family": family(cfg),
-            "model_label": mntq_quants.config_label(cfg),   # (the model as users see it: "Qwopus3.6 ... Hermes · Q8_0")
+    llama = str(cfg.get("engine") or "") == "llama"
+    model_name = cfg.get("model_name") or (llama_parts(cfg, path)[0] if llama else "")
+    return {"file": path.name, "path": str(path), "model": model_name, "family": family(cfg),
+            "model_label": mntq_quants.config_label(cfg) or (llama_label(cfg, path) if llama else None),   # (the model as users see it: "Qwopus3.6 ... Hermes · Q8_0")
             "quant": quant_label(cfg, path), "backend": cfg.get("backend") or "cuda", "written": inst.get("written"),
             "used": used, "running": running is not None and str(path.resolve()) == str(Path(running).resolve()),
             "port": cfg.get("port"), "script": script,

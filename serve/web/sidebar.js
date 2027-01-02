@@ -1,7 +1,7 @@
 // serve/web/sidebar.js - the sidebar (new chat, search, Models, Monitor, Settings; the chats: pinned, in folders, then by day;
 // the model's status), a chat's ⋯ menu, and the search dialog.
 import {html, useEffect, useMemo, useRef, useState} from "./preact.js";
-import {MOD, ctxfmt, dayGroup, fmt, modelName, relTime, store} from "./lib.js";
+import {MOD, ctxfmt, dayGroup, fmt, hasModel, modelName, relTime, store} from "./lib.js";
 import {S, emit} from "./state.js";
 import {chatInstructions, chatTitle, deleteChat, exportChat, moveToFolder, newChat, newFolder, openChat, pinChat,
         renameChat, renameFolder, deleteFolder, toggleFolder} from "./chats.js";
@@ -20,6 +20,7 @@ export function status(plain = false) {
   if (S.conn === "key") return {tone: "warn", text: "API key needed"};
   if (S.updateWatch) return {tone: "info", text: "Updating"};
   if (S.reload) return {tone: "info", text: "Reloading"};
+  if (S.conn === "ok" && !hasModel(S.health)) return {tone: "warn", text: "No model running"};
   if (!m) return {tone: "muted", text: "Connecting…"};
   if (live.queued > 0) return {tone: "warn", text: `${live.queued} queued`};
   if (live.state === "reading") {
@@ -128,7 +129,7 @@ export const usd = (v) => (v == null ? "–" : v >= 1000 ? `$${fmt(v)}` : v === 
 function StatusCard() {
   const st = status(S.view === "monitor");
   // the model with its files when the setup wrote the config ("MiniMax M3.1 · Mantiq-XS": the server's model_label)
-  const name = S.health.model_label || modelName(S.health.model);
+  const name = hasModel(S.health) ? (S.health.model_label || modelName(S.health.model) || "The model") : "No model running";
   return html`<div class="side__foot">
     <button type="button" class="status-card" onClick=${() => showView("monitor")} aria-label=${`${name}, ${st.text}. Open the Monitor`}>
       <${ModelLogo} model=${S.health.model}/>

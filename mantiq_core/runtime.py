@@ -1029,7 +1029,9 @@ def external_server_command(cfg_path: Path, cfg: dict, a) -> tuple:
     # A config written before the dashboard drove this lane names no tokenizer: export it now (the model's own
     # GGUF carries it), so an existing Qwen4 CPU config upgrades without being added again.
     tok_dir = Path(str(cfg.get("tokenizer") or ""))
-    src = (cfg.get("installer") or {}).get("gguf")
+    # (the GGUF the tokenizer is exported from: the installer's own for an installer lane, else the model
+    # file itself - a dense-lane config switched to from the dashboard names no installer record)
+    src = (cfg.get("installer") or {}).get("gguf") or model
     if not (tok_dir / "vocab.json").exists() and src and Path(src).is_file():
         tok_dir = ROOT / "models_cfg" / "packs" / cfg_path.stem.removeprefix("mntq-") / "tokenizer"
         if not (tok_dir / "vocab.json").exists():
@@ -1372,11 +1374,12 @@ def start_llama(cfg_path: Path, a) -> int:
 def start(cfg_path: Path, a) -> int:
     """Mantiq's server for an installed config: on a screen of its own in a terminal (tools/setup_tui.py: its
     dashboard - the Monitor's numbers from the engine - and its log), else in the terminal as it prints."""
-    lane = read_json(cfg_path)
-    # A Qwen4 CPU config (installer.lane) runs behind Mantiq's dashboard: serve/server.py drives its bundled
-    # llama-server as the engine.  A dense model added as a separate llama lane keeps its direct llama-server start.
-    if lane.get("engine") == "llama" and not (lane.get("installer") or {}).get("lane"):
-        return start_llama(cfg_path, a)
+    # Every llama-server lane config runs behind Mantiq's dashboard: serve/server.py drives the llama-server
+    # engine on a private port, and Mantiq owns the public port.  A dense model added by add_dense_model has
+    # no MoE pack; running llama-server directly on the public port put its own UI (and its 404 route for the
+    # dashboard's address) in front of the user and left New Chat without Mantiq's model.  The wrapped start
+    # serves the dashboard, API, chats and the model's real label on every start path (run script, --config,
+    # dashboard switch).  start_llama() stays for callers that explicitly want the raw engine.
     if setup_screen(a, asks=False):
         import setup_tui
         rc = setup_tui.run(lambda: serve_on_screen(cfg_path, a), mntq_version(), None, ME, steps=False)

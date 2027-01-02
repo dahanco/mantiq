@@ -50,7 +50,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator, Protocol
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -4139,6 +4139,30 @@ class Service:
         with self.status_lock:
             return bool(self.reload) and self.reload.get("state") in ("waiting", "running")
 
+    def _load_stale(self, snap: dict) -> bool:
+        """A loading/failed load snapshot the running engine has outlived (True: heal it to done).
+
+        The snapshot is written by the start that owns it; a start that ends through a path which
+        never rewrites it (a restart whose __init__ raises after Popen, a failed first attempt the
+        next request's retry then completes, a placeholder filled in place) leaves "loading" or
+        "failed" standing while the engine answers - every client then shows Loading... on a model
+        that is running.  An alive engine with a context is loaded by definition, unless a start
+        is in flight right now (_engine_start held across it, as main and ensure_engine do)."""
+        eng = self.engine
+        try:
+            alive = bool(eng.alive()) if hasattr(eng, "alive") else False
+        except Exception:  # noqa: BLE001 - a hiccup there decides nothing: the snapshot stands
+            alive = False
+        if not alive or not getattr(eng, "max_context", 0):
+            return False
+        lock = getattr(self, "_engine_start", None)
+        if lock is not None and lock.locked():
+            return False
+        prog = getattr(eng, "load_progress", None)
+        if isinstance(prog, dict):
+            prog.update(state="done", stage="done", label="Ready", ended=time.time())
+        return True
+
     def load_info(self) -> dict | None:
         """The load in progress, for the dashboard's bar (GET /health, /metrics, /api/models, /api/context):
         the engine's own tracked load (its narrator's stages), else a context reload, else the switch this
@@ -4147,6 +4171,8 @@ class Service:
         if snap and snap["state"] in ("loading", "failed"):
             if snap["state"] == "failed" and getattr(self, "_load_cancelled", False):
                 pass        # (a cancelled load: no bar at all - the model is simply unloaded, like any other)
+            elif self._load_stale(snap):
+                pass        # (the snapshot is stale: the engine is up - fall through to no load)
             else:
                 return snap
         with self.status_lock:
@@ -8927,6 +8953,7 @@ def make_handler(svc: Service):
                                            "loading" if load and load["state"] == "loading" else "ok",
                                  "load": load,     # (the load bar's snapshot, while the model (re)loads)
                                  "max_context": svc.engine.max_context, "model": svc.model,
+                                 "has_model": bool(svc.config_path or svc.model or svc.model_label),
                                  "max_text_file": text_file_limit(svc.engine.max_context),
                                  "model_label": svc.model_label,   # (the model first: "GLM-5.3 · Mantiq-S24")
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key), "defaults": rec,
@@ -10492,9 +10519,10 @@ def validate_server_config(config_path, engine: str = "mock") -> tuple[list[str]
 
 
 def dashboard_profile(exe) -> Path:
-    """The stable per-browser profile directory the dashboard window runs in (its chats and settings live in
-    that profile's IndexedDB/localStorage, so the profile must survive between starts or every start would
-    open with an empty chat list).  `MNTQ_DASHBOARD_PROFILE` overrides the location."""
+    """The stable per-browser profile directory the dashboard window runs in: its IndexedDB/localStorage
+    hold the chats and settings between starts, in place (never copied per start; `_seed_dashboard_profile`
+    only fills in storage an earlier throwaway profile still holds when this one has none yet).
+    `MNTQ_DASHBOARD_PROFILE` overrides the location."""
     override = os.environ.get("MNTQ_DASHBOARD_PROFILE", "").strip()
     if override:
         return Path(override).expanduser()
@@ -10508,46 +10536,225 @@ def dashboard_profile(exe) -> Path:
     return Path(xdg) / "mntq" / "dashboard-profiles" / browser
 
 
-def _migrate_dashboard_profile(url: str, profile: Path) -> None:
-    """Carry the chats over into a brand-new stable profile from the newest throwaway one (the profile
-    earlier starts used: a fresh temp directory each time, whose IndexedDB no browser opens again once the
-    next start creates another).  Best effort only - the copied IndexedDB may miss a still-open browser's
-    newest writes, and a copy that cannot be read is simply skipped."""
-    if (profile / "Default").is_dir():
-        return
+def _mtime(p: Path) -> float:
+    try:
+        return p.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _seed_dashboard_profile(url: str, profile: Path, sources: list) -> None:
+    """Carry this origin's chats/settings storage into `profile` from the newest earlier one that holds
+    it, when `profile` has none for this origin yet (a first start, or the recovery of chats a throwaway
+    profile from a brief fresh-profile start still holds).  It never overwrites storage already there -
+    the stable profile's own chats are the ones that count.  Best effort only: callers close the browsers
+    holding these profiles first, and a copy that cannot be read or completed is removed again (a partial
+    LevelDB must never be left for a browser to open as an empty/corrupt database)."""
     try:
         parts = urlsplit(url)
         origin = (f"{parts.scheme}_{parts.hostname}_"
                   f"{parts.port or (443 if parts.scheme == 'https' else 80)}.indexeddb.leveldb")
     except ValueError:
         return
-    cands = sorted((p for p in Path(tempfile.gettempdir()).glob("mantiq-dashboard-*") if p.is_dir()),
-                   key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
-    for cand in cands:
-        src_db = cand / "Default" / "IndexedDB" / origin
-        if not src_db.is_dir():
-            continue
-        try:
-            dst_db = profile / "Default" / "IndexedDB" / origin
-            dst_db.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(src_db, dst_db, dirs_exist_ok=True)
-            src_ls = cand / "Default" / "Local Storage" / "leveldb"
-            if src_ls.is_dir():
-                shutil.copytree(src_ls, profile / "Default" / "Local Storage" / "leveldb", dirs_exist_ok=True)
-        except OSError:
-            continue
-        print(f"[mntq] dashboard chats carried over from {cand.name} into {profile}", flush=True)
+    dst_db = profile / "Default" / "IndexedDB" / origin
+    if dst_db.is_dir():
         return
+    here = [s for s in sources if s != profile
+            and (s / "Default" / "IndexedDB" / origin).is_dir()]
+    if not here:
+        return
+    cand = max(here, key=lambda s: _mtime(s / "Default" / "IndexedDB" / origin))
+    try:
+        dst_db.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(cand / "Default" / "IndexedDB" / origin, dst_db, dirs_exist_ok=True)
+        src_ls = cand / "Default" / "Local Storage" / "leveldb"
+        if src_ls.is_dir():
+            shutil.copytree(src_ls, profile / "Default" / "Local Storage" / "leveldb", dirs_exist_ok=True)
+    except OSError:
+        shutil.rmtree(dst_db, ignore_errors=True)       # (no partial database left behind)
+        return
+    print(f"[mntq] dashboard chats carried over from {cand} into {profile}", flush=True)
+
+
+def _process_cmdlines(names: tuple) -> dict:
+    """{pid: command line} for running processes whose image name is in `names` (Windows, 64-bit:
+    Toolhelp snapshot + each process's PEB.  No subprocess - spawning PowerShell to enumerate other
+    processes' command lines is refused outright by some endpoint protection).  Raises OSError where
+    the platform/toolbox cannot do it, so the caller can fall back."""
+    import ctypes
+    from ctypes import wintypes
+    if sys.maxsize <= 2 ** 32:
+        raise OSError("only the 64-bit PEB layout is handled")
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    ntdll = ctypes.WinDLL("ntdll")
+
+    class ENTRY(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_void_p),
+                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+
+    class PBI(ctypes.Structure):
+        _fields_ = [("Reserved1", ctypes.c_void_p), ("PebAddress", ctypes.c_void_p),
+                    ("Reserved2", ctypes.c_void_p * 2), ("UniqueId", ctypes.c_void_p),
+                    ("InheritedId", ctypes.c_void_p)]
+
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(ENTRY)]
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(ENTRY)]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.ReadProcessMemory.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+                                           ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+    ntdll.NtQueryInformationProcess.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)]
+
+    def read_mem(handle, addr, size):
+        buf = ctypes.create_string_buffer(size)
+        got = ctypes.c_size_t()
+        if not kernel32.ReadProcessMemory(handle, ctypes.c_void_p(addr), buf, size, ctypes.byref(got)):
+            return None
+        return buf.raw[:got.value]
+
+    snap = kernel32.CreateToolhelp32Snapshot(0x2, 0)      # TH32CS_SNAPPROCESS
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        raise OSError("process snapshot failed")
+    want = {n.lower() for n in names}
+    out = {}
+    try:
+        entry = ENTRY()
+        entry.dwSize = ctypes.sizeof(entry)
+        if not kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+            return out
+        while True:
+            if (entry.szExeFile or "").lower() in want:
+                pid = int(entry.th32ProcessID)
+                handle = kernel32.OpenProcess(0x1410, False, pid)   # QUERY_INFORMATION | VM_READ
+                if handle:
+                    try:
+                        pbi = PBI()
+                        if ntdll.NtQueryInformationProcess(handle, 0, ctypes.byref(pbi),
+                                                           ctypes.sizeof(pbi), None) == 0 and pbi.PebAddress:
+                            raw = read_mem(handle, pbi.PebAddress + 0x20, 8)          # ProcessParameters
+                            if raw:
+                                params = ctypes.c_void_p.from_buffer_copy(raw).value
+                                uni = read_mem(handle, params + 0x70, 16)             # CommandLine (x64)
+                                if uni:
+                                    length = int.from_bytes(uni[0:2], "little")
+                                    buf_addr = ctypes.c_void_p.from_buffer_copy(uni[8:16]).value
+                                    data = read_mem(handle, buf_addr, length) if buf_addr and length else b""
+                                    if data:
+                                        out[pid] = data.decode("utf-16-le", "replace")
+                    finally:
+                        kernel32.CloseHandle(handle)
+            if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                break
+    finally:
+        kernel32.CloseHandle(snap)
+    return out
+
+
+def _dashboard_pids(profiles: list, names: tuple = ("chrome.exe", "msedge.exe")) -> list:
+    """PIDs of Chrome/Edge processes running on one of these --user-data-dir profiles (Windows; the
+    dashboard's own dedicated-profile windows only - matched by their command line)."""
+    hints = [str(p) for p in profiles if p]
+    if not hints or sys.platform != "win32":
+        return []
+    try:
+        cmds = _process_cmdlines(names)
+    except Exception:  # noqa: BLE001 - no enumeration this way: the PowerShell fallback below
+        cmds = None
+    if cmds is not None:
+        return [pid for pid, cmd in cmds.items() if any(h in cmd for h in hints)]
+    names_ps = " -or ".join(f"$_.Name -eq '{n}'" for n in names)
+    script = ("$hints = $env:MANTIQ_DASHBOARD_PROFILES -split ';'; "
+              "Get-CimInstance Win32_Process | "
+              f"Where-Object {{ {names_ps} }} | "
+              "ForEach-Object { $cmd = $_.CommandLine; $procId = $_.ProcessId; "
+              "foreach ($h in $hints) { if ($cmd -like ('*' + $h + '*')) { $procId } } }")
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", script], capture_output=True,
+                             text=True, timeout=20,
+                             env=dict(os.environ, MANTIQ_DASHBOARD_PROFILES=";".join(hints)))
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [int(x) for x in (out.stdout or "").split() if x.strip().isdigit()]
+
+
+def _close_dashboard_browsers(profiles: list) -> None:
+    """Close Mantiq's own previous dashboard window(s) on these profiles, gracefully first (taskkill
+    without /F: Chrome/Edge shut down and flush their storage), then forced if one ignores it.  A new
+    start must open its own window: launched against a profile whose browser is still running, Chrome
+    hands the launch to that process - the old window comes (or doesn't) forward with the previous
+    start's tab, cache and page state, and no fresh window opens."""
+    pids = _dashboard_pids(profiles)
+    if not pids:
+        return
+    for pid in pids:
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T"], capture_output=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    for _ in range(10):                                  # (up to ~5 s to exit gracefully)
+        time.sleep(0.5)
+        pids = _dashboard_pids(profiles)
+        if not pids:
+            return
+    for pid in pids:                                     # (this profile exists only for the dashboard)
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    time.sleep(1)
+
+
+def _clear_dashboard_cache(profile: Path) -> None:
+    """Remove the profile's HTTP/code caches, its saved session and any service worker registered on
+    the dashboard's origin (its IndexedDB chats and Local Storage settings stay): with the browser
+    closed, the next launch must fetch this start's page and scripts from the server - served
+    no-store/no-cache - never a previous start's cached copy, and must not restore the previous
+    start's tabs into the new window.  The service worker matters because a llama-server lane (an
+    earlier direct start on the same origin) registers a workbox PWA worker that keeps intercepting
+    navigations for its origin even after Mantiq is the server on the port, answering the new
+    ?fresh= URL with llama-server's own 404 page."""
+    dflt = profile / "Default"
+    for rel in ("Cache", "Code Cache", "GPUCache", "Sessions", os.path.join("Network", "Cache"),
+                "Service Worker", "CacheStorage", "Session Storage"):
+        shutil.rmtree(dflt / rel, ignore_errors=True)
+    for rel in ("Current Session", "Current Tabs", "Last Session", "Last Tabs"):
+        try:
+            (dflt / rel).unlink()
+        except OSError:
+            pass
+
+
+def _fresh_url(url: str) -> str:
+    """The dashboard address with a per-start ?fresh= query: a URL no earlier window, tab or cache entry
+    is keyed to, so the document (and, in a reused profile, its subresources' revalidation) is read from
+    the server this start shipped, never from the previous start's cache."""
+    try:
+        parts = urlsplit(url)
+        query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "fresh"]
+        query.append(("fresh", str(time.time_ns())))
+        return urlunsplit(parts._replace(query=urlencode(query)))
+    except ValueError:
+        return url
 
 
 def open_dashboard(url: str) -> None:
     """Open the dashboard in a browser, in its own window - Mantiq's default opening behaviour.  On Windows,
-    Chrome or Edge gets a window on Mantiq's own stable profile (`dashboard_profile`): the page is served
-    `no-store` and its scripts/styles `no-cache`, so every start reads them fresh from the server (the way
-    Ctrl+Shift+R forces them past a tab's cache), while the chats and settings the page keeps in
-    IndexedDB/localStorage survive between starts.  `MNTQ_FRESH_BROWSER=1` restores the old throwaway
-    profile for one start.  Neither browser: the default one, a new window.  The first browser found is
-    used and the call returns at once - nothing here waits for it to close."""
+    Chrome or Edge gets a window on Mantiq's own stable profile (`dashboard_profile`, or
+    `MNTQ_DASHBOARD_PROFILE`): the chats and settings the page keeps in that profile's IndexedDB/localStorage
+    are never copied anywhere - they simply stay there between starts.  What makes the window fresh is
+    everything around them: a still-open dashboard window of the previous start on this profile is closed
+    first (launched against a running profile, Chrome hands the new launch to that process - the old
+    window/tab, cache and page state come back instead of a fresh window), the profile's HTTP/code caches
+    are cleared (the page is also served `no-store`, its scripts/styles `no-cache`, and the address carries
+    a per-start ?fresh=), so every start reads the code it shipped.  Storage an earlier start left in a
+    throwaway profile is carried over only when this profile has none for the origin yet.  Neither
+    browser: the default one, a new window.  The first browser found is used and the call returns at once -
+    nothing here waits for it to close."""
     if sys.platform == "win32":
         exe = next((p for p in (
             r"%ProgramFiles%\Google\Chrome\Application\chrome.exe",
@@ -10558,27 +10765,28 @@ def open_dashboard(url: str) -> None:
             r"%LocalAppData%\Microsoft\Edge\Application\msedge.exe",
         ) if Path(os.path.expandvars(p)).is_file()), None)
         if exe is not None:
-            fresh = os.environ.get("MNTQ_FRESH_BROWSER") == "1"
-            profile = (Path(tempfile.mkdtemp(prefix="mantiq-dashboard-")) if fresh
-                       else dashboard_profile(exe))
-            if not fresh:
-                _migrate_dashboard_profile(url, profile)
+            throwaways = [p for p in Path(tempfile.gettempdir()).glob("mantiq-dashboard-*") if p.is_dir()]
+            override = os.environ.get("MNTQ_DASHBOARD_PROFILE", "").strip()
+            profile = Path(override).expanduser() if override else dashboard_profile(exe)
+            _close_dashboard_browsers([profile, *throwaways])
+            _seed_dashboard_profile(url, profile, throwaways)
             profile.mkdir(parents=True, exist_ok=True)
-            for old in Path(tempfile.gettempdir()).glob("mantiq-dashboard-*"):
+            _clear_dashboard_cache(profile)
+            for old in throwaways:
                 try:                                    # (a profile a browser left behind a day ago: nothing uses it now)
-                    if old.is_dir() and old != profile and time.time() - old.stat().st_mtime > 86400:
+                    if old != profile and time.time() - _mtime(old) > 86400:
                         shutil.rmtree(old, ignore_errors=True)
                 except OSError:
                     pass
             try:
                 subprocess.Popen([os.path.expandvars(exe), f"--user-data-dir={profile}", "--new-window", "--no-first-run",
-                                  "--no-default-browser-check", url],
+                                  "--no-default-browser-check", _fresh_url(url)],
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return
             except OSError:
                 pass                                     # (no permission, a broken install: the default browser below)
     import webbrowser
-    webbrowser.open_new(url)
+    webbrowser.open_new(_fresh_url(url))
 
 
 def sync_harness_context(svc: Service) -> None:
@@ -10677,6 +10885,9 @@ def main() -> int:
         return 0
     mntq_names.alias_env(os.environ)   # (MNTQ_* settings under the names the code and the engine read)
     cfg = mntq_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
+    if cfg and a.engine == "llama" and not str(cfg.get("model_name") or "").strip():
+        lm = models.llama_model_of(cfg)
+        cfg["model_name"] = lm.stem if lm else (Path(a.config).stem.removeprefix("mntq-") if a.config else "")
     apply_server_env(cfg)
     if not isinstance(sys.stdout, StampedStdout):       # (#783: a time before each [mntq] line, in the log too)
         sys.stdout = StampedStdout(sys.stdout)
@@ -10919,7 +11130,9 @@ def main() -> int:
     svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
     svc.backend = cfg.get("backend")                    # the Monitor's GPU reader: sysfs on AMD/HIP, NVML otherwise
-    svc.model_label = mntq_quants.config_label(cfg)     # (configs of every release: by their installer record)
+    svc.model_label = (mntq_quants.config_label(cfg)     # (configs of every release: by their installer record)
+                       or (models.llama_label(cfg, Path(svc.config_path) if svc.config_path else None)
+                           if str(cfg.get("engine") or "") == "llama" else None))
     if a.config:
         svc.config_path = str(Path(a.config).resolve())  # a context change from the dashboard is saved there
         p = Path(svc.config_path)                        # the tokens it serves, and what its API would have charged

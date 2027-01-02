@@ -63,8 +63,16 @@ goto :eof
 rem %1 = the port.  End every process of a previous run (the dashboard's server.py, the mntq.py that started it, the
 rem telemetry children, the engine).  netstat reports PID 0 for an inherited listening socket, so the processes are
 rem matched by their path / command line under this folder, not by the port's owner - and only python*.exe / mntq*.exe
-rem (the engine is mntq.exe, mntq-cpu.exe, mntq-vulkan.exe, ...), so this window and PowerShell itself are never matched.
-powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { ($_.Name -like 'mntq*.exe' -or $_.Name -like 'python*.exe') -and ($_.ExecutablePath -like '%~dp0*' -or $_.CommandLine -like '*%~dp0*') } | ForEach-Object { Write-Host ('  stopping ' + $_.Name + ' PID ' + $_.ProcessId); Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+rem (the engine is mntq.exe, mntq-cpu.exe, mntq-vulkan.exe, ...), llama-server.exe (a direct llama lane's engine,
+rem which holds this port with its own UI when it is left running) and llama*.exe, so this window and PowerShell itself are never matched.
+powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { ($_.Name -like 'mntq*.exe' -or $_.Name -like 'python*.exe' -or $_.Name -eq 'llama-server.exe') -and ($_.ExecutablePath -like '%~dp0*' -or $_.CommandLine -like '*%~dp0*') } | ForEach-Object { Write-Host ('  stopping ' + $_.Name + ' PID ' + $_.ProcessId); Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+rem also end whatever still listens on the port: a leftover llama-server outside this folder (its own UI would answer on Mantiq's address)
+for /f "tokens=5" %%P in ('netstat -ano -p TCP ^| findstr /c:":%~1 " ^| findstr /c:"LISTENING"') do (
+  if not "%%P"=="0" (
+    echo   stopping PID %%P
+    taskkill /F /T /PID %%P >nul 2>nul
+  )
+)
 rem wait for Windows to release the port (a killed process's socket can linger a moment)
 set "tries=0"
 :fp_wait

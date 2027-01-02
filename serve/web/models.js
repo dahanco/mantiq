@@ -22,6 +22,23 @@ export const MS = {data: null, err: null, details: {}, edit: null, draft: null, 
                    dflashJob: null, dflashPicking: false, dflashPath: null, dflashErr: null, dflashApplying: false,
                    draftMenu: null, draftKindStep: false};
 
+// This tab's own load state against the server's word: a Load whose answer was lost, or a switch this
+// tab watched come back, must not leave its "Loading..."/disabled-Switch standing once the server says
+// the model is loaded and nothing is loading.  A switch is settled only by its target running (on the
+// old server the running model is still the previous one, so this cannot fire early); a settings
+// restart keeps watchRestart's own down/loading observation (there the running file is the same before
+// and after).
+function reconcileLoaded() {
+  const md = MS.data;
+  if (!md || !md.loaded || (md.load && md.load.state === "loading")) return;
+  if (MS.loadBusy) { MS.loadBusy = null; MS.loadHere = false; }
+  const r = MS.restart;
+  if (r && r.why === "switch" && md.running === r.file) {
+    MS.restart = null;
+    if (S.load && S.load.stage === "switch") S.load = null;
+  }
+}
+
 export async function loadModels() {
   if (!MS.data) {                          // (last time's list at once, refreshed below: the page never waits
     try {                                  // on another full read of every model's files)
@@ -32,6 +49,7 @@ export async function loadModels() {
   try {
     MS.data = await api("api/models");
     MS.err = null;
+    reconcileLoaded();
     try { localStorage.setItem("mntq.models-cache", JSON.stringify(MS.data)); } catch (e) { /* private mode */ }
     saidDeleted(MS.data.deleted);
   } catch (e) {
@@ -83,7 +101,7 @@ async function watchRestart(r) {
     done: null, total: null, unit: null, detail: null, pct: null, started});
   S.load = fallback();
   emit();
-  let down = false, sawLoad = false;
+  let down = false, sawLoad = false, failedPolls = 0;
   for (let i = 0; i < 450; i++) {                      // (15 minutes: a big model's first load can take a while)
     await new Promise((ok) => setTimeout(ok, 2000));
     let h = null;
@@ -91,17 +109,47 @@ async function watchRestart(r) {
       const res = await fetch("health", {cache: "no-store"});
       h = res.ok ? await res.json() : null;
     } catch (e) { h = null; }
-    if (!h) { down = true; if (!S.load || S.load.stage === "switch") S.load = fallback(); emit(); continue; }
+    if (!h) { down = true; failedPolls = 0; if (!S.load || S.load.stage === "switch") S.load = fallback(); emit(); continue; }
     if (h.load) { S.load = h.load; sawLoad = true; }
-    if (h.status === "loading" || h.status === "reloading" || h.status === "updating") sawLoad = true;
+    if (h.status === "loading" || h.status === "reloading" || h.status === "updating") { sawLoad = true; failedPolls = 0; }
     emit();
-    if (h.status === "ok" && (down || sawLoad) && !(h.load && h.load.state === "failed")) {   // back (a failed first attempt is not back: its retry is still to come)
+    // Back: the server is ok again after the restart was seen going away/loading (a failed first attempt is
+    // not back: its retry is still to come - a loading/down answer resets the failed count below).  The
+    // models list is the server's own word that the target is loaded and running: it settles a stale
+    // "failed"/"loading" snapshot standing on a model that is in fact up (which otherwise leaves this
+    // tab's Loading... pill and disabled Switch buttons standing for good), and a failure that holds
+    // across five ok answers (10 s) with nothing loading and nothing down: reload to the server's truth.
+    let back = false;
+    if (h.status === "ok" && (down || sawLoad)) {
+      if (!(h.load && h.load.state === "failed")) back = true;
+      else {
+        failedPolls += 1;
+        try {
+          const md = await api("api/models");
+          if (r.why === "delete-last" ? !md.running : (md.loaded && md.running === r.file)) back = true;
+        } catch (e) { /* (the models list unreachable: the failed count below decides) */ }
+        if (!back && failedPolls >= 5) back = true;
+      }
+    }
+    if (back) {
       S.load = null;
+      // A switch must always come back to Mantiq's dashboard.  If a raw llama-server (an old direct lane
+      // start, or a leftover process) owns this port instead, its /health has no Mantiq version/context and
+      // its UI has no Mantiq route: never navigate to it (its own 404 page); tell the user what owns it.
+      const foreign = r.why === "switch" && h && h.version === undefined && h.max_context === undefined;
+      if (foreign) {
+        MS.restart = null;
+        emit();
+        toast("error", "Another server is answering on this port",
+          "llama-server is serving this port instead of Mantiq. Stop it and start Mantiq again (START-MNTQ.bat).",
+          15000);
+        return;
+      }
       toast("success", r.cancelled ? "Switch cancelled"
         : r.why === "switch" ? `${r.name} is running` : r.why === "delete-last" ? `${r.name} is deleted`
         : "Mantiq is back", r.cancelled ? "No model is loaded now (the previous one stays unloaded). Reloading the page…"
         : "Reloading the page…", 3000);
-      setTimeout(() => location.reload(), 900);
+      setTimeout(() => { location.reload(); }, 900);
       return;
     }
   }
@@ -1478,11 +1526,19 @@ async function pickDflashChip(m) {
 function Card({m}) {
   const draftBtn = useRef(null);
   const s = m.settings, open = !!MS.details[m.file], editing = MS.edit === m.file, r = MS.restart;
-  const stopping = m.running && r && r.why === "switch", restarting = m.running && r && r.why === "settings";
-  const loading = r && r.why === "switch" && r.file === m.file;
+  const switchingTo = r && r.why === "switch" && r.file === m.file;
+  const restarting = m.running && r && r.why === "settings";
+  // (the server's word over this tab's: the switch target running with nothing loading is Running,
+  // whatever stale restart this tab still carries - reconcileLoaded clears it on a Models refresh,
+  // this keeps the pill right between refreshes; the card being switched away is the other one)
+  const serverLoaded = !!(MS.data && MS.data.loaded && !(MS.data.load && MS.data.load.state === "loading"));
+  const targetLoaded = !!(switchingTo && m.running && serverLoaded);
+  const stopping = m.running && r && r.why === "switch" && !switchingTo;
+  const loading = switchingTo && !targetLoaded;
+  const loadBusy = MS.loadBusy && !(serverLoaded && m.running);
   // (the running config with nothing loaded shows as a normal model: no Load/Unload button, Switch to this;
   // the model a switch is leaving likewise turns normal at once - no Stopping pill while it stops)
-  const idleUnloaded = m.running && MS.data && !MS.data.loaded && !MS.loadBusy && !r;
+  const idleUnloaded = m.running && MS.data && !MS.data.loaded && !loadBusy && !r;
   const live = m.running && !idleUnloaded && !stopping;
   const mtps = m.mtp_source || {};
   const draftGgml = ["metal", "cpu", "vulkan"].includes(m.backend);   // (the ggml builds have no DFlash)
@@ -1514,9 +1570,9 @@ function Card({m}) {
       <${ModelLogo} model=${m.model} size=${44}/>
       <span class="mdl-card__name"><span><b>${modelShort(m)}</b><span class="mdl-badge">${m.family === "qwen" ? String(m.quant).toUpperCase() : m.quant}</span></span>
         <span class="mdl-card__about">${about}</span></span>
-      ${live ? html`<span class=${`pill pill--${stopping ? "warn" : restarting || MS.loadBusy ? "info" : MS.data.loaded ? "accent" : "warn"}`} role="status">
-          <i class=${`status__dot${stopping || restarting || MS.loadBusy ? " is-pulse" : ""}`}></i>${stopping ? "Stopping…" : restarting ? "Restarting…"
-            : MS.loadBusy ? "Loading…" : MS.data.loaded ? "Running" : "Unloaded"}</span>`
+      ${live ? html`<span class=${`pill pill--${stopping ? "warn" : restarting || loadBusy ? "info" : MS.data.loaded ? "accent" : "warn"}`} role="status">
+          <i class=${`status__dot${stopping || restarting || loadBusy ? " is-pulse" : ""}`}></i>${stopping ? "Stopping…" : restarting ? "Restarting…"
+            : loadBusy ? "Loading…" : MS.data.loaded ? "Running" : "Unloaded"}</span>`
         : loading ? html`<span class="pill pill--info" role="status"><i class="status__dot is-pulse"></i>Loading…</span>`
         : !m.ok ? html`<span class="pill pill--warn" title=${m.missing || ""}>${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span>`
         : html`<button type="button" class="btn btn--secondary btn--sm" disabled=${!!r} onClick=${() => switchTo(m)}><${Icon} name="swap" sm/>Switch to this</button>`}
@@ -1563,7 +1619,7 @@ function Card({m}) {
       <span class="mdl-card__file"><code>${m.file}</code><span>·</span><span>${live ? "running now" : m.used ? `last used ${relTime(m.used * 1000)}` : ""}</span></span>
       <span class="mdl-card__acts">
         ${live ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${() => showView("monitor")}><${Icon} name="activity" sm/>Monitor</button>` : null}
-        ${live && MS.data.can_unload && !r ? html`<button type="button" class="btn btn--ghost btn--sm" disabled=${!!MS.loadBusy}
+        ${live && MS.data.can_unload && !r ? html`<button type="button" class="btn btn--ghost btn--sm" disabled=${!!loadBusy}
           onClick=${() => loadOrUnload(MS.data.loaded ? "unload" : "load")}><${Icon} name=${MS.data.loaded ? "stop" : "refresh"} sm/>${MS.data.loaded ? "Unload" : "Load"}</button>` : null}
         <button type="button" class=${`btn btn--ghost btn--sm${editing ? " is-on" : ""}`} aria-expanded=${String(editing)} disabled=${!m.ok}
           onClick=${() => openEditor(m)}><${Icon} name="sliders" sm/>Engine settings</button>

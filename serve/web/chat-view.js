@@ -2,7 +2,7 @@
 // (an answer is painted in place while it streams), the message box with its thinking speedometer, and a new chat's
 // greeting: the model that answers it and ideas to start from.
 import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
-import {SPRITE, api, coarse, ctxfmt, esc, fmt, headers, isPhone, modelName, modelShort, timeStr, tokfmt} from "./lib.js";
+import {SPRITE, api, coarse, ctxfmt, esc, fmt, hasModel, headers, isPhone, modelName, modelShort, timeStr, tokfmt} from "./lib.js";
 import {LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, setWebSearch, thinkPill, thinkTitles, toast} from "./state.js";
 import {mcpOn, speculationView} from "./server.js";
 import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, escapeThinking, focusInput, newChat, painters,
@@ -37,7 +37,7 @@ function ModelStatus() {
   const last = m && (m.requests || [])[0];
   const v = writing ? live.tok_s : last && last.decode_tok_s;            // otherwise the last answer's rate
   const tok = v == null ? "–" : fmt(v, v < 10 ? 1 : 0);
-  const name = S.health.model_label || modelName(S.health.model);
+  const name = hasModel(S.health) ? (S.health.model_label || modelName(S.health.model)) : "No model running";
   // the drafts a drafter offered that the model kept: the finished answer's own, once it ends, and whenever any drafter
   // is drafting for it - the MTP drafter and/or the prompt lookup.  A config with both switched off, or a request that
   // asked for none, shows nothing here.
@@ -508,7 +508,8 @@ function Composer({center}) {
   const compactW = useRef(0);
   const text = S.draft;
   const mine = S.busy && S.busy.chat === S.current;
-  const canSend = (text.trim() || S.attachments.length) && !S.busy && !S.reload;
+  const ready = hasModel(S.health);
+  const canSend = ready && (text.trim() || S.attachments.length) && !S.busy && !S.reload;
   useLayoutEffect(() => {
     const t = ta.current;
     if (!t) return;
@@ -541,7 +542,8 @@ function Composer({center}) {
         <${PlusMenu} open=${plus} close=${() => setPlus(false)} anchor=${plusBtn} pickFiles=${() => file.current.click()}/>
       </span>
       <input type="file" ref=${file} multiple hidden onChange=${(e) => { addFiles(e.target.files); e.target.value = ""; focusInput(); }}/>
-      <textarea id="composer-input" ref=${ta} class="composer__input" rows="1" dir="auto" placeholder="Ask anything" aria-label="Ask anything"
+      <textarea id="composer-input" ref=${ta} class="composer__input" rows="1" dir="auto"
+        placeholder=${ready ? "Ask anything" : "No model running - start one in Models"} aria-label=${ready ? "Ask anything" : "No model running - start one in Models"}
         value=${text} onInput=${(e) => { S.draft = e.target.value; emit(); updateCtxMeter(); }} onKeyDown=${keydown} onPaste=${paste}></textarea>
       <div class="composer__tools">
         <span class="anchor">
@@ -590,6 +592,7 @@ function Composer({center}) {
 }
 function note() {
   if (S.hint) return S.hint;
+  if (!hasModel(S.health)) return "No model is running. Open Models to start one.";
   if (S.busy && S.busy.chat !== S.current) return "An answer is being written in another chat.";
   if (S.webSearch) return "Web search is on: your latest message is sent to a search provider for each answer. " +
                           (S.health.mcp_tools && mcpOn() ? "MCP tools you turned on may also reach the web." : "Nothing else leaves this machine.");
@@ -601,32 +604,34 @@ function note() {
 // the model that answers here: ready or busy, its context, images, what it saved - and the Models page, to switch to another
 function ModelCard({phone}) {
   const h = S.health || {}, m = S.metrics, st = status(true);
-  const ready = S.conn === "ok" && st.text === "Idle";
-  const sv = m && m.savings;
-  const name = h.model_label || modelName(h.model) || "The model", state = ready ? "Ready" : st.text;
-  const pill = html`<span class=${`pill pill--${ready ? "ok" : st.tone}`}><i class="status__dot"></i>${state}</span>`;
+  const loaded = hasModel(h);
+  const ready = loaded && S.conn === "ok" && st.text === "Idle";
+  const sv = loaded && m && m.savings;
+  const name = loaded ? (h.model_label || modelName(h.model) || "The model") : "No model running";
+  const state = loaded ? (ready ? "Ready" : st.text) : "Not loaded";
+  const pill = html`<span class=${`pill pill--${loaded ? (ready ? "ok" : st.tone) : "warn"}`}><i class="status__dot"></i>${state}</span>`;
   if (phone) {   // (the whole card a button: the name, then its state and the facts on one line, short)
     // (what it saved, else the context size: a narrow line has room for one)
     let facts = [sv && sv.priced ? `${usd(sv.usd)} saved` : null].filter(Boolean);
-    if (!facts.length && h.max_context) facts = [`${ctxfmt(h.max_context)} context`];
+    if (!facts.length && loaded && h.max_context) facts = [`${ctxfmt(h.max_context)} context`];
     return html`<button type="button" class="model-card model-card--phone" onClick=${() => showView("models")}
-        aria-label=${`${name}, ${state}${facts.length ? `, ${facts.join(", ")}` : ""}. Switch model`}>
+        aria-label=${`${name}, ${state}${facts.length ? `, ${facts.join(", ")}` : ""}. ${loaded ? "Switch model" : "Start a model"}`}>
       <${ModelLogo} model=${h.model} size=${40}/>
       <span class="model-card__text"><span class="model-card__name"><b>${name}</b></span>
-        <span class="model-card__line num"><span class="model-card__state" data-tone=${ready ? "ok" : st.tone}><i></i>${state}</span>${
+        <span class="model-card__line num"><span class="model-card__state" data-tone=${ready ? "ok" : loaded ? st.tone : "warn"}><i></i>${state}</span>${
           facts.length ? ` · ${facts.join(" · ")}` : ""}</span></span>
       <${Icon} name="chevron-right" sm/></button>`;
   }
-  const facts = [h.max_context ? ["Context", ctxfmt(h.max_context)] : null,
-                 h.model ? ["Images", h.images ? "on" : "off"] : null,
-                 sv && sv.priced ? ["Saved", usd(sv.usd)] : null].filter(Boolean);
+  const facts = loaded ? [h.max_context ? ["Context", ctxfmt(h.max_context)] : null,
+                          h.model ? ["Images", h.images ? "on" : "off"] : null,
+                          sv && sv.priced ? ["Saved", usd(sv.usd)] : null].filter(Boolean) : [];
   return html`<section class="model-card" aria-label="The model">
     <${ModelLogo} model=${h.model} size=${44}/>
     <div class="model-card__text">
       <div class="model-card__name" role="status"><b title=${h.model || ""}>${name}</b>${pill}</div>
       ${facts.length ? html`<div class="model-card__facts num">${facts.map(([k, v]) => html`<span>${k}<b>${v}</b></span>`)}</div>` : null}
     </div>
-    <button type="button" class="btn btn--secondary btn--sm" onClick=${() => showView("models")}><${Icon} name="swap" sm/>Switch model</button>
+    <button type="button" class="btn btn--secondary btn--sm" onClick=${() => showView("models")}><${Icon} name="swap" sm/>${loaded ? "Switch model" : "Start a model"}</button>
   </section>`;
 }
 

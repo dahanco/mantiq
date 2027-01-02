@@ -115,6 +115,32 @@ class LoadInfoTest(unittest.TestCase):
         snap = fake_service(SimpleNamespace(load_progress=p)).load_info()
         self.assertEqual(snap["state"], "failed")
 
+    def test_stale_snapshot_on_a_running_engine_is_healed(self):
+        # (a start path that never rewrote its snapshot leaves loading/failed standing on an engine
+        # that is up and answering: load_info heals it to done instead of reporting a load forever,
+        # unless a start is in flight right now)
+        for state in ("loading", "failed"):
+            p = new_load_progress()
+            p.update(state=state, label="The engine did not start")
+            svc = fake_service(SimpleNamespace(load_progress=p, alive=lambda: True, max_context=8192))
+            self.assertIsNone(svc.load_info(), state)
+            self.assertEqual(p["state"], "done")
+            self.assertEqual(p["stage"], "done")
+        # (a start in flight: _engine_start held, as main/ensure_engine hold it across a start)
+        p = new_load_progress()
+        svc = fake_service(SimpleNamespace(load_progress=p, alive=lambda: True, max_context=8192))
+        svc._engine_start = threading.Lock()
+        svc._engine_start.acquire()
+        try:
+            self.assertEqual(svc.load_info()["state"], "loading")
+        finally:
+            svc._engine_start.release()
+        # (up but no context yet: still the start's own snapshot)
+        p = new_load_progress()
+        svc = fake_service(SimpleNamespace(load_progress=p, alive=lambda: True, max_context=0))
+        self.assertEqual(svc.load_info()["state"], "loading")
+        self.assertEqual(p["state"], "loading")
+
     def test_done_load_is_none(self):
         p = new_load_progress()
         p.update(state="done", stage="done")

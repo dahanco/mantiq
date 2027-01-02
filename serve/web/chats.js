@@ -1,7 +1,7 @@
 // serve/web/chats.js - the chats (kept in this browser), their folders and pins, and the chat itself: sending, an answer
 // streamed (and taken back up from the server after a reload or a dropped connection), stopping, editing, regenerating,
 // attachments, the context meter and the Markdown export.
-import {SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
+import {SPRITE, api, coarse, ctxfmt, db, download, fmt, hasModel, headers, store, uid} from "./lib.js";
 import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
 import {mcpOn} from "./server.js";
 
@@ -362,6 +362,7 @@ const setHint = (t) => { S.hint = t || ""; emit(); };
 
 // One answer, streamed: a new one (POST), or - after a page reload - the one still running on the server (resumeJob)
 export async function answer(resumeJob = null) {
+  if (!hasModel(S.health)) { toast("info", "No model is running", "Open Models and start one first."); return; }
   const chat = S.current, messages = chat.messages;
   let m;
   if (resumeJob) {
@@ -547,6 +548,7 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) resu
 
 export async function send() {
   const text = S.draft.trim();
+  if (!hasModel(S.health)) { toast("info", "No model is running", "Open Models and start one first."); return; }
   if (S.reload) { toast("info", "The model is reloading", "Send it once the new context size is loaded."); return; }
   if ((!text && !S.attachments.length) || S.busy) return;
   const c = S.current;
@@ -564,6 +566,7 @@ export async function send() {
 }
 export function regenerate() {
   const ms = S.current.messages;
+  if (!hasModel(S.health)) { toast("info", "No model is running", "Open Models and start one first."); return; }
   if (S.busy || S.reload) return;
   while (ms.length && ms[ms.length - 1].role === "assistant") ms.pop();
   if (!ms.length) return;

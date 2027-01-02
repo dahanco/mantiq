@@ -158,6 +158,13 @@ export function modelShort(h) {
   return (h && h.model_label ? String(h.model_label).split(" · ")[0] : "") || modelName(h && h.model, true);
 }
 
+// Whether the server answering /health runs a model at all: a dashboard-only start (no --config) has no
+// model (has_model false / empty model), so the New Chat card and composer must say so instead of
+// showing a placeholder "The model" as Ready with a made-up context.
+export function hasModel(h) {
+  return !!h && (h.has_model !== undefined ? !!h.has_model : !!(h.model || h.model_label));
+}
+
 // the platform's modifier key, as the shortcuts are shown
 export const MOD = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent) ? "⌘" : "Ctrl";
 export const isPhone = () => matchMedia("(max-width: 767px)").matches;

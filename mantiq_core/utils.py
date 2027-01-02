@@ -1327,14 +1327,22 @@ def port_holders(port: int) -> list:
 
 
 def port_is_free(port: int, host: str = "127.0.0.1") -> bool:
-    """Can a server bind (host, port) right now?  (SO_REUSEADDR as http.server sets it: a TIME_WAIT socket is free.)"""
+    """Is anyone listening on (host, port) right now?  A connect probe, not a bind test: on Windows a
+    bind with SO_REUSEADDR (as http.server sets it) SUCCEEDS even while another program is listening
+    on the port, so the old bind-with-reuse said "free" with a leftover engine (llama-server included)
+    holding the port - and both servers then listened at once, answering fetches at random.  A refused
+    connection (nothing listening, a TIME_WAIT included) is free; an accepted one is busy."""
+    target = host or "127.0.0.1"
+    if target in ("0.0.0.0", "::"):
+        target = "::1" if ":" in target or target == "::" else "127.0.0.1"
+    family = socket.AF_INET6 if ":" in target else socket.AF_INET
     try:
-        with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind((host or "127.0.0.1", port))
+        with socket.socket(family, socket.SOCK_STREAM) as s:
+            s.settimeout(0.5)
+            s.connect((target, port))
     except OSError:
-        return False
-    return True
+        return True
+    return False
 
 
 def end_pid(pid: int, hard: bool = False) -> None:
